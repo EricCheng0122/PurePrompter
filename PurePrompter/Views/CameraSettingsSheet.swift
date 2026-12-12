@@ -156,13 +156,6 @@ struct CameraSettingsSheet: View {
                         }
                     }
 
-                    Picker("开拍倒计时", selection: $settings.countdownSeconds) {
-                        Text("关闭").tag(0)
-                        Text("3 秒").tag(3)
-                        Text("5 秒").tag(5)
-                    }
-                    .pickerStyle(.segmented)
-
                     Toggle("新拍或删废片时提词自动回顶", isOn: $settings.autoResetOnNewTake)
                 } header: {
                     Text("成片方向与拍摄流程")

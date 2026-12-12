@@ -49,6 +49,7 @@ final class PreviewContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        previewLayer.frame = bounds
         applyPortraitMirroredConnection()
     }
 

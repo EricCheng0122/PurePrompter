@@ -12,8 +12,6 @@ struct MainCameraView: View {
     @State private var showSettingsSheet = false
     @State private var showLastClipPlayer = false
 
-    @State private var countdownRemaining: Int = 0
-    @State private var countdownTask: Task<Void, Never>?
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
 
@@ -34,15 +32,19 @@ struct MainCameraView: View {
                     .padding(.top, 4)
                     .padding(.horizontal, 12)
 
-                if let debugNotice = cameraManager.runtimeDebugNotice {
-                    Text(debugNotice)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.red.opacity(0.85))
-                        .clipShape(Capsule())
-                        .padding(.top, 6)
+                if let statusText = cameraManager.startupStatusText {
+                    Button {
+                        cameraManager.start(with: settings)
+                    } label: {
+                        Text(statusText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.85))
+                            .clipShape(Capsule())
+                    }
+                    .padding(.top, 6)
                 }
 
                 // Teleprompter pinned directly beneath the front camera lens
@@ -73,7 +75,7 @@ struct MainCameraView: View {
                 }
 
                 // Quick Review & One-Tap Delete Last Take Bar (Big thumb-friendly buttons!)
-                if !cameraManager.isRecording, countdownRemaining == 0, let clip = photoManager.lastClip {
+                if !cameraManager.isRecording, let clip = photoManager.lastClip {
                     lastClipQuickActionBar(clip: clip)
                         .padding(.horizontal, 14)
                         .padding(.bottom, 14)
@@ -85,30 +87,7 @@ struct MainCameraView: View {
                     .padding(.bottom, 22)
             }
 
-            // 3. Center Countdown Overlay
-            if countdownRemaining > 0 {
-                ZStack {
-                    Color.black.opacity(0.35).ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        Text("\(countdownRemaining)")
-                            .font(.system(size: 108, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                            .shadow(color: .black.opacity(0.6), radius: 10)
-                        Text("轻点屏幕取消")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.white.opacity(0.85))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(Capsule())
-                    }
-                }
-                .onTapGesture {
-                    cancelCountdown()
-                }
-            }
-
-            // 4. Camera / Mic Permission Error Overlay
+            // 3. Camera / Mic Permission Error Overlay
             if let error = cameraManager.permissionError {
                 VStack(spacing: 16) {
                     Image(systemName: "camera.fill")
@@ -137,12 +116,11 @@ struct MainCameraView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             setupRecordingCallbacks()
+            // Request ONLY camera -> mic sequentially here; Photos permission is requested when saving first clip.
             cameraManager.start(with: settings)
-            Task { _ = await photoManager.requestPermissionIfNeeded() }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            cancelCountdown()
             isPrompterScrolling = false
             cameraManager.stop()
         }
@@ -404,14 +382,15 @@ struct MainCameraView: View {
 
     // MARK: - Actions
     private func handleRecordButtonTap() {
-        if countdownRemaining > 0 {
-            cancelCountdown()
-            return
-        }
-
         if cameraManager.isRecording {
             isPrompterScrolling = false
             cameraManager.stopRecording()
+            return
+        }
+
+        guard cameraManager.isSessionRunning else {
+            showToast("相机正在启动中，请稍候...", isError: true)
+            cameraManager.start(with: settings)
             return
         }
 
@@ -419,36 +398,6 @@ struct MainCameraView: View {
             prompterResetToken += 1
         }
 
-        if settings.countdownSeconds > 0 {
-            startCountdown(seconds: settings.countdownSeconds)
-        } else {
-            beginRecordingNow()
-        }
-    }
-
-    private func startCountdown(seconds: Int) {
-        countdownTask?.cancel()
-        countdownRemaining = seconds
-        countdownTask = Task {
-            for remaining in stride(from: seconds, through: 1, by: -1) {
-                await MainActor.run { countdownRemaining = remaining }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if Task.isCancelled { return }
-            }
-            await MainActor.run {
-                countdownRemaining = 0
-                beginRecordingNow()
-            }
-        }
-    }
-
-    private func cancelCountdown() {
-        countdownTask?.cancel()
-        countdownTask = nil
-        countdownRemaining = 0
-    }
-
-    private func beginRecordingNow() {
         isPrompterScrolling = true
         cameraManager.startRecording(settings: settings)
     }

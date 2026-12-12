@@ -1,8 +1,11 @@
 import Foundation
 import AVFoundation
 import UIKit
+import os
 
 final class CameraManager: NSObject, ObservableObject {
+    private let logger = Logger(subsystem: "com.pureprompter.camera", category: "Camera")
+
     // MARK: - Capture Session
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.pureprompter.camera.session")
@@ -17,7 +20,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var recordingDuration: TimeInterval = 0
     @Published var permissionError: String?
-    @Published var runtimeDebugNotice: String?
+    @Published var startupStatusText: String? = "正在初始化前置相机..."
     @Published var activeResolutionLabel: String = "4K 60P SDR"
     @Published var activeShutterLabel: String = "1/100s"
     @Published var activeISOLabel: String = "AUTO"
@@ -39,6 +42,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var meteringTimer: Timer?
     private var autoISOTimer: DispatchSourceTimer?
     private var isConfigured = false
+    private var isStarting = false
 
     override init() {
         super.init()
@@ -54,6 +58,18 @@ final class CameraManager: NSObject, ObservableObject {
             name: .AVCaptureSessionRuntimeError,
             object: session
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSessionInterrupted),
+            name: .AVCaptureSessionWasInterrupted,
+            object: session
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSessionInterruptionEnded),
+            name: .AVCaptureSessionInterruptionEnded,
+            object: session
+        )
     }
 
     deinit {
@@ -61,49 +77,104 @@ final class CameraManager: NSObject, ObservableObject {
         stopTimers()
     }
 
-    // MARK: - Lifecycle & Permissions
+    // MARK: - Lifecycle & Sequential Permissions (No TCC Collision!)
     func start(with settings: CameraSettings) {
         self.currentSettings = settings
-        Task {
-            let videoOK = await requestAccess(for: .video)
-            let audioOK = await requestAccess(for: .audio)
-            guard videoOK && audioOK else {
-                await MainActor.run {
-                    self.permissionError = "请在「设置 → 原感提词」中开启相机与麦克风权限"
+        guard !isStarting else { return }
+        isStarting = true
+
+        DispatchQueue.main.async {
+            self.permissionError = nil
+            if !self.isSessionRunning {
+                self.startupStatusText = "正在检查相机权限..."
+            }
+        }
+
+        requestCameraThenMic { [weak self] videoGranted, audioGranted in
+            guard let self else { return }
+            self.logger.info("Permissions resolved: video=\(videoGranted), audio=\(audioGranted)")
+
+            guard videoGranted else {
+                DispatchQueue.main.async {
+                    self.isStarting = false
+                    self.startupStatusText = nil
+                    self.permissionError = "未授权相机权限，请在「设置 → 原感提词」中开启相机"
                 }
                 return
             }
 
-            sessionQueue.async { [weak self] in
+            DispatchQueue.main.async {
+                self.startupStatusText = "正在启动前置 4K 相机..."
+            }
+
+            self.sessionQueue.async { [weak self] in
                 guard let self else { return }
                 if !self.isConfigured {
-                    self.configureCaptureSession(settings: settings)
+                    self.configureCaptureSession(settings: settings, includeAudio: audioGranted)
                 }
 
                 if !self.session.isRunning {
+                    self.logger.info("Calling session.startRunning()")
                     self.session.startRunning()
                 }
 
                 let running = self.session.isRunning
+                let hasVideoConn = self.movieOutput.connection(with: .video)?.isActive ?? false
+                self.logger.info("Session running=\(running), movieVideoConnActive=\(hasVideoConn)")
+
                 DispatchQueue.main.async {
+                    self.isStarting = false
                     self.isSessionRunning = running
-                    if !running {
-                        self.runtimeDebugNotice = "相机启动未就绪，请检查系统相机权限或重试"
+                    if running {
+                        self.startupStatusText = audioGranted ? nil : "麦克风未授权（仅画面可用）"
+                        self.startMeteringTimer()
+                        self.refreshAudioRouteInfo()
                     } else {
-                        self.runtimeDebugNotice = nil
+                        self.startupStatusText = "相机启动失败，请点击重试或重启 App"
                     }
-                    self.startMeteringTimer()
-                    self.refreshAudioRouteInfo()
                 }
 
-                // Wait briefly after startRunning() so initial auto-exposure meters the scene
-                // before locking 1/100s 50Hz shutter / fixed white balance.
-                self.sessionQueue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                    guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                if running {
+                    // Let initial auto-exposure settle before applying custom 50Hz shutter & locked WB
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                        guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
+                        self.applyWhiteBalance(settings: latest)
+                        self.applyExposure(settings: latest)
+                    }
                 }
             }
+        }
+    }
+
+    private func requestCameraThenMic(completion: @escaping (Bool, Bool) -> Void) {
+        let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let handleVideoResult: (Bool) -> Void = { videoGranted in
+            guard videoGranted else {
+                completion(false, false)
+                return
+            }
+            let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            switch audioStatus {
+            case .authorized:
+                completion(true, true)
+            case .notDetermined:
+                AVCaptureDevice.requestAccess(for: .audio) { audioGranted in
+                    completion(true, audioGranted)
+                }
+            default:
+                completion(true, false)
+            }
+        }
+
+        switch videoStatus {
+        case .authorized:
+            handleVideoResult(true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                handleVideoResult(granted)
+            }
+        default:
+            handleVideoResult(false)
         }
     }
 
@@ -117,18 +188,8 @@ final class CameraManager: NSObject, ObservableObject {
             }
             DispatchQueue.main.async {
                 self.isSessionRunning = false
+                self.isStarting = false
             }
-        }
-    }
-
-    private func requestAccess(for mediaType: AVMediaType) async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: mediaType) {
-        case .authorized:
-            return true
-        case .notDetermined:
-            return await AVCaptureDevice.requestAccess(for: mediaType)
-        default:
-            return false
         }
     }
 
@@ -138,10 +199,10 @@ final class CameraManager: NSObject, ObservableObject {
 
     @objc private func handleSessionRuntimeError(_ notification: Notification) {
         guard let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError else { return }
+        logger.error("AVCaptureSession runtime error: \(error.localizedDescription)")
         DispatchQueue.main.async {
-            self.runtimeDebugNotice = "相机运行异常：\(error.localizedDescription)"
+            self.startupStatusText = "相机异常：\(error.localizedDescription)"
         }
-        // Automatically attempt recovery
         sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             if !self.session.isRunning {
@@ -149,10 +210,22 @@ final class CameraManager: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     self.isSessionRunning = self.session.isRunning
                     if self.session.isRunning {
-                        self.runtimeDebugNotice = nil
+                        self.startupStatusText = nil
                     }
                 }
             }
+        }
+    }
+
+    @objc private func handleSessionInterrupted(_ notification: Notification) {
+        DispatchQueue.main.async {
+            self.startupStatusText = "相机被系统暂时中断..."
+        }
+    }
+
+    @objc private func handleSessionInterruptionEnded(_ notification: Notification) {
+        DispatchQueue.main.async {
+            self.startupStatusText = nil
         }
     }
 
@@ -168,65 +241,78 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Session Configuration (Clean single MovieFileOutput pipeline, zero output conflict)
-    private func configureCaptureSession(settings: CameraSettings) {
+    // MARK: - Session Configuration
+    private func configureCaptureSession(settings: CameraSettings, includeAudio: Bool) {
         session.beginConfiguration()
-        // Let AVCaptureSession configure the audio session cleanly (avoids black-screen audio-graph deadlock)
         session.automaticallyConfiguresApplicationAudioSession = true
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
         let frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
             ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+            ?? AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
+                mediaType: .video,
+                position: .front
+            ).devices.first
 
         guard let device = frontCamera else {
             session.commitConfiguration()
+            logger.error("No front camera device found")
             DispatchQueue.main.async {
                 self.permissionError = "未检测到前置摄像头"
+                self.startupStatusText = nil
             }
             return
         }
         self.videoDevice = device
+        logger.info("Using front camera: \(device.localizedName)")
 
         do {
             let vInput = try AVCaptureDeviceInput(device: device)
             if session.canAddInput(vInput) {
                 session.addInput(vInput)
                 self.videoInput = vInput
+            } else {
+                logger.error("session.canAddInput(videoInput) returned false")
             }
         } catch {
             session.commitConfiguration()
+            logger.error("Video input error: \(error.localizedDescription)")
             DispatchQueue.main.async {
                 self.permissionError = "前置相机初始化失败：\(error.localizedDescription)"
+                self.startupStatusText = nil
             }
             return
         }
 
-        if let audioDevice = AVCaptureDevice.default(for: .audio),
+        if includeAudio,
+           let audioDevice = AVCaptureDevice.default(for: .audio),
            let aInput = try? AVCaptureDeviceInput(device: audioDevice),
            session.canAddInput(aInput) {
             session.addInput(aInput)
             self.audioInput = aInput
         }
 
-        // Use ONLY AVCaptureMovieFileOutput (handles both video+audio recording AND live audioChannels metering)
         if session.canAddOutput(movieOutput) {
             session.addOutput(movieOutput)
             movieOutput.movieFragmentInterval = .invalid
+        } else {
+            logger.error("session.canAddOutput(movieOutput) returned false")
         }
 
-        // Configure 4K SDR format INSIDE beginConfiguration() with .inputPriority
         configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate)
         configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
 
         session.commitConfiguration()
         isConfigured = true
+        logger.info("configureCaptureSession committed successfully")
     }
 
-    // MARK: - Apply Pro Camera Settings (4K SDR, 50Hz Anti-Flicker, Fixed WB, Mirror)
+    // MARK: - Apply Pro Camera Settings
     func applySettings(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoDevice else { return }
+            guard let self, let device = self.videoDevice, self.isConfigured else { return }
 
             if !self.movieOutput.isRecording {
                 self.session.beginConfiguration()
@@ -245,13 +331,11 @@ final class CameraManager: NSObject, ObservableObject {
     private func configureBest4KSDRFormatInsideConfiguration(device: AVCaptureDevice, targetFPS: VideoFrameRate) {
         let desiredFPS = Double(targetFPS.rawValue)
 
-        // Strictly pick 16:9 video formats (avoid square photo-only or incompatible depth formats)
         let videoFormats = device.formats.filter { format in
             guard format.mediaType == .video else { return false }
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width > 0 && dims.height > 0 else { return false }
             let aspect = Double(dims.width) / Double(dims.height)
-            // Standard 16:9 video formats (~1.777)
             let is16by9 = abs(aspect - (16.0 / 9.0)) < 0.05
             return is16by9 && format.videoSupportedFrameRateRanges.contains {
                 $0.minFrameRate <= desiredFPS && desiredFPS <= $0.maxFrameRate
@@ -262,7 +346,6 @@ final class CameraManager: NSObject, ObservableObject {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
             var pts = 0
-            // Exact 4K UHD (3840x2160)
             if dims.width == 3840 && dims.height == 2160 {
                 pts += 20_000
             } else if dims.width == 1920 && dims.height == 1080 {
@@ -270,13 +353,11 @@ final class CameraManager: NSObject, ObservableObject {
             } else {
                 pts += Int(dims.width)
             }
-            // Prefer 8-bit SDR (420v / 420f) over 10-bit HDR (x420)
             if subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
                 pts += 4_000
             } else if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
                 pts += 3_500
             }
-            // Prefer non-HDR native formats
             if !format.isVideoHDRSupported {
                 pts += 500
             }
@@ -297,7 +378,6 @@ final class CameraManager: NSObject, ObservableObject {
                 device.activeVideoMinFrameDuration = frameDuration
                 device.activeVideoMaxFrameDuration = frameDuration
 
-                // Strictly enforce SDR (no Dolby Vision / HDR washout)
                 device.automaticallyAdjustsVideoHDREnabled = false
                 if chosenFormat.isVideoHDRSupported {
                     device.isVideoHDREnabled = false
@@ -312,16 +392,16 @@ final class CameraManager: NSObject, ObservableObject {
                 device.unlockForConfiguration()
 
                 let resTag = dims.width >= 3840 ? "4K" : "\(dims.height)P"
+                logger.info("Selected format \(dims.width)x\(dims.height) @ \(Int(desiredFPS))fps SDR")
                 DispatchQueue.main.async {
                     self.activeResolutionLabel = "\(resTag) \(Int(desiredFPS))P SDR"
                 }
                 return
             } catch {
-                // Fall through to safe preset fallback below
+                logger.error("Failed applying custom format: \(error.localizedDescription)")
             }
         }
 
-        // Safe fallback preset so preview NEVER stays black
         if session.canSetSessionPreset(.hd4K3840x2160) {
             session.sessionPreset = .hd4K3840x2160
             DispatchQueue.main.async { self.activeResolutionLabel = "4K SDR" }
@@ -352,7 +432,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - White Balance (Auto / Lock Current / Manual Kelvin)
+    // MARK: - White Balance
     func lockCurrentWhiteBalance(into settings: CameraSettings) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice else { return }
@@ -416,7 +496,7 @@ final class CameraManager: NSObject, ObservableObject {
         )
     }
 
-    // MARK: - Exposure & 50Hz Anti-Flicker Shutter Priority
+    // MARK: - Exposure & 50Hz Anti-Flicker
     private func applyExposure(settings: CameraSettings) {
         guard let device = videoDevice else { return }
 
@@ -527,11 +607,27 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Recording Control
+    // MARK: - Recording Control (Strictly guarded against crashing if session isn't ready!)
     func startRecording(settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            guard let self, !self.movieOutput.isRecording else { return }
+            guard let self else { return }
+            guard !self.movieOutput.isRecording else { return }
+
+            // Guard against ObjC NSInvalidArgumentException in -[AVCaptureOutput liveConnections]
+            guard self.isConfigured,
+                  self.session.isRunning,
+                  let videoConn = self.movieOutput.connection(with: .video),
+                  videoConn.isEnabled,
+                  videoConn.isActive else {
+                self.logger.error("Blocked startRecording: configured=\(self.isConfigured), running=\(self.session.isRunning)")
+                DispatchQueue.main.async {
+                    self.onRecordingError?("相机尚未就绪，请稍候或检查相机权限")
+                }
+                self.start(with: settings)
+                return
+            }
+
             self.configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
 
             let fileName = "PurePrompter_\(Int(Date().timeIntervalSince1970)).mov"
@@ -549,7 +645,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Live Audio Metering via MovieFileOutput Audio Connection
+    // MARK: - Live Audio Metering
     private func startMeteringTimer() {
         meteringTimer?.invalidate()
         meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
