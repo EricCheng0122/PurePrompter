@@ -184,4 +184,9 @@ final class CameraSettings: ObservableObject {
         let next = ((scrollSpeed + delta) * 10).rounded() / 10.0
         scrollSpeed = min(max(next, 1.0), 10.0)
     }
+
+    func adjustFontSize(by delta: Double) {
+        let next = (fontSize + delta).rounded()
+        fontSize = min(max(next, 18.0), 46.0)
+    }
 }

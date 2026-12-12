@@ -286,9 +286,8 @@ struct TeleprompterOverlayView: View {
                         }
                 )
 
-                // Precision 0.1-step speed bar + Play/Pause + Reset to Top
+                // Row 1: Play/Pause + Reset to Top + Quick Script Edit
                 HStack(spacing: 8) {
-                    // Pause / Resume scrolling (works during rehearsal AND mid-recording)
                     Button {
                         isScrolling.toggle()
                     } label: {
@@ -299,56 +298,24 @@ struct TeleprompterOverlayView: View {
                                 .font(.system(size: 13, weight: .semibold))
                         }
                         .foregroundColor(isScrolling ? .black : .white)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                         .frame(height: 36)
                         .background(isScrolling ? Color.yellow : Color.black.opacity(0.55))
                         .clipShape(Capsule())
                         .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
                     }
 
-                    // Precision -0.1 / Speed / +0.1 controls
-                    HStack(spacing: 0) {
-                        Button {
-                            settings.adjustSpeed(by: -0.1)
-                        } label: {
-                            Image(systemName: "minus")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 38, height: 36)
-                                .contentShape(Rectangle())
-                        }
-
-                        Text(String(format: "%.1fx", settings.scrollSpeed))
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .foregroundColor(.yellow)
-                            .frame(minWidth: 48)
-
-                        Button {
-                            settings.adjustSpeed(by: 0.1)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 38, height: 36)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-
-                    // One-tap return to top
                     Button {
                         resetToken += 1
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Image(systemName: "arrow.up.to.line")
                                 .font(.system(size: 13, weight: .bold))
                             Text("回顶")
                                 .font(.system(size: 13, weight: .semibold))
                         }
                         .foregroundColor(.white)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 13)
                         .frame(height: 36)
                         .background(Color.black.opacity(0.55))
                         .clipShape(Capsule())
@@ -357,15 +324,97 @@ struct TeleprompterOverlayView: View {
 
                     if !isRecording {
                         Button(action: onOpenScripts) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.and.pencil")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("换稿")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 13)
+                            .frame(height: 36)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
                         }
                     }
+                }
+
+                // Row 2: Symmetrical Twin Adjusters (Precision 0.1x Speed + 2pt Font Size)
+                HStack(spacing: 10) {
+                    // Speed Pill
+                    HStack(spacing: 0) {
+                        Text("语速")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.65))
+                            .padding(.leading, 11)
+                            .padding(.trailing, 2)
+
+                        Button {
+                            settings.adjustSpeed(by: -0.1)
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+
+                        Text(String(format: "%.1fx", settings.scrollSpeed))
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                            .frame(minWidth: 42)
+
+                        Button {
+                            settings.adjustSpeed(by: 0.1)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+
+                    // Font Size Pill
+                    HStack(spacing: 0) {
+                        Text("字号")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.65))
+                            .padding(.leading, 11)
+                            .padding(.trailing, 2)
+
+                        Button {
+                            settings.adjustFontSize(by: -2)
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+
+                        Text("\(Int(settings.fontSize))")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(minWidth: 28)
+
+                        Button {
+                            settings.adjustFontSize(by: 2)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
                 }
             }
             .padding(.top, 2)
