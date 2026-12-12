@@ -39,8 +39,8 @@ struct MainCameraView: View {
                     .padding(.horizontal, 12)
 
                 // Teleprompter pinned directly beneath the front camera lens.
-                // Auto-hides while adjusting Color Temp / Exposure so 65%+ live 4K face preview is completely unobstructed!
-                if !showSettingsPanel || settingsPanelTab == .prompter {
+                // Automatically hidden on Rear Camera and while adjusting Color Temp / Exposure so preview is 100% unobstructed!
+                if settings.selectedLens.isFront && (!showSettingsPanel || settingsPanelTab == .prompter) {
                     TeleprompterOverlayView(
                         settings: settings,
                         script: scriptStore.activeScript,
@@ -144,7 +144,13 @@ struct MainCameraView: View {
                     if !cameraManager.isRecording, let clip = photoManager.lastClip {
                         lastClipQuickActionBar(clip: clip)
                             .padding(.horizontal, 14)
-                            .padding(.bottom, 14)
+                            .padding(.bottom, 10)
+                    }
+
+                    // Physical Lens Switcher Capsule (Front | 0.5x · 1x · 2x · 4x)
+                    if !cameraManager.isRecording && cameraManager.isSessionRunning {
+                        lensSwitcherBar
+                            .padding(.bottom, 12)
                     }
 
                     // Bottom Control Dock
@@ -216,7 +222,7 @@ struct MainCameraView: View {
     // MARK: - Top Pro Status & Live DJI Mic Audio Meter Bar
     private var topStatusBar: some View {
         HStack(spacing: 8) {
-            // Left: Resolution, Shutter (50Hz), WB Kelvin
+            // Left: Active Lens, Resolution, Shutter (50Hz), WB Kelvin
             Button {
                 if !cameraManager.isRecording {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -224,7 +230,12 @@ struct MainCameraView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Text(settings.selectedLens.statusTag)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(settings.selectedLens.isFront ? .white : .yellow)
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.45))
                     Text(cameraManager.activeResolutionLabel)
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
@@ -340,6 +351,52 @@ struct MainCameraView: View {
         }
     }
 
+    // MARK: - Sleek Native Physical Lens Switcher Bar
+    private var lensSwitcherBar: some View {
+        HStack(spacing: 4) {
+            ForEach(cameraManager.availableLenses) { lens in
+                let isSelected = (settings.selectedLens == lens)
+                Button {
+                    guard settings.selectedLens != lens else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        settings.selectedLens = lens
+                        if !lens.isFront {
+                            isPrompterScrolling = false
+                        }
+                    }
+                    cameraManager.switchLens(to: lens, settings: settings)
+                } label: {
+                    HStack(spacing: 3) {
+                        if lens.isFront {
+                            Image(systemName: "person.crop.rectangle")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        Text(lens.shortLabel)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                    }
+                    .padding(.horizontal, lens.isFront ? 11 : 10)
+                    .frame(height: 32)
+                    .background(isSelected ? Color.yellow : Color.clear)
+                    .foregroundColor(isSelected ? .black : .white.opacity(0.9))
+                    .clipShape(Capsule())
+                }
+
+                // Subtle divider between Front and Rear optical lenses
+                if lens.isFront && cameraManager.availableLenses.count > 1 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.25))
+                        .frame(width: 1, height: 16)
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.58))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+    }
+
     // MARK: - Bottom Main Shutter Dock
     private var bottomControlBar: some View {
         VStack(spacing: 12) {
@@ -359,24 +416,45 @@ struct MainCameraView: View {
             }
 
             HStack(alignment: .center) {
-                // Left Button: Script Book (hidden while recording to keep focus clean)
+                // Left Button
                 if !cameraManager.isRecording {
-                    Button {
-                        showScriptsSheet = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "text.book.closed.fill")
-                                .font(.system(size: 22))
-                            Text("脚本")
-                                .font(.system(size: 12, weight: .semibold))
+                    if settings.selectedLens.isFront {
+                        Button {
+                            showScriptsSheet = true
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "text.book.closed.fill")
+                                    .font(.system(size: 22))
+                                Text("脚本")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .frame(width: 68, height: 58)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
                         }
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 58)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    } else {
+                        // In Rear mode, quick 1-tap button back to Front + Teleprompter
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                settings.selectedLens = .front
+                            }
+                            cameraManager.switchLens(to: .front, settings: settings)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                                    .font(.system(size: 20))
+                                Text("回前置")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .frame(width: 68, height: 58)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
                     }
-                } else {
-                    // During recording: quick Reset-to-Top button on left
+                } else if settings.selectedLens.isFront {
+                    // During front recording: quick Reset-to-Top button on left
                     Button {
                         prompterResetToken += 1
                     } label: {
@@ -391,6 +469,8 @@ struct MainCameraView: View {
                         .background(Color.black.opacity(0.55))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
+                } else {
+                    Color.clear.frame(width: 68, height: 58)
                 }
 
                 Spacer()
@@ -418,7 +498,7 @@ struct MainCameraView: View {
 
                 Spacer()
 
-                // Right Button: Camera & Prompter Settings (or Pause/Resume scroll while recording)
+                // Right Button
                 if !cameraManager.isRecording {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -436,7 +516,7 @@ struct MainCameraView: View {
                         .background(Color.black.opacity(0.55))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
-                } else {
+                } else if settings.selectedLens.isFront {
                     Button {
                         isPrompterScrolling.toggle()
                     } label: {
@@ -451,6 +531,8 @@ struct MainCameraView: View {
                         .background(isPrompterScrolling ? Color.yellow : Color.black.opacity(0.55))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
+                } else {
+                    Color.clear.frame(width: 68, height: 58)
                 }
             }
         }
@@ -470,11 +552,12 @@ struct MainCameraView: View {
             return
         }
 
-        if settings.autoResetOnNewTake {
-            prompterResetToken += 1
+        if settings.selectedLens.isFront {
+            if settings.autoResetOnNewTake {
+                prompterResetToken += 1
+            }
+            isPrompterScrolling = true
         }
-
-        isPrompterScrolling = true
         cameraManager.startRecording(settings: settings)
     }
 

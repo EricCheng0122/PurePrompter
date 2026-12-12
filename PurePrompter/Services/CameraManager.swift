@@ -29,6 +29,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var videoAuthSummary: String = "未检测"
     @Published var audioAuthSummary: String = "未检测"
     @Published var detectedCameraSummary: String = "未检测"
+    @Published var availableLenses: [CameraLensOption] = CameraLensOption.allCases
     @Published var activeResolutionLabel: String = "4K 60P SDR"
     @Published var activeShutterLabel: String = "1/100s"
     @Published var activeISOLabel: String = "AUTO"
@@ -106,6 +107,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
         self.rotationCoordinator = coordinator
+        let shouldMirrorPreview = (device.position == .front)
 
         let applyPreviewAngle: (CGFloat) -> Void = { [weak previewLayer] angle in
             guard let connection = previewLayer?.connection else { return }
@@ -114,7 +116,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = true
+                connection.isVideoMirrored = shouldMirrorPreview
             }
         }
 
@@ -149,22 +151,51 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Lens Discovery & Physical Device Resolution
+    private func resolveDevice(for lens: CameraLensOption) -> AVCaptureDevice? {
+        switch lens {
+        case .front:
+            return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+                ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+                ?? AVCaptureDevice.DiscoverySession(
+                    deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
+                    mediaType: .video,
+                    position: .front
+                ).devices.first
+        case .rearUltraWide:
+            return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
+        case .rearWide, .rearWide2x:
+            return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        case .rearTelephoto:
+            return AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
+        }
+    }
+
+    private func discoverAvailableLenses() -> [CameraLensOption] {
+        var list: [CameraLensOption] = []
+        if resolveDevice(for: .front) != nil { list.append(.front) }
+        if resolveDevice(for: .rearUltraWide) != nil { list.append(.rearUltraWide) }
+        if resolveDevice(for: .rearWide) != nil {
+            list.append(.rearWide)
+            list.append(.rearWide2x)
+        }
+        if resolveDevice(for: .rearTelephoto) != nil { list.append(.rearTelephoto) }
+        return list.isEmpty ? [.front] : list
+    }
+
     // MARK: - Diagnostics & Permission Helpers
     func refreshDiagnostics() {
         let vStatus = AVCaptureDevice.authorizationStatus(for: .video)
         let aStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-            ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
-            ?? AVCaptureDevice.DiscoverySession(
-                deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
-                mediaType: .video,
-                position: .front
-            ).devices.first
+        let lenses = discoverAvailableLenses()
+        let activeLens = currentSettings?.selectedLens ?? .front
+        let dev = resolveDevice(for: activeLens) ?? resolveDevice(for: .front)
 
         DispatchQueue.main.async {
             self.videoAuthSummary = Self.authLabel(vStatus)
             self.audioAuthSummary = Self.authLabel(aStatus)
-            self.detectedCameraSummary = dev?.localizedName ?? "未检测到前置镜头"
+            self.availableLenses = lenses
+            self.detectedCameraSummary = dev?.localizedName ?? "未检测到摄像头"
         }
     }
 
@@ -359,25 +390,18 @@ final class CameraManager: NSObject, ObservableObject {
         session.automaticallyConfiguresApplicationAudioSession = true
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
-        let frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-            ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
-            ?? AVCaptureDevice.DiscoverySession(
-                deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
-                mediaType: .video,
-                position: .front
-            ).devices.first
-
-        guard let device = frontCamera else {
+        let targetLens = settings.selectedLens
+        guard let device = resolveDevice(for: targetLens) ?? resolveDevice(for: .front) else {
             session.commitConfiguration()
-            logger.error("No front camera device found")
+            logger.error("No camera device found for \(targetLens.rawValue)")
             DispatchQueue.main.async {
-                self.permissionError = "未检测到前置摄像头"
+                self.permissionError = "未检测到可用摄像头"
                 self.startupStatusText = nil
             }
             return
         }
         self.videoDevice = device
-        logger.info("Using front camera: \(device.localizedName)")
+        logger.info("Using camera: \(device.localizedName) for \(targetLens.rawValue)")
 
         do {
             let vInput = try AVCaptureDeviceInput(device: device)
@@ -391,7 +415,7 @@ final class CameraManager: NSObject, ObservableObject {
             session.commitConfiguration()
             logger.error("Video input error: \(error.localizedDescription)")
             DispatchQueue.main.async {
-                self.permissionError = "前置相机初始化失败：\(error.localizedDescription)"
+                self.permissionError = "相机初始化失败：\(error.localizedDescription)"
                 self.startupStatusText = nil
             }
             return
@@ -412,8 +436,8 @@ final class CameraManager: NSObject, ObservableObject {
             logger.error("session.canAddOutput(movieOutput) returned false")
         }
 
-        configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate)
-        configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
+        configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
+        configureMovieConnection(isFrontCamera: device.position == .front, mirrorRecordedVideo: settings.mirrorRecordedVideo)
 
         session.commitConfiguration()
         isConfigured = true
@@ -425,6 +449,81 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Switch Physical Lens Smoothly (Front / 0.5x / 1x / 2x / 4x)
+    func switchLens(to lens: CameraLensOption, settings: CameraSettings) {
+        self.currentSettings = settings
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, !self.movieOutput.isRecording else { return }
+            guard let targetDevice = self.resolveDevice(for: lens) else { return }
+
+            self.stopAutoISOLoop()
+
+            let isSamePhysicalDevice = (self.videoDevice?.uniqueID == targetDevice.uniqueID)
+
+            if isSamePhysicalDevice {
+                // Fast path (e.g., 1x <-> 2x on the same 48MP Main Wide sensor)
+                self.applyZoomFactor(lens.targetZoomFactor, to: targetDevice)
+                if self.session.isRunning {
+                    self.applyExposure(settings: settings)
+                }
+                return
+            }
+
+            do {
+                let newInput = try AVCaptureDeviceInput(device: targetDevice)
+
+                self.session.beginConfiguration()
+                if let oldInput = self.videoInput {
+                    self.session.removeInput(oldInput)
+                }
+
+                if self.session.canAddInput(newInput) {
+                    self.session.addInput(newInput)
+                    self.videoInput = newInput
+                    self.videoDevice = targetDevice
+                } else if let oldInput = self.videoInput, self.session.canAddInput(oldInput) {
+                    self.session.addInput(oldInput)
+                    self.session.commitConfiguration()
+                    return
+                }
+
+                self.configureBest4KSDRFormatInsideConfiguration(
+                    device: targetDevice,
+                    targetFPS: settings.frameRate,
+                    zoomFactor: lens.targetZoomFactor
+                )
+                self.configureMovieConnection(
+                    isFrontCamera: targetDevice.position == .front,
+                    mirrorRecordedVideo: settings.mirrorRecordedVideo
+                )
+                self.session.commitConfiguration()
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let layer = self.previewLayer else { return }
+                    self.setupRotationCoordinatorOnMain(device: targetDevice, previewLayer: layer)
+                }
+
+                // Re-apply fixed white balance & 50Hz shutter after brief sensor settle
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
+                    self.applyWhiteBalance(settings: latest)
+                    self.applyExposure(settings: latest)
+                }
+            } catch {
+                self.logger.error("Failed to switch lens to \(lens.rawValue): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyZoomFactor(_ zoom: CGFloat, to device: AVCaptureDevice) {
+        let clamped = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = clamped
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
     // MARK: - Apply Pro Camera Settings (Split for Zero-Stutter Live Preview!)
     func applySettings(_ settings: CameraSettings) {
         self.currentSettings = settings
@@ -433,8 +532,15 @@ final class CameraManager: NSObject, ObservableObject {
 
             if !self.movieOutput.isRecording {
                 self.session.beginConfiguration()
-                self.configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate)
-                self.configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
+                self.configureBest4KSDRFormatInsideConfiguration(
+                    device: device,
+                    targetFPS: settings.frameRate,
+                    zoomFactor: settings.selectedLens.targetZoomFactor
+                )
+                self.configureMovieConnection(
+                    isFrontCamera: device.position == .front,
+                    mirrorRecordedVideo: settings.mirrorRecordedVideo
+                )
                 self.session.commitConfiguration()
             }
 
@@ -467,12 +573,15 @@ final class CameraManager: NSObject, ObservableObject {
     func applyMirrorSettingOnly(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured, !self.movieOutput.isRecording else { return }
-            self.configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
+            guard let self, let device = self.videoDevice, self.isConfigured, !self.movieOutput.isRecording else { return }
+            self.configureMovieConnection(
+                isFrontCamera: device.position == .front,
+                mirrorRecordedVideo: settings.mirrorRecordedVideo
+            )
         }
     }
 
-    private func configureBest4KSDRFormatInsideConfiguration(device: AVCaptureDevice, targetFPS: VideoFrameRate) {
+    private func configureBest4KSDRFormatInsideConfiguration(device: AVCaptureDevice, targetFPS: VideoFrameRate, zoomFactor: CGFloat = 1.0) {
         let desiredFPS = Double(targetFPS.rawValue)
 
         let videoFormats = device.formats.filter { format in
@@ -533,6 +642,8 @@ final class CameraManager: NSObject, ObservableObject {
                 if device.isSmoothAutoFocusSupported {
                     device.isSmoothAutoFocusEnabled = true
                 }
+                let clampedZoom = min(max(zoomFactor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+                device.videoZoomFactor = clampedZoom
                 device.unlockForConfiguration()
 
                 let resTag = dims.width >= 3840 ? "4K" : "\(dims.height)P"
@@ -555,7 +666,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func configureMovieConnection(mirrorRecordedVideo: Bool) {
+    private func configureMovieConnection(isFrontCamera: Bool, mirrorRecordedVideo: Bool) {
         guard let videoConnection = movieOutput.connection(with: .video) else { return }
 
         if videoConnection.isVideoRotationAngleSupported(currentCaptureRotationAngle) {
@@ -564,7 +675,8 @@ final class CameraManager: NSObject, ObservableObject {
 
         if videoConnection.isVideoMirroringSupported {
             videoConnection.automaticallyAdjustsVideoMirroring = false
-            videoConnection.isVideoMirrored = mirrorRecordedVideo
+            // Rear camera is NEVER mirrored; front camera follows user setting (default false = auto un-mirrored)
+            videoConnection.isVideoMirrored = isFrontCamera ? mirrorRecordedVideo : false
         }
 
         if videoConnection.isVideoStabilizationSupported {
@@ -772,7 +884,10 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            self.configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
+            self.configureMovieConnection(
+                isFrontCamera: (self.videoDevice?.position == .front),
+                mirrorRecordedVideo: settings.mirrorRecordedVideo
+            )
 
             let fileName = "PurePrompter_\(Int(Date().timeIntervalSince1970)).mov"
             let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)

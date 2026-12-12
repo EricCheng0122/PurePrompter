@@ -1,6 +1,45 @@
 import Foundation
 import SwiftUI
 
+enum CameraLensOption: String, CaseIterable, Codable, Identifiable {
+    case front = "front"
+    case rearUltraWide = "rear_05x"
+    case rearWide = "rear_1x"
+    case rearWide2x = "rear_2x"
+    case rearTelephoto = "rear_4x"
+
+    var id: String { rawValue }
+
+    var isFront: Bool { self == .front }
+
+    var shortLabel: String {
+        switch self {
+        case .front: return "前置"
+        case .rearUltraWide: return "0.5x"
+        case .rearWide: return "1x"
+        case .rearWide2x: return "2x"
+        case .rearTelephoto: return "4x"
+        }
+    }
+
+    var statusTag: String {
+        switch self {
+        case .front: return "前置"
+        case .rearUltraWide: return "后置0.5x"
+        case .rearWide: return "后置1x"
+        case .rearWide2x: return "后置2x"
+        case .rearTelephoto: return "后置4x"
+        }
+    }
+
+    var targetZoomFactor: CGFloat {
+        switch self {
+        case .rearWide2x: return 2.0
+        default: return 1.0
+        }
+    }
+}
+
 enum VideoFrameRate: Int, CaseIterable, Codable, Identifiable {
     case fps60 = 60
     case fps50 = 50
@@ -73,6 +112,9 @@ final class CameraSettings: ObservableObject {
     private let defaults = UserDefaults.standard
 
     // MARK: - Camera & Image Quality
+    @Published var selectedLens: CameraLensOption {
+        didSet { defaults.set(selectedLens.rawValue, forKey: Keys.selectedLens) }
+    }
     @Published var frameRate: VideoFrameRate {
         didSet { defaults.set(frameRate.rawValue, forKey: Keys.frameRate) }
     }
@@ -136,6 +178,7 @@ final class CameraSettings: ObservableObject {
     }
 
     private enum Keys {
+        static let selectedLens = "pp_selectedLens"
         static let frameRate = "pp_frameRate"
         static let antiFlicker50Hz = "pp_antiFlicker50Hz"
         static let lockISO = "pp_lockISO"
@@ -155,6 +198,9 @@ final class CameraSettings: ObservableObject {
     }
 
     init() {
+        let savedLens = defaults.string(forKey: Keys.selectedLens) ?? CameraLensOption.front.rawValue
+        self.selectedLens = CameraLensOption(rawValue: savedLens) ?? .front
+
         let savedFPS = defaults.integer(forKey: Keys.frameRate)
         self.frameRate = VideoFrameRate(rawValue: savedFPS) ?? .fps60
 
