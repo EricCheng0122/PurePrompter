@@ -3,6 +3,12 @@ import Photos
 import AVFoundation
 import UIKit
 
+enum ClipDeleteResult: Equatable {
+    case deleted
+    case cancelledOrFailed
+    case limitedAccessBlocked
+}
+
 struct RecordedClipInfo: Identifiable, Equatable {
     let id: String // PHAsset localIdentifier
     let tempFileURL: URL?
@@ -64,7 +70,7 @@ final class PhotoLibraryManager: ObservableObject {
             )
         }
 
-        let thumb = Self.generateThumbnail(for: fileURL)
+        let thumb = await Self.generateThumbnail(for: fileURL)
         var createdLocalID: String?
 
         try await PHPhotoLibrary.shared().performChanges {
@@ -99,16 +105,21 @@ final class PhotoLibraryManager: ObservableObject {
     }
 
     /// Deletes the exact last recorded video directly from iPhone system Photos library.
-    func deleteLastClip() async -> Bool {
-        guard let clip = await MainActor.run(body: { self.lastClip }) else { return false }
+    /// Distinguishes genuine deletion from `.limited` Photos access where the asset cannot be fetched or deleted.
+    func deleteLastClip() async -> ClipDeleteResult {
+        guard let clip = await MainActor.run(body: { self.lastClip }) else { return .cancelledOrFailed }
 
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
         guard let asset = fetchResult.firstObject else {
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if status == .limited || status == .denied || status == .restricted {
+                return .limitedAccessBlocked
+            }
             await MainActor.run {
                 if let url = clip.tempFileURL { try? FileManager.default.removeItem(at: url) }
                 self.lastClip = nil
             }
-            return true
+            return .deleted
         }
 
         do {
@@ -119,9 +130,9 @@ final class PhotoLibraryManager: ObservableObject {
                 if let url = clip.tempFileURL { try? FileManager.default.removeItem(at: url) }
                 self.lastClip = nil
             }
-            return true
+            return .deleted
         } catch {
-            return false
+            return .cancelledOrFailed
         }
     }
 
@@ -143,14 +154,17 @@ final class PhotoLibraryManager: ObservableObject {
         }
     }
 
-    private static func generateThumbnail(for url: URL) -> UIImage? {
-        let asset = AVURLAsset(url: url)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 240, height: 240)
-        if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
-            return UIImage(cgImage: cgImage)
-        }
-        return nil
+    /// Decodes the first frame off the MainActor so stopping a 4K recording never stutters the UI.
+    private static func generateThumbnail(for url: URL) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 240, height: 240)
+            if let result = try? await generator.image(at: .zero) {
+                return UIImage(cgImage: result.image)
+            }
+            return nil
+        }.value
     }
 }

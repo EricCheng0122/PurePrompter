@@ -28,6 +28,7 @@ struct MainCameraView: View {
     @State private var isRetryingSave: Bool = false
     @State private var hasTriggeredSequentialPhotosAuth: Bool = false
     @State private var showPhotosDeniedAlert: Bool = false
+    @State private var showLimitedPhotosDeleteAlert: Bool = false
     @State private var showNoAudioWarningAlert: Bool = false
 
     private var isPrompterVisible: Bool {
@@ -90,13 +91,13 @@ struct MainCameraView: View {
                 // Interactive Camera Startup & Diagnostics Card (auto-hides as soon as 4K preview is live)
                 if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
                     VStack(spacing: 10) {
-                        Text(cameraManager.startupStatusText ?? "前置相机待启动")
+                        Text(cameraManager.startupStatusText ?? "\(settings.selectedLens.statusTag)相机待启动")
                             .font(.subheadline.bold())
                             .foregroundColor(.yellow)
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text("相机权限：\(cameraManager.videoAuthSummary)　麦克风：\(cameraManager.audioAuthSummary)")
-                            Text("前置镜头：\(cameraManager.detectedCameraSummary)")
+                            Text("当前镜头（\(settings.selectedLens.statusTag)）：\(cameraManager.detectedCameraSummary)")
                         }
                         .font(.caption.monospaced())
                         .foregroundColor(.white.opacity(0.85))
@@ -265,6 +266,16 @@ struct MainCameraView: View {
             Button("稍后再说", role: .cancel) {}
         } message: {
             Text("录完视频将无法自动存入系统相册。建议前往「设置 → 原感提词 → 照片」开启完全访问，防止素材无法保存。")
+        }
+        .alert("相册权限受限，无法删除该视频", isPresented: $showLimitedPhotosDeleteAlert) {
+            Button("去系统设置修改") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("当前相册为「有限访问」权限，App 无权读取或删除刚刚保存的视频。请前往「设置 → 原感提词 → 照片」将权限改为「完全访问」。")
         }
         .alert("当前没有声音，录出来是无声视频", isPresented: $showNoAudioWarningAlert) {
             Button("去设置开启") {
@@ -755,6 +766,15 @@ struct MainCameraView: View {
             scrollingBinding.wrappedValue = false
             Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
         }
+        cameraManager.onLowDiskSpaceWarning = { msg in
+            Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+        }
+        scriptStore.onStorageError = { msg in
+            Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+        }
+        if let existingScriptErr = scriptStore.storageErrorMessage {
+            Self.presentToast(existingScriptErr, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+        }
     }
 
     private func saveRecordedClipToPhotos(fileURL: URL, duration: TimeInterval, wasInterrupted: Bool) {
@@ -808,12 +828,15 @@ struct MainCameraView: View {
     }
 
     private func performDeleteLastClip() async {
-        let deleted = await photoManager.deleteLastClip()
+        let result = await photoManager.deleteLastClip()
         await MainActor.run {
-            if deleted {
+            switch result {
+            case .deleted:
                 showToast("🗑 已从相册删除废片", isError: false)
-            } else {
+            case .cancelledOrFailed:
                 showToast("已取消删除", isError: false)
+            case .limitedAccessBlocked:
+                showLimitedPhotosDeleteAlert = true
             }
         }
     }

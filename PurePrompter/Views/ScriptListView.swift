@@ -45,6 +45,30 @@ struct ScriptListView: View {
                         .padding(.top, 6)
                 }
 
+                if let storageError = store.storageErrorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                        Text(storageError)
+                            .font(.caption)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                        Button {
+                            store.storageErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.bold())
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.red.opacity(0.85))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                }
+
                 // Product category filter strip
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {

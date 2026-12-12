@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct ScriptItem: Identifiable, Codable, Equatable {
     var id: UUID
@@ -44,6 +45,8 @@ final class ScriptStore: ObservableObject {
     static let defaultCategories = ["全部", "哈药钙铁锌", "哈药朴雪", "红参黄芪阿胶饮", "通用"]
 
     @Published var scripts: [ScriptItem] = []
+    @Published var storageErrorMessage: String?
+    var onStorageError: ((String) -> Void)?
     @Published var selectedScriptID: UUID? {
         didSet {
             if let id = selectedScriptID {
@@ -54,6 +57,7 @@ final class ScriptStore: ObservableObject {
         }
     }
 
+    private let logger = Logger(subsystem: "com.pureprompter.camera", category: "ScriptStore")
     private let fileURL: URL
     private let selectedKey = "pp_selected_script_id"
     private let initializedKey = "pp_scripts_initialized_v1"
@@ -75,12 +79,23 @@ final class ScriptStore: ObservableObject {
         let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
         let alreadyInitialized = UserDefaults.standard.bool(forKey: initializedKey)
 
-        if fileExists,
-           let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode([ScriptItem].self, from: data) {
-            // Respect empty array if the user intentionally deleted all scripts (never resurrect sample scripts!)
-            scripts = decoded
-            UserDefaults.standard.set(true, forKey: initializedKey)
+        if fileExists {
+            do {
+                let data = try Data(contentsOf: fileURL)
+                let decoded = try JSONDecoder().decode([ScriptItem].self, from: data)
+                // Respect empty array if the user intentionally deleted all scripts (never resurrect sample scripts!)
+                scripts = decoded
+                storageErrorMessage = nil
+                UserDefaults.standard.set(true, forKey: initializedKey)
+            } catch {
+                logger.error("Failed to decode scripts JSON: \(error.localizedDescription)")
+                backupCorruptedScriptsFile()
+                scripts = []
+                UserDefaults.standard.set(true, forKey: initializedKey)
+                let msg = "脚本文件损坏，已自动备份原文件为 pure_prompter_scripts.json.bak"
+                storageErrorMessage = msg
+                onStorageError?(msg)
+            }
         } else if alreadyInitialized {
             scripts = []
         } else {
@@ -98,9 +113,35 @@ final class ScriptStore: ObservableObject {
         }
     }
 
+    private func backupCorruptedScriptsFile() {
+        let backupURL = fileURL.appendingPathExtension("bak")
+        do {
+            if FileManager.default.fileExists(atPath: backupURL.path) {
+                try FileManager.default.removeItem(at: backupURL)
+            }
+            try FileManager.default.moveItem(at: fileURL, to: backupURL)
+            logger.info("Backed up corrupted scripts file to \(backupURL.lastPathComponent)")
+        } catch {
+            logger.error("Failed to back up corrupted scripts file: \(error.localizedDescription)")
+        }
+    }
+
     func save() {
-        if let data = try? JSONEncoder().encode(scripts) {
-            try? data.write(to: fileURL, options: [.atomic])
+        do {
+            let data = try JSONEncoder().encode(scripts)
+            try data.write(to: fileURL, options: [.atomic])
+            if storageErrorMessage != nil {
+                DispatchQueue.main.async {
+                    self.storageErrorMessage = nil
+                }
+            }
+        } catch {
+            logger.error("Failed to save scripts JSON: \(error.localizedDescription)")
+            let msg = "脚本保存失败：\(error.localizedDescription)"
+            DispatchQueue.main.async {
+                self.storageErrorMessage = msg
+                self.onStorageError?(msg)
+            }
         }
     }
 

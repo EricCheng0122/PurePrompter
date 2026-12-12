@@ -150,10 +150,6 @@ final class CameraSettings: ObservableObject {
     @Published var mirrorRecordedVideo: Bool {
         didSet { defaults.set(mirrorRecordedVideo, forKey: Keys.mirrorRecordedVideo) }
     }
-    /// Countdown seconds before starting recording (0, 3, or 5)
-    @Published var countdownSeconds: Int {
-        didSet { defaults.set(countdownSeconds, forKey: Keys.countdownSeconds) }
-    }
 
     // MARK: - Teleprompter Preferences
     /// Fine-grained scroll speed: 1.0 ... 10.0 in 0.1 increments
@@ -192,7 +188,6 @@ final class CameraSettings: ObservableObject {
         static let wbKelvin = "pp_wbKelvin"
         static let wbTint = "pp_wbTint"
         static let mirrorRecordedVideo = "pp_mirrorRecordedVideo"
-        static let countdownSeconds = "pp_countdownSeconds"
         static let scrollSpeed = "pp_scrollSpeed"
         static let fontSize = "pp_fontSize"
         static let lineSpacing = "pp_lineSpacing"
@@ -220,14 +215,13 @@ final class CameraSettings: ObservableObject {
         self.wbTint = defaults.object(forKey: Keys.wbTint) as? Float ?? 0
 
         self.mirrorRecordedVideo = defaults.object(forKey: Keys.mirrorRecordedVideo) as? Bool ?? false
-        self.countdownSeconds = defaults.object(forKey: Keys.countdownSeconds) as? Int ?? 3
 
         let savedSpeed = defaults.object(forKey: Keys.scrollSpeed) as? Double ?? 3.5
         self.scrollSpeed = min(max(savedSpeed, 1.0), 10.0)
         self.fontSize = defaults.object(forKey: Keys.fontSize) as? Double ?? 28.0
         self.lineSpacing = defaults.object(forKey: Keys.lineSpacing) as? Double ?? 10.0
         self.overlayOpacity = defaults.object(forKey: Keys.overlayOpacity) as? Double ?? 0.52
-        self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 230.0
+        self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 240.0
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
         self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false
     }

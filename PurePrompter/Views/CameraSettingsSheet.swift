@@ -394,6 +394,7 @@ struct CameraSettingsSheet: View {
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.75))
                 ForEach(PrompterHeightPreset.allCases) { preset in
+                    let isSelected = abs(settings.prompterHeight - Double(preset.heightPoints)) < 1.0
                     Button {
                         settings.prompterHeight = Double(preset.heightPoints)
                     } label: {
@@ -401,8 +402,8 @@ struct CameraSettingsSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                             .frame(maxWidth: .infinity)
                             .frame(height: 30)
-                            .background(Color.white.opacity(0.12))
-                            .foregroundColor(.white)
+                            .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                            .foregroundColor(isSelected ? .black : .white)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }

@@ -36,7 +36,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var recordingSeconds: Int = 0
     @Published var permissionError: String?
-    @Published var startupStatusText: String? = "等待激活前置相机..."
+    @Published var startupStatusText: String? = "等待激活相机..."
     @Published var videoAuthSummary: String = "未检测"
     @Published var audioAuthSummary: String = "未检测"
     @Published var detectedCameraSummary: String = "未检测"
@@ -49,6 +49,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// Called when recording finishes with a playable file: (fileURL, duration, wasInterrupted)
     var onRecordingFinished: ((URL, TimeInterval, Bool) -> Void)?
     var onRecordingError: ((String) -> Void)?
+    var onLowDiskSpaceWarning: ((String) -> Void)?
     var onSessionInterrupted: (() -> Void)?
     /// Called strictly AFTER camera and microphone authorization flows have both completed (never concurrently with TCC)
     var onCameraAndMicPermissionsReady: (() -> Void)?
@@ -59,7 +60,6 @@ final class CameraManager: NSObject, ObservableObject {
     private var meteringTimer: DispatchSourceTimer?
     private var autoISOTimer: DispatchSourceTimer?
     private var isConfigured = false
-    private var isStarting = false
     private var shouldPauseSessionAfterRecording = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var pendingFocusRestoreWorkItem: DispatchWorkItem?
@@ -267,7 +267,6 @@ final class CameraManager: NSObject, ObservableObject {
             self.refreshDiagnostics()
 
             DispatchQueue.main.async {
-                self.isStarting = false
                 self.isSessionRunning = running
                 if running {
                     self.startupStatusText = nil
@@ -310,7 +309,6 @@ final class CameraManager: NSObject, ObservableObject {
 
         if vStatus == .denied || vStatus == .restricted {
             DispatchQueue.main.async {
-                self.isStarting = false
                 self.startupStatusText = nil
                 self.permissionError = "相机权限已被拒绝，请在「设置 → 原感提词」中开启相机"
             }
@@ -319,7 +317,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         if !forcePrompt {
             DispatchQueue.main.async {
-                self.startupStatusText = "请点击下方按钮授权前置相机"
+                self.startupStatusText = "请点击下方按钮授权相机"
             }
             return
         }
@@ -334,7 +332,6 @@ final class CameraManager: NSObject, ObservableObject {
             self.refreshDiagnostics()
             guard videoGranted else {
                 DispatchQueue.main.async {
-                    self.isStarting = false
                     self.startupStatusText = nil
                     self.permissionError = "未授权相机权限，请在「设置 → 原感提词」中开启相机"
                 }
@@ -372,7 +369,6 @@ final class CameraManager: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     self.recordTimer?.invalidate()
                     self.recordTimer = nil
-                    self.isStarting = false
                     self.isStartingRecording = false
                 }
                 self.pauseSessionAndTimersOnSessionQueue()
@@ -643,6 +639,8 @@ final class CameraManager: NSObject, ObservableObject {
             session.addOutput(movieOutput)
             // Write fragmented movie headers every 10s so unexpected termination/power loss preserves recorded segments
             movieOutput.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
+            // Keep a 500MB free disk space floor so recording stops gracefully before storage runs out
+            movieOutput.minFreeDiskSpaceLimit = 500 * 1024 * 1024
         }
 
         configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
@@ -1310,6 +1308,24 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
+            // Check available storage before starting 4K 60fps capture
+            let minHardLimitBytes: Int64 = 500 * 1024 * 1024
+            let lowWarningThresholdBytes: Int64 = 1024 * 1024 * 1024
+            if let freeBytes = self.availableDiskSpaceBytes() {
+                let freeMB = max(0, freeBytes / (1024 * 1024))
+                if freeBytes < minHardLimitBytes {
+                    DispatchQueue.main.async {
+                        self.isStartingRecording = false
+                        self.onRecordingError?("手机剩余空间不足 500MB（约 \(freeMB)MB），无法录制 4K 视频，请先清理存储")
+                    }
+                    return
+                } else if freeBytes < lowWarningThresholdBytes {
+                    DispatchQueue.main.async {
+                        self.onLowDiskSpaceWarning?("⚠️ 手机剩余空间不足 1GB（约 \(freeMB)MB），请尽快清理以防录影中断")
+                    }
+                }
+            }
+
             // Lock White Balance & Exposure right before first frame is encoded!
             self.lockColorAndExposureForRecordingIfNeeded(settings: settings)
 
@@ -1331,6 +1347,19 @@ final class CameraManager: NSObject, ObservableObject {
             guard let self, self.movieOutput.isRecording else { return }
             self.movieOutput.stopRecording()
         }
+    }
+
+    private func availableDiskSpaceBytes() -> Int64? {
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory())
+        if let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = values.volumeAvailableCapacityForImportantUsage {
+                return important
+            }
+            if let standard = values.volumeAvailableCapacity {
+                return Int64(standard)
+            }
+        }
+        return nil
     }
 
     // MARK: - Low-Overhead Isolated Audio Metering (Scheduled on sessionQueue for thread safety!)
