@@ -20,7 +20,10 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var recordingDuration: TimeInterval = 0
     @Published var permissionError: String?
-    @Published var startupStatusText: String? = "正在初始化前置相机..."
+    @Published var startupStatusText: String? = "等待激活前置相机..."
+    @Published var videoAuthSummary: String = "未检测"
+    @Published var audioAuthSummary: String = "未检测"
+    @Published var detectedCameraSummary: String = "未检测"
     @Published var activeResolutionLabel: String = "4K 60P SDR"
     @Published var activeShutterLabel: String = "1/100s"
     @Published var activeISOLabel: String = "AUTO"
@@ -77,23 +80,122 @@ final class CameraManager: NSObject, ObservableObject {
         stopTimers()
     }
 
-    // MARK: - Lifecycle & Sequential Permissions (No TCC Collision!)
-    func start(with settings: CameraSettings) {
+    // MARK: - Diagnostics & Permission Helpers
+    func refreshDiagnostics() {
+        let vStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let aStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+            ?? AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
+                mediaType: .video,
+                position: .front
+            ).devices.first
+
+        DispatchQueue.main.async {
+            self.videoAuthSummary = Self.authLabel(vStatus)
+            self.audioAuthSummary = Self.authLabel(aStatus)
+            self.detectedCameraSummary = dev?.localizedName ?? "未检测到前置镜头"
+        }
+    }
+
+    private static func authLabel(_ status: AVAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: return "未询问(0)"
+        case .restricted: return "受限制(1)"
+        case .denied: return "已拒绝(2)"
+        case .authorized: return "已允许(3)"
+        @unknown default: return "未知(\(status.rawValue))"
+        }
+    }
+
+    /// Directly starts AVCaptureSession so iOS cameracaptured triggers the native hardware permission prompt itself.
+    func startSessionDirectly(with settings: CameraSettings) {
         self.currentSettings = settings
-        guard !isStarting else { return }
-        isStarting = true
+        refreshDiagnostics()
 
         DispatchQueue.main.async {
             self.permissionError = nil
-            if !self.isSessionRunning {
-                self.startupStatusText = "正在检查相机权限..."
-            }
+            self.startupStatusText = "正在直连前置 4K 相机硬件..."
         }
 
-        requestCameraThenMic { [weak self] videoGranted, audioGranted in
+        sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.logger.info("Permissions resolved: video=\(videoGranted), audio=\(audioGranted)")
+            let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            let includeAudio = (audioStatus == .authorized || audioStatus == .notDetermined)
 
+            if !self.isConfigured {
+                self.configureCaptureSession(settings: settings, includeAudio: includeAudio)
+            }
+
+            if !self.session.isRunning {
+                self.logger.info("Direct start: calling session.startRunning()")
+                self.session.startRunning()
+            }
+
+            let running = self.session.isRunning
+            let hasVideoConn = self.movieOutput.connection(with: .video)?.isActive ?? false
+            self.logger.info("Direct start result: running=\(running), videoConnActive=\(hasVideoConn)")
+            self.refreshDiagnostics()
+
+            DispatchQueue.main.async {
+                self.isStarting = false
+                self.isSessionRunning = running
+                if running {
+                    self.startupStatusText = nil
+                    self.startMeteringTimer()
+                    self.refreshAudioRouteInfo()
+                } else {
+                    self.startupStatusText = "直连启动失败（请检查系统相机权限）"
+                }
+            }
+
+            if running {
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
+                    self.applyWhiteBalance(settings: latest)
+                    self.applyExposure(settings: latest)
+                }
+            }
+        }
+    }
+
+    // MARK: - Lifecycle & Sequential Permissions (No TCC Collision!)
+    func start(with settings: CameraSettings, forcePrompt: Bool = false) {
+        self.currentSettings = settings
+        refreshDiagnostics()
+
+        let vStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        if vStatus == .authorized {
+            startSessionDirectly(with: settings)
+            return
+        }
+
+        if vStatus == .denied || vStatus == .restricted {
+            DispatchQueue.main.async {
+                self.isStarting = false
+                self.startupStatusText = nil
+                self.permissionError = "相机权限已被拒绝，请在「设置 → 原感提词」中开启相机"
+            }
+            return
+        }
+
+        // If .notDetermined and not triggered by user tap, wait briefly or let user tap button cleanly
+        if !forcePrompt {
+            DispatchQueue.main.async {
+                self.startupStatusText = "请点击下方按钮授权前置相机"
+            }
+            return
+        }
+
+        DispatchQueue.main.async {
+            self.permissionError = nil
+            self.startupStatusText = "正在向系统请求相机权限..."
+        }
+
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] videoGranted in
+            guard let self else { return }
+            self.refreshDiagnostics()
             guard videoGranted else {
                 DispatchQueue.main.async {
                     self.isStarting = false
@@ -103,78 +205,19 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            DispatchQueue.main.async {
-                self.startupStatusText = "正在启动前置 4K 相机..."
-            }
-
-            self.sessionQueue.async { [weak self] in
-                guard let self else { return }
-                if !self.isConfigured {
-                    self.configureCaptureSession(settings: settings, includeAudio: audioGranted)
-                }
-
-                if !self.session.isRunning {
-                    self.logger.info("Calling session.startRunning()")
-                    self.session.startRunning()
-                }
-
-                let running = self.session.isRunning
-                let hasVideoConn = self.movieOutput.connection(with: .video)?.isActive ?? false
-                self.logger.info("Session running=\(running), movieVideoConnActive=\(hasVideoConn)")
-
-                DispatchQueue.main.async {
-                    self.isStarting = false
-                    self.isSessionRunning = running
-                    if running {
-                        self.startupStatusText = audioGranted ? nil : "麦克风未授权（仅画面可用）"
-                        self.startMeteringTimer()
-                        self.refreshAudioRouteInfo()
-                    } else {
-                        self.startupStatusText = "相机启动失败，请点击重试或重启 App"
-                    }
-                }
-
-                if running {
-                    // Let initial auto-exposure settle before applying custom 50Hz shutter & locked WB
-                    self.sessionQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                        guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
-                        self.applyWhiteBalance(settings: latest)
-                        self.applyExposure(settings: latest)
-                    }
-                }
-            }
-        }
-    }
-
-    private func requestCameraThenMic(completion: @escaping (Bool, Bool) -> Void) {
-        let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
-        let handleVideoResult: (Bool) -> Void = { videoGranted in
-            guard videoGranted else {
-                completion(false, false)
-                return
-            }
             let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-            switch audioStatus {
-            case .authorized:
-                completion(true, true)
-            case .notDetermined:
-                AVCaptureDevice.requestAccess(for: .audio) { audioGranted in
-                    completion(true, audioGranted)
+            if audioStatus == .notDetermined {
+                DispatchQueue.main.async {
+                    self.startupStatusText = "正在向系统请求麦克风权限..."
                 }
-            default:
-                completion(true, false)
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                    guard let self else { return }
+                    self.refreshDiagnostics()
+                    self.startSessionDirectly(with: settings)
+                }
+            } else {
+                self.startSessionDirectly(with: settings)
             }
-        }
-
-        switch videoStatus {
-        case .authorized:
-            handleVideoResult(true)
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                handleVideoResult(granted)
-            }
-        default:
-            handleVideoResult(false)
         }
     }
 

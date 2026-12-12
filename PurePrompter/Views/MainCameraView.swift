@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MainCameraView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var settings = CameraSettings()
     @StateObject private var scriptStore = ScriptStore()
     @StateObject private var cameraManager = CameraManager()
@@ -32,21 +33,6 @@ struct MainCameraView: View {
                     .padding(.top, 4)
                     .padding(.horizontal, 12)
 
-                if let statusText = cameraManager.startupStatusText {
-                    Button {
-                        cameraManager.start(with: settings)
-                    } label: {
-                        Text(statusText)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.orange.opacity(0.85))
-                            .clipShape(Capsule())
-                    }
-                    .padding(.top, 6)
-                }
-
                 // Teleprompter pinned directly beneath the front camera lens
                 TeleprompterOverlayView(
                     settings: settings,
@@ -59,6 +45,55 @@ struct MainCameraView: View {
                 .padding(.top, 6)
 
                 Spacer()
+
+                // Interactive Camera Startup & Diagnostics Card (auto-hides as soon as 4K preview is live)
+                if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
+                    VStack(spacing: 10) {
+                        Text(cameraManager.startupStatusText ?? "前置相机待启动")
+                            .font(.subheadline.bold())
+                            .foregroundColor(.yellow)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("相机权限：\(cameraManager.videoAuthSummary)　麦克风：\(cameraManager.audioAuthSummary)")
+                            Text("前置镜头：\(cameraManager.detectedCameraSummary)")
+                        }
+                        .font(.caption.monospaced())
+                        .foregroundColor(.white.opacity(0.85))
+
+                        HStack(spacing: 10) {
+                            Button {
+                                cameraManager.start(with: settings, forcePrompt: true)
+                            } label: {
+                                Text("授权并开启相机")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.black)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(Color.yellow)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+
+                            Button {
+                                cameraManager.startSessionDirectly(with: settings)
+                            } label: {
+                                Text("直连相机硬件")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(Color.white.opacity(0.18))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(Color.black.opacity(0.78))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                }
 
                 // Floating Toast Message (Saved / Deleted / Error)
                 if let toastMessage {
@@ -116,8 +151,16 @@ struct MainCameraView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             setupRecordingCallbacks()
-            // Request ONLY camera -> mic sequentially here; Photos permission is requested when saving first clip.
-            cameraManager.start(with: settings)
+            cameraManager.refreshDiagnostics()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                cameraManager.start(with: settings, forcePrompt: false)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active && !cameraManager.isSessionRunning {
+                cameraManager.refreshDiagnostics()
+                cameraManager.start(with: settings, forcePrompt: false)
+            }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
