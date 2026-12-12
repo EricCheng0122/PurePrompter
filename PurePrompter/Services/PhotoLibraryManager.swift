@@ -19,17 +19,29 @@ final class PhotoLibraryManager: ObservableObject {
         cleanupOrphanedTempVideos()
     }
 
-    /// Removes stale temporary PurePrompter_*.mov files left from previous app runs (never touches Photos library).
+    /// Removes stale temporary PurePrompter_*.mov files older than 24 hours (protects recent failed saves awaiting retry).
     func cleanupOrphanedTempVideos() {
         let tempDir = FileManager.default.temporaryDirectory
+        let cutoffDate = Date().addingTimeInterval(-24 * 60 * 60)
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: tempDir,
-            includingPropertiesForKeys: nil
+            includingPropertiesForKeys: [.contentModificationDateKey]
         ) else { return }
 
         for url in items where url.lastPathComponent.hasPrefix("PurePrompter_") && url.pathExtension.lowercased() == "mov" {
-            try? FileManager.default.removeItem(at: url)
+            let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let modDate, modDate < cutoffDate {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
+    }
+
+    /// Sequentially requests Photos read/write permission ONLY when status is .notDetermined.
+    /// Returns true if denied/restricted after prompt so UI can inform the user.
+    func requestPermissionSequentiallyIfNotDetermined() async -> PHAuthorizationStatus {
+        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard current == .notDetermined else { return current }
+        return await PHPhotoLibrary.requestAuthorization(for: .readWrite)
     }
 
     func requestPermissionIfNeeded() async -> Bool {

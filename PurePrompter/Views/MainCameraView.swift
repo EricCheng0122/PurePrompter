@@ -1,4 +1,11 @@
 import SwiftUI
+import Photos
+
+private struct PendingFailedSave: Equatable {
+    let url: URL
+    let duration: TimeInterval
+    let errorMessage: String
+}
 
 struct MainCameraView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -17,6 +24,10 @@ struct MainCameraView: View {
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
     @State private var lastRecordTapTime: Date = .distantPast
+    @State private var pendingFailedSave: PendingFailedSave?
+    @State private var isRetryingSave: Bool = false
+    @State private var hasTriggeredSequentialPhotosAuth: Bool = false
+    @State private var showPhotosDeniedAlert: Bool = false
 
     var body: some View {
         ZStack {
@@ -127,6 +138,14 @@ struct MainCameraView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
+                // Failed Photo Save Retry Banner (keeps temp file intact until retry succeeds)
+                if !cameraManager.isRecording, let failed = pendingFailedSave {
+                    failedSaveRetryBar(failed)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
                 if showSettingsPanel && !cameraManager.isRecording {
                     // Floating translucent Pro Control Panel with unobstructed live 4K preview above
                     CameraSettingsSheet(
@@ -223,6 +242,16 @@ struct MainCameraView: View {
                 )
             }
         }
+        .alert("未开启相册权限", isPresented: $showPhotosDeniedAlert) {
+            Button("去系统设置开启") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("稍后再说", role: .cancel) {}
+        } message: {
+            Text("录完视频将无法自动存入系统相册。建议前往「设置 → 原感提词 → 照片」开启完全访问，防止素材无法保存。")
+        }
     }
 
     // MARK: - Top Pro Status & Live DJI Mic Audio Meter Bar
@@ -268,6 +297,57 @@ struct MainCameraView: View {
             // Right: Isolated Live Mic Indicator + Dynamic Audio Level Bar (zero full-screen redraws!)
             AudioMeterBadgeView(meter: cameraManager.audioMeter)
         }
+    }
+
+    // MARK: - Failed Save Retry Bar
+    private func failedSaveRetryBar(_ failed: PendingFailedSave) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("相册保存失败（素材已临时保留）")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                Text(failed.errorMessage)
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.85))
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            } label: {
+                Text("去设置")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(Color.white.opacity(0.2))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            Button {
+                guard !isRetryingSave else { return }
+                isRetryingSave = true
+                saveRecordedClipToPhotos(fileURL: failed.url, duration: failed.duration, wasInterrupted: false)
+            } label: {
+                Text(isRetryingSave ? "保存中..." : "重试保存")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(Color.yellow)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .disabled(isRetryingSave)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.red.opacity(0.88))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.25), lineWidth: 1))
     }
 
     // MARK: - Large Thumb-Friendly Last Clip Bar (Review + One-Tap Delete)
@@ -556,25 +636,54 @@ struct MainCameraView: View {
     }
 
     private func setupRecordingCallbacks() {
-        cameraManager.onSessionInterrupted = {
-            isPrompterScrolling = false
-        }
-        cameraManager.onRecordingFinished = { fileURL, duration in
+        cameraManager.onCameraAndMicPermissionsReady = {
+            guard !hasTriggeredSequentialPhotosAuth else { return }
+            hasTriggeredSequentialPhotosAuth = true
             Task {
-                do {
-                    _ = try await photoManager.saveVideoToPhotos(fileURL: fileURL, duration: duration)
+                // Brief pause after camera/mic TCC completion to guarantee strictly sequential system prompts
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                let status = await photoManager.requestPermissionSequentiallyIfNotDetermined()
+                if status == .denied || status == .restricted {
                     await MainActor.run {
-                        showToast("✓ 已自动存进系统相册（\(cameraManager.activeResolutionLabel)）", isError: false)
-                    }
-                } catch {
-                    await MainActor.run {
-                        showToast(error.localizedDescription, isError: true)
+                        showPhotosDeniedAlert = true
                     }
                 }
             }
         }
+        cameraManager.onSessionInterrupted = {
+            isPrompterScrolling = false
+        }
+        cameraManager.onRecordingFinished = { fileURL, duration, wasInterrupted in
+            saveRecordedClipToPhotos(fileURL: fileURL, duration: duration, wasInterrupted: wasInterrupted)
+        }
         cameraManager.onRecordingError = { msg in
             showToast(msg, isError: true)
+        }
+    }
+
+    private func saveRecordedClipToPhotos(fileURL: URL, duration: TimeInterval, wasInterrupted: Bool) {
+        Task {
+            do {
+                _ = try await photoManager.saveVideoToPhotos(fileURL: fileURL, duration: duration)
+                await MainActor.run {
+                    isRetryingSave = false
+                    if pendingFailedSave?.url == fileURL {
+                        pendingFailedSave = nil
+                    }
+                    let prefix = wasInterrupted ? "✓ 因中断已自动保存至相册" : "✓ 已自动存进系统相册"
+                    showToast("\(prefix)（\(cameraManager.activeResolutionLabel)）", isError: false)
+                }
+            } catch {
+                await MainActor.run {
+                    isRetryingSave = false
+                    pendingFailedSave = PendingFailedSave(
+                        url: fileURL,
+                        duration: duration,
+                        errorMessage: error.localizedDescription
+                    )
+                    showToast(error.localizedDescription, isError: true)
+                }
+            }
         }
     }
 

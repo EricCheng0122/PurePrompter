@@ -45,9 +45,12 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var activeISOLabel: String = "AUTO"
     @Published var activeKelvinLabel: String = "自动"
 
-    var onRecordingFinished: ((URL, TimeInterval) -> Void)?
+    /// Called when recording finishes with a playable file: (fileURL, duration, wasInterrupted)
+    var onRecordingFinished: ((URL, TimeInterval, Bool) -> Void)?
     var onRecordingError: ((String) -> Void)?
     var onSessionInterrupted: (() -> Void)?
+    /// Called strictly AFTER camera and microphone authorization flows have both completed (never concurrently with TCC)
+    var onCameraAndMicPermissionsReady: (() -> Void)?
 
     private var currentSettings: CameraSettings?
     private var recordingStartTime: Date?
@@ -253,6 +256,7 @@ final class CameraManager: NSObject, ObservableObject {
                     self.startupStatusText = nil
                     self.startMeteringTimer(isRecording: false)
                     self.refreshAudioRouteInfo()
+                    self.onCameraAndMicPermissionsReady?()
                 } else {
                     self.startupStatusText = "直连启动失败（请检查系统相机权限）"
                 }
@@ -274,7 +278,16 @@ final class CameraManager: NSObject, ObservableObject {
 
         let vStatus = AVCaptureDevice.authorizationStatus(for: .video)
         if vStatus == .authorized {
-            startSessionDirectly(with: settings)
+            let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            if audioStatus == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                    guard let self else { return }
+                    self.refreshDiagnostics()
+                    self.startSessionDirectly(with: settings)
+                }
+            } else {
+                startSessionDirectly(with: settings)
+            }
             return
         }
 
@@ -441,7 +454,8 @@ final class CameraManager: NSObject, ObservableObject {
 
         if session.canAddOutput(movieOutput) {
             session.addOutput(movieOutput)
-            movieOutput.movieFragmentInterval = .invalid
+            // Write fragmented movie headers every 10s so unexpected termination/power loss preserves recorded segments
+            movieOutput.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
         }
 
         configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
@@ -1061,13 +1075,23 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         from connections: [AVCaptureConnection],
         error: Error?
     ) {
-        let elapsed = recordingStartTime.map { Date().timeIntervalSince($0) } ?? TimeInterval(recordingSeconds)
+        let finishedSuccessfully = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? false
+        let isPlayableResult = (error == nil) || finishedSuccessfully
+        let wasInterrupted = (error != nil) && finishedSuccessfully
+
+        if !isPlayableResult {
+            // Remove incomplete/corrupted temp file when recording truly failed
+            try? FileManager.default.removeItem(at: outputFileURL)
+        }
 
         sessionQueue.async { [weak self] in
             self?.restoreColorAndExposureAfterRecording()
         }
 
         DispatchQueue.main.async {
+            // Compute elapsed duration on main thread before resetting recordingStartTime
+            let elapsed = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? TimeInterval(self.recordingSeconds)
+
             self.isRecording = false
             self.recordTimer?.invalidate()
             self.recordTimer = nil
@@ -1077,10 +1101,10 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 self.startMeteringTimer(isRecording: false)
             }
 
-            if let error {
+            if isPlayableResult {
+                self.onRecordingFinished?(outputFileURL, elapsed, wasInterrupted)
+            } else if let error {
                 self.onRecordingError?("录制出错：\(error.localizedDescription)")
-            } else {
-                self.onRecordingFinished?(outputFileURL, elapsed)
             }
         }
     }

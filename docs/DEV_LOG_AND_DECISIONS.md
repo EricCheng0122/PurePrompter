@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.1.0）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.2.1）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -28,13 +28,14 @@
 | **v1.0.6** | 7 | 将全屏遮挡式设置弹窗重构为**底部半透明悬浮专业调参栏**（`色温` / `光与画质` / `提词与成片` 三栏）：调画面参数时自动隐藏提词框留出 65%+ 完整人像预览；拆分 `applyWhiteBalanceLive` / `applyExposureLive` 避免拖动滑块时重复 `beginConfiguration()` 导致卡顿闪屏。 |
 | **v1.1.0** | 8 | 新增原生**后置多镜头拍摄**（`[ 前置 | 0.5x · 1x · 2x · 4x ]`），直调独立物理镜头并持久化默认镜头；切后置自动隐藏提词框并暂停滚词，后置预览与成片始终不镜像。 |
 | **v1.2.0** | 9 | 录制期自动锁定白平衡与曝光（防偏色/防曝光呼吸）；待机自动 ISO 升级为 EMA 滤波 + 滞回宽死区抗呼吸算法；修复脚本全删光后重启复活示例稿的 Bug；音频电平条抽离为独立 `AudioMeterModel` 并录制期降频至 8Hz（零全屏重绘）+ 计时仅按秒刷新；增加启动清理旧临时 4K 缓存、切后台中断保护、触感反馈与 0.35s 快门防连点。 |
+| **v1.2.1** | 10 | **第一批（录制不丢素材）**：① `didFinishRecordingTo` 检查 `AVErrorRecordingSuccessfullyFinishedKey`，来电/切后台中断产生的完整成片照常存相册并提示，真正失败才清残缺临时文件，同时把时长计算挪回主线程避免跨线程竞态；② `movieFragmentInterval` 改为 10 秒定期写入分片头，防断电/杀进程丢片；③ 启动清理临时 `.mov` 改为仅删修改时间超过 24 小时的文件，保护待重试素材；④ 相册保存失败保留临时文件并在界面展示「去设置 / 重试保存」操作条；⑤ 相机与麦克风授权全部完成后串行提前请求一次相册权限（仅 `.notDetermined` 触发），拒绝时明确弹窗提示。 |
 
 ---
 
 ## 三、后续开发必须牢记的 7 条真机铁律（防踩坑）
 
 1. **禁止同时添加 `AVCaptureMovieFileOutput` 和 `AVCaptureAudioDataOutput`**：单用 `AVCaptureMovieFileOutput` 即可完成 4K 录影 + 音频直录 + `audioChannels.first?.averagePowerLevel` 实时电平监测。
-2. **禁止在 App 启动时并发请求多个系统权限（相机 + 相册）**：开屏只顺序处理相机/麦克风；相册权限延迟到保存第一条视频时再触发。
+2. **禁止并发请求多个系统权限（防 TCC 死锁）**：必须严格按 **「相机 → 麦克风 → 相册（仅 `status == .notDetermined` 时在相机与麦克风流程全部完成并短暂间隔后触发）」** 的串行顺序请求，绝不可在 `onAppear` 中同时并发发起多个权限请求。
 3. **禁止写死 `videoRotationAngle = 90`**：必须通过 `AVCaptureDevice.RotationCoordinator` 动态读取 `videoRotationAngleForHorizonLevelPreview` 与 `videoRotationAngleForHorizonLevelCapture`，否则 iPhone 17 Pro Max 前置 18MP 方形传感器会横转 90°。
 4. **拖动色温/亮度滑块时禁止调用 `session.beginConfiguration()`**：必须走 `applyWhiteBalanceLive` / `applyExposureLive` 直接 `device.lockForConfiguration()`，否则实时预览会卡顿黑闪。
 5. **白平衡增益必须严格 Clamp 到 `[1.0, maxWhiteBalanceGain - 0.01]`**：否则极端色温下 `setWhiteBalanceModeLocked` 会抛出 `NSInvalidArgumentException` 闪退。
