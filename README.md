@@ -7,6 +7,12 @@
 > - v1.0.0 → v1.1.0 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
+### 换电脑继续对话：一键接力提示词（点右上角直接复制）
+
+```text
+请先阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解「原感提词」的完整背景、架构和 iPhone 17 Pro Max 排坑铁律，然后帮我继续迭代以下新需求：
+```
+
 ---
 
 ## 核心特性（v1.1.0）
