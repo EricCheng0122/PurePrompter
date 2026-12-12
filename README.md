@@ -1,52 +1,70 @@
 # 原感提词（PurePrompter）
 
-专为 **iPhone 17 Pro Max** 前置口播自拍打造的原生高清提词相机（Swift / SwiftUI + 原生 `AVFoundation`）。
+专为 **iPhone 17 Pro Max** 信息流口播与产品实拍打造的原生高清提词相机（Swift / SwiftUI + 原生 `AVFoundation`）。
+
+> 换电脑继续开发或查看完整历史决策，请直接阅读：
+> - 产品背景与完整需求：[docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md)
+> - v1.0.0 → v1.1.0 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
+> - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
 ---
 
-## 核心特性
+## 核心特性（v1.1.0）
 
-1. **原生 4K 60fps SDR 直出（零美颜、零多余锐化）**
-   - 直接调用苹果前置摄像头硬件编码管线（HEVC），强制关闭杜比 HDR（输出标准 SDR，导入剪映/PR 不发灰）。
-   - 支持切换 **4K 60fps / 4K 50fps / 4K 30fps**。
-   - 预览保持镜面自拍习惯，成片默认**自动翻正**（手拿哈药瓶身/包装时文字为正向），也可在设置里随时切换。
-2. **固定色温 + 50Hz 室内灯光防闪烁**
-   - **固定色温**：支持「自动 / 一键锁定当前色温 / 手动 K 值精调（3000K~7500K + 快捷预设）」，口播全程不飘色。
-   - **50Hz 防闪烁**：开启后锁定 **1/100s**（30fps 下为 1/50s）抗频闪快门，同时内置平滑自动 ISO 回路（并支持曝光补偿 EV 与棚拍锁 ISO）。
+1. **前后置原生 4K 60fps SDR 直出（零美颜、零假锐化）**
+   - 直接调用苹果底层硬件编码管线（HEVC），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰），支持 **4K 60fps / 4K 50fps / 4K 30fps**。
+   - **原生独立多镜头切换**：底部悬浮胶囊 `[ 前置 | 0.5x · 1x · 2x · 4x ]` 直调对应物理镜头（前置 18MP / 后置 0.5x 超广角 / 1x 48MP 主摄 / 2x 无损中焦 / 4x 独立长焦），自动记忆默认镜头。
+   - 前置预览镜像、成片默认自动翻正（手拿产品包装文字为正向，可在设置切换）；后置预览与成片始终正向无镜像。
+2. **专业悬浮实时调参栏（边看人脸边调，零遮挡零卡顿）**
+   - **固定色温**：支持「自动 / 一键锁当前色温 / 手动 K 值（3000K~7500K + 快捷预设 + 色调微调）」。
+   - **50Hz 室内灯光防闪烁**：锁定 **1/100s**（30fps 下为 1/50s）抗频闪快门 + 平滑自动 ISO（支持曝光补偿 EV 与棚拍锁 ISO）。
+   - 调节画面参数时自动隐藏提词框，留出 65%+ 完整人像实时预览。
 3. **大疆外接麦识别 + 实时动态电平条**
-   - 顶部实时显示当前收音设备名（插上 Type-C 大疆麦自动亮绿标提示），配合 10 段动态音量电平条与爆音红框预警，开拍前一眼确认收音正常。
-4. **顺手提词器 & 轻量脚本本**
-   - 提词窗口紧贴顶部前置镜头下方，减少眼神飘移。
-   - **0.1 档精细控速**（1.0x ~ 10.0x），录制中也可随时点 `- / +` 微调或一键暂停/继续滚动。
-   - 手指直接在文字区上下滑动即可跳句定位，无极拖拽底部大热区调节窗口高度。
-   - **前 3 秒钩子高亮**：首段文字自动以暖黄色加粗高亮，内置按产品分类的轻量脚本本，支持**一键粘贴剪贴板（微信/飞书）**。
+   - 顶部实时显示当前收音设备名（插上 Type-C 大疆麦自动亮绿标提示），配合 10 段实时音量电平条与爆音预警。
+4. **顺手提词器 & 口播脚本管理**
+   - 提词框紧贴顶部前置镜头下方减少眼神飘移；切到后置镜头自动隐藏提词框。
+   - 提词框下方对称双胶囊：**`语速 − 3.5x +`**（±0.1 档）与 **`字号 − 28 +`**（±2pt），录制中也可实时调节；手指直接在文字区上下拖滑定位。
+   - 无 3-2-1 倒计时，点红键立刻开录，默认保持当前提词位置不回顶（适配分段拍短句跳切）。
+   - 内置按产品分类的「口播脚本」，支持剪贴板一键粘贴新建，首段前 3 秒钩子自动暖黄色高亮。
 5. **拍完直存相册 + 大按钮一键删废片**
-   - 停录即刻自动保存进 iPhone 系统相册，底部常驻大号 **「已存相册 · 回看」** 与 **「删刚拍废片」** 按钮；删除废片后提词自动回顶，马上开拍下一条。
+   - 停录直接自动存入 iPhone 系统相册，底部常驻大号 **「已存相册 · 回看」** 与 **「删刚拍废片」** 按钮。
 
 ---
 
-## Windows 电脑云端打包 `.ipa` + SideStore 安装步骤
+## 目录结构
 
-无需 Mac，直接利用 GitHub Actions 免费云端 Apple Silicon 编译机生成 `.ipa`：
+```text
+PurePrompter/
+├── project.yml                           # XcodeGen 工程配置（iOS 17.0+, Swift 5）
+├── .github/workflows/build-ipa.yml       # GitHub Actions macos-26 云端自动打 .ipa
+├── docs/
+│   ├── PROJECT_CONTEXT.md                # 业务背景与完整需求规格
+│   ├── DEV_LOG_AND_DECISIONS.md          # v1.0.0 → v1.1.0 迭代记录与 6 条真机铁律
+│   └── CONTINUE_IN_ANTIGRAVITY.md        # 换电脑 Antigravity 一键接力指南
+└── PurePrompter/
+    ├── App/PurePrompterApp.swift
+    ├── Models/
+    │   ├── CameraSettings.swift          # 镜头、帧率、50Hz 防闪烁、色温、提词配置持久化
+    │   └── ScriptItem.swift              # 脚本模型、首段钩子拆分与 JSON 本地存储
+    ├── Services/
+    │   ├── CameraManager.swift           # 原生 AVFoundation 4K SDR 多镜头、RotationCoordinator、色温/快门/电平引擎
+    │   └── PhotoLibraryManager.swift     # 直存系统相册、缩略图、一键删废片
+    ├── Views/
+    │   ├── MainCameraView.swift          # 主拍摄界面、镜头胶囊、电平 HUD、底部控制栏
+    │   ├── CameraPreviewView.swift       # AVCaptureVideoPreviewLayer 预览与点按对焦
+    │   ├── TeleprompterOverlayView.swift # CADisplayLink 丝滑滚动、全区拖滑、语速/字号双胶囊
+    │   ├── CameraSettingsSheet.swift     # 底部半透明实时悬浮调参面板
+    │   ├── ScriptListView.swift          # 分类脚本本与一键粘贴剪贴板
+    │   └── LastClipPlayerView.swift      # 刚拍成片回看与删除页
+    └── Resources/
+        ├── Info.plist
+        └── Assets.xcassets/
+```
 
-### 第一步：推送代码到 GitHub 并自动构建 `.ipa`
-1. 在 [GitHub](https://github.com) 新建一个仓库（例如 `PurePrompter`，设为 **Public** 可无限使用免费 macOS 构建时长；**Private** 也有免费额度）。
-2. 在本目录打开 PowerShell，执行：
-   ```powershell
-   git init
-   git add .
-   git commit -m "init PurePrompter v1"
-   git branch -M main
-   git remote add origin https://github.com/<你的用户名>/PurePrompter.git
-   git push -u origin main
-   ```
-3. 打开 GitHub 仓库顶部的 **Actions** 页面，等待 **`Build PurePrompter iOS IPA`** 跑完（约 2~3 分钟变成绿色勾）。
-4. 点进该次构建记录，在最下方 **Artifacts** 区域点击下载 **`PurePrompter-iOS-IPA`**，解压得到 **`PurePrompter.ipa`**。
+---
 
-### 第二步：用 SideStore 安装到 iPhone 17 Pro Max（之后手机 Wi-Fi 免插线续签）
-1. 首次在 Windows 电脑上按 [SideStore 官方指引](https://sidestore.io/) 用数据线给 iPhone 装好 **SideStore**（同时在 iPhone 上开启「设置 → 隐私与安全性 → 开发者模式」）。
-2. 把刚才下载的 `PurePrompter.ipa` 通过微信文件传输助手、AirDrop 或数据线传到 iPhone 的「文件」App 里。
-3. 打开 iPhone 上的 **SideStore**，确保 WireGuard / StosVPN 已连接，点击左上角 **`+`** 选择 **`PurePrompter.ipa`** 安装即可。
-4. 之后每 7 天在手机上打开 SideStore 点一下 **Refresh All** 即可免电脑续签。
+## 安装到 iPhone（无需 Mac）
 
-> **备选更简单方式（Sideloadly）：** 如果不想折腾 SideStore，也可以在 Windows 安装 [Sideloadly](https://sideloadly.io/)，用 USB-A 转 Type-C 线把 iPhone 17 Pro Max 接到主板后置红色 USB 口，直接把 `PurePrompter.ipa` 拖进 Sideloadly 输入 Apple ID 点 Start 即可装入手机（每 7 天插一次线续签）。
+1. 直接在 [GitHub Releases](https://github.com/EricCheng0122/PurePrompter/releases) 下载最新的 **`PurePrompter.ipa`**（或在推送代码后从 **Actions → PurePrompter-iOS-IPA** 下载最新构建）；
+2. 在 Windows 上打开 [Sideloadly](https://sideloadly.io/)（支持 USB 有线或同 Wi-Fi 无线），选入 `PurePrompter.ipa` 点 **Start** 安装；
+3. 首次安装后在 iPhone 打开 **设置 → 通用 → VPN 与设备管理（信任）** → **隐私与安全性 → 开发者模式（打开并重启）** 即可使用。

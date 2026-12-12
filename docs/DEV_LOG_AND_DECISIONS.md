@@ -1,0 +1,40 @@
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.1.0）
+
+> 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
+
+---
+
+## 一、前期硬件与环境调研结论
+
+1. **主板接口核实**：微星 `X470 Gaming Plus` 后置共 8 个 Type-A（无原生 Type-C）：2 个 USB 2.0（黑）、4 个 USB 3.1 Gen 1（5Gbps，红，分别贴着 HDMI 与 LAN 网口）、**2 个 USB 3.1 Gen 2（10Gbps，红，夹在 LAN 网口与音频/光纤口之间的独立一对红口）**，可跑满 iPhone 17 Pro Max 的 10Gbps USB 3 速度。
+2. **黑苹果评估**：本机黑苹果为 macOS 14.8.9（Sonoma），且 macOS 26 Tahoe / Xcode 26 是 x86_64 终点；iPhone 17 Pro Max 运行 **iOS 27.2**（需要 Xcode 27 / Apple Silicon 才能本地调试）。因此采用 **Windows 本地开发 + GitHub Actions `macos-26` 云端编译（Deployment Target iOS 17.0）+ Sideloadly 签名安装** 方案，无需购买 Mac。
+3. **本机已配置工具**：
+   - `Git` + `GitHub CLI (gh)`（命令行推送需注意 Windows 系统代理，例如 `HTTP_PROXY` / `HTTPS_PROXY`）；
+   - Python `pymobiledevice3`（可通过 USB 直连 iPhone 17 Pro Max 拉取 `.ips` 崩溃日志、查安装信息、抓实时 `syslog` / `tccd` 日志）；
+   - Windows `Sideloadly`（USB / 同 Wi-Fi 签名安装 `.ipa`）。
+
+---
+
+## 二、版本演进时间线
+
+| 版本 | Build | 核心变更与解决的问题 |
+| :--- | :---: | :--- |
+| **v1.0.0** | 1 | 首版完整架构：SwiftUI + `AVFoundation` 4K 60fps SDR + 50Hz 防闪烁 + 固定色温 + 大疆麦电平条 + `CADisplayLink` 提词器 + 脚本本 + 相册直存/删废片 + GitHub Actions 自动出包。 |
+| **v1.0.1** | 2 | 移除同时挂载的 `AVCaptureAudioDataOutput`（消除与 `AVCaptureMovieFileOutput` 的音频通道冲突），改回 `automaticallyConfiguresApplicationAudioSession = true`，`sessionPreset = .inputPriority` 放进 `beginConfiguration()` 内，延后 0.4s 启动自定义快门以完成首帧测光。 |
+| **v1.0.2** | 3 | 通过 USB 拉取 `.ips` 崩溃日志定位真正死因：**启动时 `onAppear` 同时调用 `PHPhotoLibrary.requestAuthorization` 与 `AVCaptureDevice.requestAccess` 导致 TCC 权限死锁**，导致相机未启动、`startRecording` 在无 `liveConnections` 时闪退。彻底移除开屏相册授权请求、增加 `startRecording` 安全守卫、移除 3-2-1 倒计时。 |
+| **v1.0.3** | 4 | 增加 `scenePhase == .active` 激活检测、显式诊断卡片（相机/麦克风状态码 + 镜头检测）与手动授权/直连硬件按钮。随后通过 USB 实时抓取 `tccd` 日志捕获原话 `Delaying prompt for ...`，定位为旧版闪退遗留导致 iOS `tccd` 弹窗队列卡死；**重启 iPhone 后彻底恢复正常出画面**。 |
+| **v1.0.4** | 5 | 真机实拍发现 iPhone 17 Pro Max 前置 18MP 方形传感器在写死 `90°` 时预览与导出均横转 90°；全面改用苹果官方 iOS 17+ **`AVCaptureDevice.RotationCoordinator`**，预览与导出成片全部恢复正向 9:16 竖屏；修正「口播脚本本」错字为「口播脚本」；默认关闭开拍/删废片自动回顶以适配分段跳切口播。 |
+| **v1.0.5** | 6 | 拍摄主界面提词框下方重构为双行对称磨砂胶囊，新增 **「字号 − / +」（±2pt，18~46pt）** 与 **「语速 − / +」（±0.1x）** 并排实时调节。 |
+| **v1.0.6** | 7 | 将全屏遮挡式设置弹窗重构为**底部半透明悬浮专业调参栏**（`色温` / `光与画质` / `提词与成片` 三栏）：调画面参数时自动隐藏提词框留出 65%+ 完整人像预览；拆分 `applyWhiteBalanceLive` / `applyExposureLive` 避免拖动滑块时重复 `beginConfiguration()` 导致卡顿闪屏。 |
+| **v1.1.0** | 8 | 新增原生**后置多镜头拍摄**（`[ 前置 | 0.5x · 1x · 2x · 4x ]`），直调独立物理镜头并持久化默认镜头；切后置自动隐藏提词框并暂停滚词，后置预览与成片始终不镜像。 |
+
+---
+
+## 三、后续开发必须牢记的 6 条真机铁律（防踩坑）
+
+1. **禁止同时添加 `AVCaptureMovieFileOutput` 和 `AVCaptureAudioDataOutput`**：单用 `AVCaptureMovieFileOutput` 即可完成 4K 录影 + 音频直录 + `audioChannels.first?.averagePowerLevel` 实时电平监测。
+2. **禁止在 App 启动时并发请求多个系统权限（相机 + 相册）**：开屏只顺序处理相机/麦克风；相册权限延迟到保存第一条视频时再触发。
+3. **禁止写死 `videoRotationAngle = 90`**：必须通过 `AVCaptureDevice.RotationCoordinator` 动态读取 `videoRotationAngleForHorizonLevelPreview` 与 `videoRotationAngleForHorizonLevelCapture`，否则 iPhone 17 Pro Max 前置 18MP 方形传感器会横转 90°。
+4. **拖动色温/亮度滑块时禁止调用 `session.beginConfiguration()`**：必须走 `applyWhiteBalanceLive` / `applyExposureLive` 直接 `device.lockForConfiguration()`，否则实时预览会卡顿黑闪。
+5. **白平衡增益必须严格 Clamp 到 `[1.0, maxWhiteBalanceGain - 0.01]`**：否则极端色温下 `setWhiteBalanceModeLocked` 会抛出 `NSInvalidArgumentException` 闪退。
+6. **后置摄像头强制关闭镜像**：`RotationCoordinator` 设置预览镜像时必须按 `device.position == .front` 判断；`configureMovieConnection` 同理，后置成片永远 `isVideoMirrored = false`。
