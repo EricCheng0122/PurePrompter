@@ -30,6 +30,14 @@ struct MainCameraView: View {
     @State private var showPhotosDeniedAlert: Bool = false
     @State private var showNoAudioWarningAlert: Bool = false
 
+    private var isPrompterVisible: Bool {
+        settings.selectedLens.isFront && (!showSettingsPanel || settingsPanelTab == .prompter)
+    }
+
+    private var isRecordEngaged: Bool {
+        cameraManager.isRecording || cameraManager.isStartingRecording
+    }
+
     var body: some View {
         ZStack {
             // 1. Full-screen Native 4K Camera Preview
@@ -51,9 +59,19 @@ struct MainCameraView: View {
                     .padding(.top, 4)
                     .padding(.horizontal, 12)
 
-                // Teleprompter pinned directly beneath the front camera lens.
-                // Automatically hidden on Rear Camera and while adjusting Color Temp / Exposure so preview is 100% unobstructed!
-                if settings.selectedLens.isFront && (!showSettingsPanel || settingsPanelTab == .prompter) {
+                // Middle preview area: keeps TeleprompterOverlayView mounted across lens switches & settings drawer
+                // so scroll progress is preserved (hidden via opacity + allowsHitTesting and paused automatically).
+                ZStack(alignment: .top) {
+                    // Tapping open preview area closes the floating Pro Settings Drawer cleanly
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showSettingsPanel = false
+                            }
+                        }
+                        .allowsHitTesting(showSettingsPanel)
+
                     TeleprompterOverlayView(
                         settings: settings,
                         script: scriptStore.activeScript,
@@ -63,18 +81,11 @@ struct MainCameraView: View {
                         onOpenScripts: { showScriptsSheet = true }
                     )
                     .padding(.top, 6)
-                    .transition(.opacity)
+                    .opacity(isPrompterVisible ? 1 : 0)
+                    .allowsHitTesting(isPrompterVisible)
+                    .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
                 }
-
-                // Tapping open preview area closes the floating Pro Settings Drawer cleanly
-                Spacer()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showSettingsPanel = false
-                        }
-                    }
-                    .allowsHitTesting(showSettingsPanel)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 // Interactive Camera Startup & Diagnostics Card (auto-hides as soon as 4K preview is live)
                 if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
@@ -140,14 +151,14 @@ struct MainCameraView: View {
                 }
 
                 // Failed Photo Save Retry Banner (keeps temp file intact until retry succeeds)
-                if !cameraManager.isRecording, let failed = pendingFailedSave {
+                if !isRecordEngaged, let failed = pendingFailedSave {
                     failedSaveRetryBar(failed)
                         .padding(.horizontal, 14)
                         .padding(.bottom, 10)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                if showSettingsPanel && !cameraManager.isRecording {
+                if showSettingsPanel && !isRecordEngaged {
                     // Floating translucent Pro Control Panel with unobstructed live 4K preview above
                     CameraSettingsSheet(
                         settings: settings,
@@ -162,14 +173,14 @@ struct MainCameraView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
                     // Quick Review & One-Tap Delete Last Take Bar (Big thumb-friendly buttons!)
-                    if !cameraManager.isRecording, let clip = photoManager.lastClip {
+                    if !isRecordEngaged, let clip = photoManager.lastClip {
                         lastClipQuickActionBar(clip: clip)
                             .padding(.horizontal, 14)
                             .padding(.bottom, 10)
                     }
 
                     // Physical Lens Switcher Capsule (Front | 0.5x · 1x · 2x · 4x)
-                    if !cameraManager.isRecording && cameraManager.isSessionRunning {
+                    if !isRecordEngaged && cameraManager.isSessionRunning {
                         lensSwitcherBar
                             .padding(.bottom, 12)
                     }
@@ -213,6 +224,11 @@ struct MainCameraView: View {
             cameraManager.refreshDiagnostics()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 cameraManager.start(with: settings, forcePrompt: false)
+            }
+        }
+        .onChange(of: isPrompterVisible) { _, visible in
+            if !visible {
+                isPrompterScrolling = false
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -273,7 +289,7 @@ struct MainCameraView: View {
         HStack(spacing: 8) {
             // Left: Active Lens, Resolution, Shutter (50Hz), WB Kelvin
             Button {
-                if !cameraManager.isRecording {
+                if !isRecordEngaged {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showSettingsPanel.toggle()
                     }
@@ -433,6 +449,7 @@ struct MainCameraView: View {
                 let isSelected = (settings.selectedLens == lens)
                 Button {
                     guard settings.selectedLens != lens else { return }
+                    let previousLens = settings.selectedLens
                     triggerHaptic(.light)
                     withAnimation(.easeInOut(duration: 0.18)) {
                         settings.selectedLens = lens
@@ -440,7 +457,12 @@ struct MainCameraView: View {
                             isPrompterScrolling = false
                         }
                     }
-                    cameraManager.switchLens(to: lens, settings: settings)
+                    cameraManager.switchLens(to: lens, from: previousLens, settings: settings) { rollbackLens in
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            settings.selectedLens = rollbackLens
+                        }
+                        showToast("镜头切换失败，已保持原镜头", isError: true)
+                    }
                 } label: {
                     HStack(spacing: 3) {
                         if lens.isFront {
@@ -493,7 +515,7 @@ struct MainCameraView: View {
 
             HStack(alignment: .center) {
                 // Left Button
-                if !cameraManager.isRecording {
+                if !isRecordEngaged {
                     if settings.selectedLens.isFront {
                         Button {
                             showScriptsSheet = true
@@ -512,10 +534,16 @@ struct MainCameraView: View {
                     } else {
                         // In Rear mode, quick 1-tap button back to Front + Teleprompter
                         Button {
+                            let previousLens = settings.selectedLens
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 settings.selectedLens = .front
                             }
-                            cameraManager.switchLens(to: .front, settings: settings)
+                            cameraManager.switchLens(to: .front, from: previousLens, settings: settings) { rollbackLens in
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    settings.selectedLens = rollbackLens
+                                }
+                                showToast("切换前置失败，已保持原镜头", isError: true)
+                            }
                         } label: {
                             VStack(spacing: 4) {
                                 Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
@@ -551,7 +579,7 @@ struct MainCameraView: View {
 
                 Spacer()
 
-                // Center Big Record / Stop Button
+                // Center Big Record / Stop Button (immediately reflects isStartingRecording to block double-taps)
                 Button {
                     handleRecordButtonTap()
                 } label: {
@@ -560,10 +588,11 @@ struct MainCameraView: View {
                             .stroke(Color.white, lineWidth: 4.5)
                             .frame(width: 80, height: 80)
 
-                        if cameraManager.isRecording {
+                        if isRecordEngaged {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(Color.red)
                                 .frame(width: 34, height: 34)
+                                .opacity(cameraManager.isStartingRecording ? 0.72 : 1.0)
                         } else {
                             Circle()
                                 .fill(Color.red)
@@ -571,11 +600,12 @@ struct MainCameraView: View {
                         }
                     }
                 }
+                .disabled(cameraManager.isStartingRecording)
 
                 Spacer()
 
                 // Right Button
-                if !cameraManager.isRecording {
+                if !isRecordEngaged {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showSettingsPanel = true
@@ -616,6 +646,9 @@ struct MainCameraView: View {
 
     // MARK: - Actions
     private func handleRecordButtonTap() {
+        // Ignore rapid taps while startRecording is still initializing
+        guard !cameraManager.isStartingRecording else { return }
+
         // 0.35s debounce prevents accidental double-tap creating 0-second broken clips
         let now = Date()
         guard now.timeIntervalSince(lastRecordTapTime) >= 0.35 else { return }
@@ -634,12 +667,19 @@ struct MainCameraView: View {
             return
         }
 
+        // Enter intermediate starting state immediately so rapid taps cannot race before didStartRecordingTo
+        cameraManager.isStartingRecording = true
+
         // Validate microphone permission & active audio connection before starting recording
         cameraManager.checkAudioReadyForRecording { isAudioReady in
-            guard !cameraManager.isRecording && cameraManager.isSessionRunning else { return }
+            guard !cameraManager.isRecording && cameraManager.isSessionRunning else {
+                cameraManager.isStartingRecording = false
+                return
+            }
             if isAudioReady {
                 beginRecordingTake()
             } else {
+                cameraManager.isStartingRecording = false
                 isPrompterScrolling = false
                 showNoAudioWarningAlert = true
             }
@@ -647,7 +687,11 @@ struct MainCameraView: View {
     }
 
     private func beginRecordingTake() {
-        guard !cameraManager.isRecording && cameraManager.isSessionRunning else { return }
+        guard !cameraManager.isRecording && cameraManager.isSessionRunning else {
+            cameraManager.isStartingRecording = false
+            return
+        }
+        cameraManager.isStartingRecording = true
         triggerHaptic(.medium)
         if settings.selectedLens.isFront {
             if settings.autoResetOnNewTake {
@@ -664,53 +708,100 @@ struct MainCameraView: View {
     }
 
     private func setupRecordingCallbacks() {
-        cameraManager.onCameraAndMicPermissionsReady = {
-            guard !hasTriggeredSequentialPhotosAuth else { return }
-            hasTriggeredSequentialPhotosAuth = true
+        // Capture Bindings and weak references instead of `self` to avoid strong reference cycles with cameraManager
+        let scrollingBinding = $isPrompterScrolling
+        let hasTriggeredPhotosBinding = $hasTriggeredSequentialPhotosAuth
+        let showPhotosDeniedBinding = $showPhotosDeniedAlert
+        let retryingSaveBinding = $isRetryingSave
+        let failedSaveBinding = $pendingFailedSave
+        let toastMessageBinding = $toastMessage
+        let toastIsErrorBinding = $toastIsError
+
+        cameraManager.onCameraAndMicPermissionsReady = { [weak photoManager] in
+            guard !hasTriggeredPhotosBinding.wrappedValue else { return }
+            hasTriggeredPhotosBinding.wrappedValue = true
             Task {
                 // Brief pause after camera/mic TCC completion to guarantee strictly sequential system prompts
                 try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let photoManager else { return }
                 let status = await photoManager.requestPermissionSequentiallyIfNotDetermined()
                 if status == .denied || status == .restricted {
                     await MainActor.run {
-                        showPhotosDeniedAlert = true
+                        showPhotosDeniedBinding.wrappedValue = true
                     }
                 }
             }
         }
         cameraManager.onSessionInterrupted = {
-            isPrompterScrolling = false
+            scrollingBinding.wrappedValue = false
         }
-        cameraManager.onRecordingFinished = { fileURL, duration, wasInterrupted in
-            saveRecordedClipToPhotos(fileURL: fileURL, duration: duration, wasInterrupted: wasInterrupted)
+        cameraManager.onRecordingFinished = { [weak cameraManager, weak photoManager] fileURL, duration, wasInterrupted in
+            guard let photoManager else { return }
+            let resolutionLabel = cameraManager?.activeResolutionLabel ?? "4K SDR"
+            Self.saveRecordedClipToPhotos(
+                photoManager: photoManager,
+                fileURL: fileURL,
+                duration: duration,
+                wasInterrupted: wasInterrupted,
+                resolutionLabel: resolutionLabel,
+                isRetryingSave: retryingSaveBinding,
+                pendingFailedSave: failedSaveBinding,
+                toastMessage: toastMessageBinding,
+                toastIsError: toastIsErrorBinding
+            )
         }
-        cameraManager.onRecordingError = { msg in
-            isPrompterScrolling = false
-            showToast(msg, isError: true)
+        cameraManager.onRecordingError = { [weak cameraManager] msg in
+            cameraManager?.isStartingRecording = false
+            scrollingBinding.wrappedValue = false
+            Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
         }
     }
 
     private func saveRecordedClipToPhotos(fileURL: URL, duration: TimeInterval, wasInterrupted: Bool) {
+        Self.saveRecordedClipToPhotos(
+            photoManager: photoManager,
+            fileURL: fileURL,
+            duration: duration,
+            wasInterrupted: wasInterrupted,
+            resolutionLabel: cameraManager.activeResolutionLabel,
+            isRetryingSave: $isRetryingSave,
+            pendingFailedSave: $pendingFailedSave,
+            toastMessage: $toastMessage,
+            toastIsError: $toastIsError
+        )
+    }
+
+    private static func saveRecordedClipToPhotos(
+        photoManager: PhotoLibraryManager,
+        fileURL: URL,
+        duration: TimeInterval,
+        wasInterrupted: Bool,
+        resolutionLabel: String,
+        isRetryingSave: Binding<Bool>,
+        pendingFailedSave: Binding<PendingFailedSave?>,
+        toastMessage: Binding<String?>,
+        toastIsError: Binding<Bool>
+    ) {
         Task {
             do {
                 _ = try await photoManager.saveVideoToPhotos(fileURL: fileURL, duration: duration)
                 await MainActor.run {
-                    isRetryingSave = false
-                    if pendingFailedSave?.url == fileURL {
-                        pendingFailedSave = nil
+                    isRetryingSave.wrappedValue = false
+                    if pendingFailedSave.wrappedValue?.url == fileURL {
+                        pendingFailedSave.wrappedValue = nil
                     }
                     let prefix = wasInterrupted ? "✓ 因中断已自动保存至相册" : "✓ 已自动存进系统相册"
-                    showToast("\(prefix)（\(cameraManager.activeResolutionLabel)）", isError: false)
+                    Self.presentToast("\(prefix)（\(resolutionLabel)）", isError: false, toastMessage: toastMessage, toastIsError: toastIsError)
                 }
             } catch {
                 await MainActor.run {
-                    isRetryingSave = false
-                    pendingFailedSave = PendingFailedSave(
+                    isRetryingSave.wrappedValue = false
+                    pendingFailedSave.wrappedValue = PendingFailedSave(
                         url: fileURL,
                         duration: duration,
                         errorMessage: error.localizedDescription
                     )
-                    showToast(error.localizedDescription, isError: true)
+                    Self.presentToast(error.localizedDescription, isError: true, toastMessage: toastMessage, toastIsError: toastIsError)
                 }
             }
         }
@@ -728,14 +819,23 @@ struct MainCameraView: View {
     }
 
     private func showToast(_ text: String, isError: Bool) {
+        Self.presentToast(text, isError: isError, toastMessage: $toastMessage, toastIsError: $toastIsError)
+    }
+
+    private static func presentToast(
+        _ text: String,
+        isError: Bool,
+        toastMessage: Binding<String?>,
+        toastIsError: Binding<Bool>
+    ) {
         withAnimation {
-            toastMessage = text
-            toastIsError = isError
+            toastMessage.wrappedValue = text
+            toastIsError.wrappedValue = isError
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
             withAnimation {
-                if toastMessage == text {
-                    toastMessage = nil
+                if toastMessage.wrappedValue == text {
+                    toastMessage.wrappedValue = nil
                 }
             }
         }

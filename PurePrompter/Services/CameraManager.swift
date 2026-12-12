@@ -32,6 +32,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - Published Live State (Low-frequency only!)
     @Published var isSessionRunning = false
+    @Published var isStartingRecording = false
     @Published var isRecording = false
     @Published var recordingSeconds: Int = 0
     @Published var permissionError: String?
@@ -61,6 +62,11 @@ final class CameraManager: NSObject, ObservableObject {
     private var isStarting = false
     private var shouldPauseSessionAfterRecording = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var pendingFocusRestoreWorkItem: DispatchWorkItem?
+
+    // Prevent circular re-apply when lockCurrentWhiteBalance writes rounded Kelvin/Tint back to CameraSettings
+    private(set) var isSyncingLockedWhiteBalanceFromHardware = false
+    private var hardwareLockedWBSnapshot: (kelvin: Float, tint: Float)?
 
     // Anti-breathing EMA state for standby Auto-ISO
     private var filteredErrorEV: Float = 0.0
@@ -274,7 +280,8 @@ final class CameraManager: NSObject, ObservableObject {
 
             if running {
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
+                    guard let self, self.session.isRunning, !self.movieOutput.isRecording,
+                          let latest = self.currentSettings else { return }
                     self.applyWhiteBalance(settings: latest)
                     self.applyExposure(settings: latest)
                 }
@@ -351,24 +358,24 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func stop() {
-        DispatchQueue.main.async {
-            self.recordTimer?.invalidate()
-            self.recordTimer = nil
-        }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.shouldPauseSessionAfterRecording = false
-            self.stopAutoISOLoop()
-            self.stopMeteringTimerOnSessionQueue()
+            self.pendingFocusRestoreWorkItem?.cancel()
+            self.pendingFocusRestoreWorkItem = nil
+
             if self.movieOutput.isRecording {
+                // Defer stopping session & timers until didFinishRecordingTo finishes finalizing the clip
+                self.shouldPauseSessionAfterRecording = true
                 self.movieOutput.stopRecording()
-            }
-            if self.session.isRunning {
-                self.session.stopRunning()
-            }
-            DispatchQueue.main.async {
-                self.isSessionRunning = false
-                self.isStarting = false
+            } else {
+                self.shouldPauseSessionAfterRecording = false
+                DispatchQueue.main.async {
+                    self.recordTimer?.invalidate()
+                    self.recordTimer = nil
+                    self.isStarting = false
+                    self.isStartingRecording = false
+                }
+                self.pauseSessionAndTimersOnSessionQueue()
             }
         }
     }
@@ -686,12 +693,37 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - Switch Physical Lens Smoothly (Front / 0.5x / 1x / 2x / 4x)
-    func switchLens(to lens: CameraLensOption, settings: CameraSettings) {
+    func switchLens(
+        to lens: CameraLensOption,
+        from previousLens: CameraLensOption,
+        settings: CameraSettings,
+        onFailure: ((CameraLensOption) -> Void)? = nil
+    ) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured, !self.movieOutput.isRecording else { return }
-            guard let targetDevice = self.resolveDevice(for: lens) else { return }
+            guard let self else { return }
 
+            func rollbackToPreviousLens(restoreExposure: Bool) {
+                if restoreExposure && self.session.isRunning {
+                    self.applyExposure(settings: settings)
+                }
+                DispatchQueue.main.async {
+                    settings.selectedLens = previousLens
+                    onFailure?(previousLens)
+                }
+            }
+
+            guard self.isConfigured, !self.movieOutput.isRecording else {
+                rollbackToPreviousLens(restoreExposure: false)
+                return
+            }
+            guard let targetDevice = self.resolveDevice(for: lens) else {
+                rollbackToPreviousLens(restoreExposure: false)
+                return
+            }
+
+            self.pendingFocusRestoreWorkItem?.cancel()
+            self.pendingFocusRestoreWorkItem = nil
             self.stopAutoISOLoop()
             self.filteredErrorEV = 0.0
             self.isActivelyAdjustingISO = false
@@ -710,7 +742,8 @@ final class CameraManager: NSObject, ObservableObject {
                 let newInput = try AVCaptureDeviceInput(device: targetDevice)
 
                 self.session.beginConfiguration()
-                if let oldInput = self.videoInput {
+                let previousInput = self.videoInput
+                if let oldInput = previousInput {
                     self.session.removeInput(oldInput)
                 }
 
@@ -718,9 +751,13 @@ final class CameraManager: NSObject, ObservableObject {
                     self.session.addInput(newInput)
                     self.videoInput = newInput
                     self.videoDevice = targetDevice
-                } else if let oldInput = self.videoInput, self.session.canAddInput(oldInput) {
-                    self.session.addInput(oldInput)
+                } else {
+                    if let oldInput = previousInput, self.session.canAddInput(oldInput) {
+                        self.session.addInput(oldInput)
+                    }
                     self.session.commitConfiguration()
+                    self.logger.error("AVCaptureSession refused to add lens input for \(lens.rawValue)")
+                    rollbackToPreviousLens(restoreExposure: true)
                     return
                 }
 
@@ -742,12 +779,14 @@ final class CameraManager: NSObject, ObservableObject {
                 }
 
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
+                    guard let self, self.session.isRunning, !self.movieOutput.isRecording,
+                          let latest = self.currentSettings else { return }
                     self.applyWhiteBalance(settings: latest)
                     self.applyExposure(settings: latest)
                 }
             } catch {
                 self.logger.error("Failed to switch lens to \(lens.rawValue): \(error.localizedDescription)")
+                rollbackToPreviousLens(restoreExposure: true)
             }
         }
     }
@@ -792,6 +831,14 @@ final class CameraManager: NSObject, ObservableObject {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
             guard let self, self.isConfigured, self.session.isRunning, !self.movieOutput.isRecording else { return }
+            // Skip circular re-apply right after lockCurrentWhiteBalance wrote rounded Kelvin/Tint back to settings
+            if settings.wbMode == .lockedCurrent,
+               let snap = self.hardwareLockedWBSnapshot,
+               abs(snap.kelvin - settings.wbKelvin) < 0.01,
+               abs(snap.tint - settings.wbTint) < 0.01 {
+                return
+            }
+            self.hardwareLockedWBSnapshot = nil
             self.applyWhiteBalance(settings: settings)
         }
     }
@@ -801,6 +848,30 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self, self.isConfigured, self.session.isRunning, !self.movieOutput.isRecording else { return }
             self.applyExposure(settings: settings)
+        }
+    }
+
+    /// Updates EV bias live without restarting autoISOTimer or clearing EMA state under 50Hz anti-flicker mode.
+    func applyExposureBiasLive(_ settings: CameraSettings) {
+        self.currentSettings = settings
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, self.session.isRunning, !self.movieOutput.isRecording else { return }
+            if settings.antiFlicker50Hz {
+                guard !settings.lockISO else { return }
+                if self.autoISOTimer == nil {
+                    self.startAutoISOLoop(shutterDenominator: settings.frameRate.antiFlickerShutterDenominator)
+                }
+                // Let the running Auto-ISO loop respond immediately to the new EV target without resetting filteredErrorEV
+                self.isActivelyAdjustingISO = true
+            } else {
+                guard let device = self.videoDevice else { return }
+                do {
+                    try device.lockForConfiguration()
+                    let clampedBias = min(max(settings.exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
+                    device.setExposureTargetBias(clampedBias, completionHandler: nil)
+                    device.unlockForConfiguration()
+                } catch {}
+            }
         }
     }
 
@@ -935,13 +1006,18 @@ final class CameraManager: NSObject, ObservableObject {
                     device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
                 }
                 device.unlockForConfiguration()
+                self.hardwareLockedWBSnapshot = (kelvin: roundedK, tint: roundedTint)
             } catch {}
 
             DispatchQueue.main.async {
+                self.isSyncingLockedWhiteBalanceFromHardware = true
                 settings.wbKelvin = roundedK
                 settings.wbTint = roundedTint
                 settings.wbMode = .lockedCurrent
                 self.activeKelvinLabel = "\(Int(roundedK))K 锁"
+                DispatchQueue.main.async {
+                    self.isSyncingLockedWhiteBalanceFromHardware = false
+                }
             }
         }
     }
@@ -975,13 +1051,15 @@ final class CameraManager: NSObject, ObservableObject {
         } catch {}
     }
 
-    /// Automatically freezes current white balance & exposure during recording so footage never shifts color or breathes.
+    /// Automatically freezes current white balance & exposure during recording when enabled so footage never shifts color or breathes.
     private func lockColorAndExposureForRecordingIfNeeded(settings: CameraSettings) {
         guard let device = videoDevice else { return }
         didAutoLockWBForRecording = false
         didAutoLockExposureForRecording = false
 
-        // 1. ALWAYS lock White Balance during recording if currently in Auto mode (prevents mid-take color shift!)
+        guard settings.lockExposureAndWBDuringRecording else { return }
+
+        // 1. Lock White Balance during recording if currently in Auto mode (prevents mid-take color shift!)
         if settings.wbMode == .auto && device.isWhiteBalanceModeSupported(.locked) {
             let gains = clampedGains(device.deviceWhiteBalanceGains, maxGain: device.maxWhiteBalanceGain)
             let tempTint = device.temperatureAndTintValues(for: gains)
@@ -997,28 +1075,26 @@ final class CameraManager: NSObject, ObservableObject {
             } catch {}
         }
 
-        // 2. Lock Exposure / ISO during recording when enabled (prevents exposure breathing when raising product bottles!)
-        if settings.lockExposureAndWBDuringRecording {
-            if settings.antiFlicker50Hz {
-                if !settings.lockISO {
-                    stopAutoISOLoop()
-                    didAutoLockExposureForRecording = true
-                    let lockedISO = Int(device.iso)
-                    DispatchQueue.main.async {
-                        self.activeISOLabel = "ISO \(lockedISO) 录锁"
-                    }
+        // 2. Lock Exposure / ISO during recording (prevents exposure breathing when raising product bottles!)
+        if settings.antiFlicker50Hz {
+            if !settings.lockISO {
+                stopAutoISOLoop()
+                didAutoLockExposureForRecording = true
+                let lockedISO = Int(device.iso)
+                DispatchQueue.main.async {
+                    self.activeISOLabel = "ISO \(lockedISO) 录锁"
                 }
-            } else if device.isExposureModeSupported(.locked) {
-                do {
-                    try device.lockForConfiguration()
-                    device.exposureMode = .locked
-                    device.unlockForConfiguration()
-                    didAutoLockExposureForRecording = true
-                    DispatchQueue.main.async {
-                        self.activeISOLabel = "曝光录锁"
-                    }
-                } catch {}
             }
+        } else if device.isExposureModeSupported(.locked) {
+            do {
+                try device.lockForConfiguration()
+                device.exposureMode = .locked
+                device.unlockForConfiguration()
+                didAutoLockExposureForRecording = true
+                DispatchQueue.main.async {
+                    self.activeISOLabel = "曝光录锁"
+                }
+            } catch {}
         }
     }
 
@@ -1162,11 +1238,22 @@ final class CameraManager: NSObject, ObservableObject {
     func focus(at devicePoint: CGPoint) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice else { return }
+            self.pendingFocusRestoreWorkItem?.cancel()
+            self.pendingFocusRestoreWorkItem = nil
+
+            var shouldScheduleContinuousRestore = false
             do {
                 try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.autoFocus) {
+                if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = devicePoint
-                    device.focusMode = .autoFocus
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    } else if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                        shouldScheduleContinuousRestore = true
+                    }
+                } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
                 }
                 if device.isExposurePointOfInterestSupported
                     && !self.movieOutput.isRecording
@@ -1178,15 +1265,37 @@ final class CameraManager: NSObject, ObservableObject {
                 }
                 device.unlockForConfiguration()
             } catch {}
+
+            if shouldScheduleContinuousRestore {
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self, let currentDevice = self.videoDevice, currentDevice === device else { return }
+                    guard currentDevice.isFocusModeSupported(.continuousAutoFocus) else { return }
+                    do {
+                        try currentDevice.lockForConfiguration()
+                        currentDevice.focusMode = .continuousAutoFocus
+                        currentDevice.unlockForConfiguration()
+                    } catch {}
+                }
+                self.pendingFocusRestoreWorkItem = workItem
+                self.sessionQueue.asyncAfter(deadline: .now() + 3.0, execute: workItem)
+            }
         }
     }
 
     // MARK: - Recording Control
     func startRecording(settings: CameraSettings) {
         self.currentSettings = settings
+        DispatchQueue.main.async {
+            self.isStartingRecording = true
+        }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard !self.movieOutput.isRecording else { return }
+            guard !self.movieOutput.isRecording else {
+                DispatchQueue.main.async {
+                    self.isStartingRecording = false
+                }
+                return
+            }
 
             guard self.isConfigured,
                   self.session.isRunning,
@@ -1194,6 +1303,7 @@ final class CameraManager: NSObject, ObservableObject {
                   videoConn.isEnabled,
                   videoConn.isActive else {
                 DispatchQueue.main.async {
+                    self.isStartingRecording = false
                     self.onRecordingError?("相机尚未就绪，请稍候或检查相机权限")
                 }
                 self.start(with: settings)
@@ -1279,6 +1389,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
             self?.startMeteringTimerOnSessionQueue(isRecording: true)
         }
         DispatchQueue.main.async {
+            self.isStartingRecording = false
             self.isRecording = true
             self.recordingStartTime = Date()
             self.recordingSeconds = 0
@@ -1314,6 +1425,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
             // Compute elapsed duration on main thread before resetting recordingStartTime
             let elapsed = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? TimeInterval(self.recordingSeconds)
 
+            self.isStartingRecording = false
             self.isRecording = false
             self.recordTimer?.invalidate()
             self.recordTimer = nil

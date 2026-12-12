@@ -102,12 +102,21 @@ struct CameraSettingsSheet: View {
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
         // Live zero-stutter hardware callbacks
-        .onChange(of: settings.wbMode) { _, _ in cameraManager.applyWhiteBalanceLive(settings) }
-        .onChange(of: settings.wbKelvin) { _, _ in cameraManager.applyWhiteBalanceLive(settings) }
-        .onChange(of: settings.wbTint) { _, _ in cameraManager.applyWhiteBalanceLive(settings) }
+        .onChange(of: settings.wbMode) { _, _ in
+            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
+            cameraManager.applyWhiteBalanceLive(settings)
+        }
+        .onChange(of: settings.wbKelvin) { _, _ in
+            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
+            cameraManager.applyWhiteBalanceLive(settings)
+        }
+        .onChange(of: settings.wbTint) { _, _ in
+            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
+            cameraManager.applyWhiteBalanceLive(settings)
+        }
         .onChange(of: settings.antiFlicker50Hz) { _, _ in cameraManager.applyExposureLive(settings) }
         .onChange(of: settings.lockISO) { _, _ in cameraManager.applyExposureLive(settings) }
-        .onChange(of: settings.exposureBias) { _, _ in cameraManager.applyExposureLive(settings) }
+        .onChange(of: settings.exposureBias) { _, _ in cameraManager.applyExposureBiasLive(settings) }
         .onChange(of: settings.frameRate) { _, _ in cameraManager.applySettings(settings) }
         .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
     }
@@ -189,6 +198,7 @@ struct CameraSettingsSheet: View {
                     Slider(value: $settings.wbKelvin, in: 3000...7500, step: 50)
                         .tint(.orange)
                         .onChange(of: settings.wbKelvin) { _, _ in
+                            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
                             if settings.wbMode == .auto {
                                 settings.wbMode = .manualKelvin
                             }
@@ -213,6 +223,7 @@ struct CameraSettingsSheet: View {
                 Slider(value: $settings.wbTint, in: -40...40, step: 1)
                     .tint(.pink)
                     .onChange(of: settings.wbTint) { _, _ in
+                        guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
                         if settings.wbMode == .auto {
                             settings.wbMode = .manualKelvin
                         }
@@ -301,10 +312,11 @@ struct CameraSettingsSheet: View {
                 .disabled(!settings.antiFlicker50Hz)
             }
 
-            // Live Exposure Brightness Slider (EV)
+            // Live Exposure Brightness Slider (EV) — disabled when 50Hz + Lock ISO are both active
+            let isEVSliderDisabled = settings.antiFlicker50Hz && settings.lockISO
             VStack(spacing: 6) {
                 HStack {
-                    Text("画面亮度（曝光补偿 EV）")
+                    Text(isEVSliderDisabled ? "画面亮度（已锁 ISO，暂不可调）" : "画面亮度（曝光补偿 EV）")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.8))
                     Spacer()
@@ -321,11 +333,14 @@ struct CameraSettingsSheet: View {
                         .background(Color.white.opacity(0.15))
                         .foregroundColor(.white)
                         .clipShape(Capsule())
+                        .disabled(isEVSliderDisabled)
                     }
                 }
                 Slider(value: $settings.exposureBias, in: -2.0...2.0, step: 0.1)
                     .tint(.yellow)
+                    .disabled(isEVSliderDisabled)
             }
+            .opacity(isEVSliderDisabled ? 0.45 : 1.0)
 
             // Lock exposure & WB automatically during recording (anti-breathing & anti-color-shift)
             Toggle(isOn: $settings.lockExposureAndWBDuringRecording) {

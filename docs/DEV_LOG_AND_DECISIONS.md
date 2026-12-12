@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.2.2）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.2.3）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -30,6 +30,7 @@
 | **v1.2.0** | 9 | 录制期自动锁定白平衡与曝光（防偏色/防曝光呼吸）；待机自动 ISO 升级为 EMA 滤波 + 滞回宽死区抗呼吸算法；修复脚本全删光后重启复活示例稿的 Bug；音频电平条抽离为独立 `AudioMeterModel` 并录制期降频至 8Hz（零全屏重绘）+ 计时仅按秒刷新；增加启动清理旧临时 4K 缓存、切后台中断保护、触感反馈与 0.35s 快门防连点。 |
 | **v1.2.1** | 10 | **第一批（录制不丢素材）**：① `didFinishRecordingTo` 检查 `AVErrorRecordingSuccessfullyFinishedKey`，来电/切后台中断产生的完整成片照常存相册并提示，真正失败才清残缺临时文件，同时把时长计算挪回主线程避免跨线程竞态；② `movieFragmentInterval` 改为 10 秒定期写入分片头，防断电/杀进程丢片；③ 启动清理临时 `.mov` 改为仅删修改时间超过 24 小时的文件，保护待重试素材；④ 相册保存失败保留临时文件并在界面展示「去设置 / 重试保存」操作条；⑤ 相机与麦克风授权全部完成后串行提前请求一次相册权限（仅 `.notDetermined` 触发），拒绝时明确弹窗提示。 |
 | **v1.2.2** | 11 | **第二批（无声录制防护 + 前后台生命周期 + 定时器安全 + 回看界面排版）**：⑥ `startSessionDirectly` / 回前台 / 中断恢复时在 `sessionQueue` 自动检查麦克风后补授权并补加音频输入，移除 `try?` 改为 `Logger` 记录错误；⑦ 开录前在 `sessionQueue` 校验麦克风权限与活跃音频连接，异常时弹窗警告「当前没有声音，录出来是无声视频」并提供「去设置开启 / 仍然录制」，取消或去设置不误滚提词；⑧ 完善前后台与系统中断恢复：进后台若在录制则先 `stopRecording` 并等 `didFinishRecordingTo` 触发保存后再停定时器与 `session.stopRunning()`（未录制直接停），回前台与 `handleSessionInterruptionEnded` 完整重启 session、重应用白平衡/曝光、重启电平定时器并刷新音频路由；⑨ `SmoothPrompterTextView` 补全 `dismantleUIView` 销毁 `CADisplayLink` 防泄漏并限制 `preferredFrameRateRange` 为 30~60Hz 降耗；⑩ 电平定时器改至 `sessionQueue` 消除与 session 重配置并发竞态、`refreshAudioRouteInfo()` 补充无输入回退分支、`onRecordingError` 补上 `isPrompterScrolling = false`；另修复 `LastClipPlayerView` 回看页采用三段式 `VStack` 分离播放器与底/顶部按钮，彻底解决底部按钮与视频进度条重合（及右上角关闭按钮遮挡静音图标）问题。 |
+| **v1.2.3** | 12 | **第三批（对焦、提词与调参状态一致性）**：⑪ `focus(at:)` 设点后优先使用 `.continuousAutoFocus` 持续追焦，若设备不支持则退回 `.autoFocus` 并在 3 秒后自动恢复 `.continuousAutoFocus`；⑫ `switchLens` 失败分支恢复当前镜头曝光控制并在主线程回滚 `settings.selectedLens`，保证 UI 高亮、持久化与实际硬件一致；⑬ 启动后 0.5s 和切镜头后 0.3s 的延时 `applyWhiteBalance` / `applyExposure` 增加 `!movieOutput.isRecording` 守卫，防立刻开录开头跳色跳亮度；⑭ `stop()` 在正在录制时改为标记等待 `didFinishRecordingTo` 收尾后再停 session，防截断封包；⑮ 新增 `isStartingRecording` 中间态屏蔽开录异步期连点，`setupRecordingCallbacks` 改为 `[weak cameraManager, weak photoManager]` + `Binding` 消除强引用循环；⑯ `TeleprompterOverlayView` 改为常驻并用 `.opacity` + `.allowsHitTesting` 显隐（隐藏时自动停滚），切后置或开参数面板再回来保留提词滚动进度；⑰ 三处调参一致性修复：白平衡自动录锁移入 `lockExposureAndWBDuringRecording` 开关内；「锁定当前」色温回写设置时通过同步标志 + 硬件快照双重防回环跳色；50Hz 下调 EV 走专用 `applyExposureBiasLive` 不重启 `autoISOTimer` 或清零 `filteredErrorEV` 保持跟手，且 `antiFlicker50Hz && lockISO` 时面板禁用 EV 滑块。 |
 
 ---
 
