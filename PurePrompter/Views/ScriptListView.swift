@@ -135,7 +135,7 @@ struct ScriptListView: View {
                 }
                 .listStyle(.plain)
             }
-            .navigationTitle("口播脚本本")
+            .navigationTitle("口播脚本")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

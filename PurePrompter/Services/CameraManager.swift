@@ -14,6 +14,11 @@ final class CameraManager: NSObject, ObservableObject {
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private let movieOutput = AVCaptureMovieFileOutput()
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var previewRotationObservation: NSKeyValueObservation?
+    private var captureRotationObservation: NSKeyValueObservation?
+    private var currentCaptureRotationAngle: CGFloat = 0
 
     // MARK: - Published Live State
     @Published var isSessionRunning = false
@@ -77,7 +82,71 @@ final class CameraManager: NSObject, ObservableObject {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        previewRotationObservation?.invalidate()
+        captureRotationObservation?.invalidate()
         stopTimers()
+    }
+
+    // MARK: - Preview Layer & Official iOS 17+ RotationCoordinator (Fixes iPhone 17 18MP Front Sensor Orientation!)
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        DispatchQueue.main.async {
+            if self.previewLayer === layer && self.rotationCoordinator != nil {
+                return
+            }
+            self.previewLayer = layer
+            if let device = self.videoDevice {
+                self.setupRotationCoordinatorOnMain(device: device, previewLayer: layer)
+            }
+        }
+    }
+
+    private func setupRotationCoordinatorOnMain(device: AVCaptureDevice, previewLayer: AVCaptureVideoPreviewLayer) {
+        previewRotationObservation?.invalidate()
+        captureRotationObservation?.invalidate()
+
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        self.rotationCoordinator = coordinator
+
+        let applyPreviewAngle: (CGFloat) -> Void = { [weak previewLayer] angle in
+            guard let connection = previewLayer?.connection else { return }
+            if connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = true
+            }
+        }
+
+        applyPreviewAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+        previewRotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { _, change in
+            guard let angle = change.newValue else { return }
+            DispatchQueue.main.async {
+                applyPreviewAngle(angle)
+            }
+        }
+
+        let initialCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.currentCaptureRotationAngle = initialCaptureAngle
+            if !self.movieOutput.isRecording, let conn = self.movieOutput.connection(with: .video),
+               conn.isVideoRotationAngleSupported(initialCaptureAngle) {
+                conn.videoRotationAngle = initialCaptureAngle
+            }
+        }
+
+        captureRotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { [weak self] _, change in
+            guard let self, let angle = change.newValue else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self else { return }
+                self.currentCaptureRotationAngle = angle
+                if !self.movieOutput.isRecording, let conn = self.movieOutput.connection(with: .video),
+                   conn.isVideoRotationAngleSupported(angle) {
+                    conn.videoRotationAngle = angle
+                }
+            }
+        }
     }
 
     // MARK: - Diagnostics & Permission Helpers
@@ -349,6 +418,11 @@ final class CameraManager: NSObject, ObservableObject {
         session.commitConfiguration()
         isConfigured = true
         logger.info("configureCaptureSession committed successfully")
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let layer = self.previewLayer else { return }
+            self.setupRotationCoordinatorOnMain(device: device, previewLayer: layer)
+        }
     }
 
     // MARK: - Apply Pro Camera Settings
@@ -457,8 +531,8 @@ final class CameraManager: NSObject, ObservableObject {
     private func configureMovieConnection(mirrorRecordedVideo: Bool) {
         guard let videoConnection = movieOutput.connection(with: .video) else { return }
 
-        if videoConnection.isVideoRotationAngleSupported(90) {
-            videoConnection.videoRotationAngle = 90
+        if videoConnection.isVideoRotationAngleSupported(currentCaptureRotationAngle) {
+            videoConnection.videoRotationAngle = currentCaptureRotationAngle
         }
 
         if videoConnection.isVideoMirroringSupported {

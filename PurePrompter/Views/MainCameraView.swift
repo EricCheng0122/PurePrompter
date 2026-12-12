@@ -21,10 +21,14 @@ struct MainCameraView: View {
             // 1. Full-screen Native 4K Camera Preview
             CameraPreviewView(
                 session: cameraManager.session,
-                isSessionRunning: cameraManager.isSessionRunning
-            ) { devicePoint in
-                cameraManager.focus(at: devicePoint)
-            }
+                isSessionRunning: cameraManager.isSessionRunning,
+                onPreviewLayerReady: { layer in
+                    cameraManager.attachPreviewLayer(layer)
+                },
+                onTapToFocus: { devicePoint in
+                    cameraManager.focus(at: devicePoint)
+                }
+            )
             .ignoresSafeArea()
 
             // 2. Main Overlay Stack
@@ -469,10 +473,7 @@ struct MainCameraView: View {
         let deleted = await photoManager.deleteLastClip()
         await MainActor.run {
             if deleted {
-                if settings.autoResetOnNewTake {
-                    prompterResetToken += 1
-                }
-                showToast("🗑 已从相册删除废片，提词已回顶", isError: false)
+                showToast("🗑 已从相册删除废片", isError: false)
             } else {
                 showToast("已取消删除", isError: false)
             }

@@ -4,6 +4,7 @@ import AVFoundation
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
     let isSessionRunning: Bool
+    var onPreviewLayerReady: ((AVCaptureVideoPreviewLayer) -> Void)?
     var onTapToFocus: ((CGPoint) -> Void)?
 
     func makeUIView(context: Context) -> PreviewContainerView {
@@ -11,6 +12,7 @@ struct CameraPreviewView: UIViewRepresentable {
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
         view.onTapToFocus = onTapToFocus
+        onPreviewLayerReady?(view.previewLayer)
         return view
     }
 
@@ -20,7 +22,7 @@ struct CameraPreviewView: UIViewRepresentable {
         }
         uiView.onTapToFocus = onTapToFocus
         if isSessionRunning {
-            uiView.applyPortraitMirroredConnection()
+            onPreviewLayerReady?(uiView.previewLayer)
         }
     }
 }
@@ -50,19 +52,6 @@ final class PreviewContainerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         previewLayer.frame = bounds
-        applyPortraitMirroredConnection()
-    }
-
-    func applyPortraitMirroredConnection() {
-        guard let connection = previewLayer.connection else { return }
-        if connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90
-        }
-        // Keep preview mirrored like looking into a natural mirror
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = true
-        }
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {

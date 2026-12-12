@@ -156,7 +156,7 @@ struct CameraSettingsSheet: View {
                         }
                     }
 
-                    Toggle("新拍或删废片时提词自动回顶", isOn: $settings.autoResetOnNewTake)
+                    Toggle("开拍时自动提词回顶（默认关闭，方便分段跳切）", isOn: $settings.autoResetOnNewTake)
                 } header: {
                     Text("成片方向与拍摄流程")
                 }

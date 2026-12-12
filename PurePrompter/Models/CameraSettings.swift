@@ -151,7 +151,7 @@ final class CameraSettings: ObservableObject {
         static let overlayOpacity = "pp_overlayOpacity"
         static let prompterHeight = "pp_prompterHeight"
         static let highlightHook = "pp_highlightHook"
-        static let autoResetOnNewTake = "pp_autoResetOnNewTake"
+        static let autoResetOnNewTake = "pp_autoResetOnNewTake_v2"
     }
 
     init() {
@@ -177,7 +177,7 @@ final class CameraSettings: ObservableObject {
         self.overlayOpacity = defaults.object(forKey: Keys.overlayOpacity) as? Double ?? 0.52
         self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 230.0
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
-        self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? true
+        self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false
     }
 
     func adjustSpeed(by delta: Double) {
