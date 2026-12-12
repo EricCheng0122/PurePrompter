@@ -44,3 +44,12 @@
 5. **白平衡增益必须严格 Clamp 到 `[1.0, maxWhiteBalanceGain - 0.01]`**：否则极端色温下 `setWhiteBalanceModeLocked` 会抛出 `NSInvalidArgumentException` 闪退。
 6. **后置摄像头强制关闭镜像**：`RotationCoordinator` 设置预览镜像时必须按 `device.position == .front` 判断；`configureMovieConnection` 同理，后置成片永远 `isVideoMirrored = false`。
 7. **高频 UI 状态（电平条 / 计时）必须与 `CameraManager` 主对象隔离**：音频电平已独立拆入 `AudioMeterModel` 仅由右上角胶囊局部订阅，严禁再把 10Hz+ 高频 `@Published` 放回主 `CameraManager`，避免录制 4K 60fps 时触发整个拍摄页面反复 diff 重绘。
+
+---
+
+## 四、暂缓项与后续演进备忘（供后续迭代参考）
+
+1. 跨线程共享状态全面快照重构（`CameraManager.currentSettings` 等值类型化改造）：`SWIFT_VERSION 5.0` 下暂不大改，后续视需要再排期。
+2. 待机降帧省电、录制计时 UI 进一步隔离优化：待真机长时间连续录影实测发热后再评估。
+3. 外接麦热插拔底层音频流是否真实切换：需带大疆 Mic 真机插拔实录对比音质后再决定是否改动 `handleAudioRouteChange`。
+4. 后续体验增强备忘：`LastClipPlayerView` 回看时暂停相机采集并切扬声器外放、iOS 17.2+ `AVCaptureEventInteraction` 蓝牙/音量键快门、脚本产品分类自定义。
