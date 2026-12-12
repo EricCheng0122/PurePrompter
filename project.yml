@@ -1,0 +1,36 @@
+name: PurePrompter
+options:
+  bundleIdPrefix: com.pureprompter
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    GENERATE_INFOPLIST_FILE: NO
+
+targets:
+  PurePrompter:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: PurePrompter
+        excludes:
+          - "**/*.md"
+          - "Resources/Info.plist"
+    settings:
+      base:
+        INFOPLIST_FILE: PurePrompter/Resources/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera
+        PRODUCT_NAME: PurePrompter
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_BITCODE: NO

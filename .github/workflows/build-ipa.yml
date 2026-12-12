@@ -1,0 +1,54 @@
+name: Build PurePrompter iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode environment
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app for iOS (arm64)
+        run: |
+          xcodebuild \
+            -project PurePrompter.xcodeproj \
+            -scheme PurePrompter \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package PurePrompter.ipa (for SideStore / Sideloadly)
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/PurePrompter.app build/ipa/Payload/
+          cd build/ipa
+          zip -r -y ../PurePrompter.ipa Payload
+          ls -lh ../PurePrompter.ipa
+
+      - name: Upload PurePrompter.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PurePrompter-iOS-IPA
+          path: build/PurePrompter.ipa
+          retention-days: 30

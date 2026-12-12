@@ -1,0 +1,523 @@
+import SwiftUI
+
+struct MainCameraView: View {
+    @StateObject private var settings = CameraSettings()
+    @StateObject private var scriptStore = ScriptStore()
+    @StateObject private var cameraManager = CameraManager()
+    @StateObject private var photoManager = PhotoLibraryManager()
+
+    @State private var isPrompterScrolling = false
+    @State private var prompterResetToken = 0
+    @State private var showScriptsSheet = false
+    @State private var showSettingsSheet = false
+    @State private var showLastClipPlayer = false
+
+    @State private var countdownRemaining: Int = 0
+    @State private var countdownTask: Task<Void, Never>?
+    @State private var toastMessage: String?
+    @State private var toastIsError: Bool = false
+
+    var body: some View {
+        ZStack {
+            // 1. Full-screen Native 4K Camera Preview
+            CameraPreviewView(session: cameraManager.session) { devicePoint in
+                cameraManager.focus(at: devicePoint)
+            }
+            .ignoresSafeArea()
+
+            // 2. Main Overlay Stack
+            VStack(spacing: 0) {
+                topStatusBar
+                    .padding(.top, 4)
+                    .padding(.horizontal, 12)
+
+                // Teleprompter pinned directly beneath the front camera lens
+                TeleprompterOverlayView(
+                    settings: settings,
+                    script: scriptStore.activeScript,
+                    isScrolling: $isPrompterScrolling,
+                    resetToken: $prompterResetToken,
+                    isRecording: cameraManager.isRecording,
+                    onOpenScripts: { showScriptsSheet = true }
+                )
+                .padding(.top, 6)
+
+                Spacer()
+
+                // Floating Toast Message (Saved / Deleted / Error)
+                if let toastMessage {
+                    Text(toastMessage)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(toastIsError ? Color.red.opacity(0.9) : Color.black.opacity(0.78))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                // Quick Review & One-Tap Delete Last Take Bar (Big thumb-friendly buttons!)
+                if !cameraManager.isRecording, countdownRemaining == 0, let clip = photoManager.lastClip {
+                    lastClipQuickActionBar(clip: clip)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 14)
+                }
+
+                // Bottom Control Dock
+                bottomControlBar
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 22)
+            }
+
+            // 3. Center Countdown Overlay
+            if countdownRemaining > 0 {
+                ZStack {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Text("\(countdownRemaining)")
+                            .font(.system(size: 108, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .shadow(color: .black.opacity(0.6), radius: 10)
+                        Text("轻点屏幕取消")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(Capsule())
+                    }
+                }
+                .onTapGesture {
+                    cancelCountdown()
+                }
+            }
+
+            // 4. Camera / Mic Permission Error Overlay
+            if let error = cameraManager.permissionError {
+                VStack(spacing: 16) {
+                    Image(systemName: "camera.fill")
+                        .font(.system(size: 42))
+                        .foregroundColor(.yellow)
+                    Text(error)
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(.white)
+                    Button("前往系统设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.yellow)
+                    .foregroundColor(.black)
+                }
+                .padding(28)
+                .background(Color.black.opacity(0.88))
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .padding(24)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            setupRecordingCallbacks()
+            cameraManager.start(with: settings)
+            Task { _ = await photoManager.requestPermissionIfNeeded() }
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            cancelCountdown()
+            isPrompterScrolling = false
+            cameraManager.stop()
+        }
+        .sheet(isPresented: $showScriptsSheet) {
+            ScriptListView(store: scriptStore)
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            CameraSettingsSheet(settings: settings, cameraManager: cameraManager)
+        }
+        .fullScreenCover(isPresented: $showLastClipPlayer) {
+            if let clip = photoManager.lastClip {
+                LastClipPlayerView(
+                    clip: clip,
+                    fetchAsset: { await photoManager.fetchAVAssetForLastClip() },
+                    onDelete: { await performDeleteLastClip() }
+                )
+            }
+        }
+    }
+
+    // MARK: - Top Pro Status & Live DJI Mic Audio Meter Bar
+    private var topStatusBar: some View {
+        HStack(spacing: 8) {
+            // Left: Resolution, Shutter (50Hz), WB Kelvin
+            Button {
+                if !cameraManager.isRecording {
+                    showSettingsSheet = true
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(cameraManager.activeResolutionLabel)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.45))
+                    Text(cameraManager.activeShutterLabel)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.85))
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.45))
+                    Text(cameraManager.activeKelvinLabel)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.85) : .orange)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.58))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            // Right: Live Mic Indicator + Dynamic Audio Level Bar (DJI Mic monitoring)
+            HStack(spacing: 6) {
+                Image(systemName: cameraManager.isExternalMicConnected ? "mic.badge.plus" : "mic.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(cameraManager.isExternalMicConnected ? .green : .white)
+
+                Text(cameraManager.activeMicName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(cameraManager.isExternalMicConnected ? .green : .white.opacity(0.9))
+                    .lineLimit(1)
+                    .frame(maxWidth: 74, alignment: .leading)
+
+                AudioLevelMeterView(
+                    level: cameraManager.audioLevelNormalized,
+                    isClipping: cameraManager.isAudioClipping
+                )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.58))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(
+                    cameraManager.isAudioClipping ? Color.red : (cameraManager.isExternalMicConnected ? Color.green.opacity(0.6) : Color.clear),
+                    lineWidth: 1.2
+                )
+            )
+        }
+    }
+
+    // MARK: - Large Thumb-Friendly Last Clip Bar (Review + One-Tap Delete)
+    private func lastClipQuickActionBar(clip: RecordedClipInfo) -> some View {
+        HStack(spacing: 10) {
+            // Review Last Clip Button
+            Button {
+                showLastClipPlayer = true
+            } label: {
+                HStack(spacing: 8) {
+                    if let thumb = clip.thumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 34, height: 34)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .shadow(radius: 2)
+                            )
+                    } else {
+                        Image(systemName: "play.circle.fill")
+                            .font(.title3)
+                            .foregroundColor(.white)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("已存相册 · 回看")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(formatDuration(clip.duration))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.75))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 50)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.68))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.2), lineWidth: 1))
+            }
+
+            // Big One-Tap Delete Last Take Button
+            Button {
+                Task { await performDeleteLastClip() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 15, weight: .bold))
+                    Text("删刚拍废片")
+                        .font(.system(size: 14, weight: .bold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 16)
+                .frame(height: 50)
+                .background(Color.red.opacity(0.88))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    // MARK: - Bottom Main Shutter Dock
+    private var bottomControlBar: some View {
+        VStack(spacing: 12) {
+            if cameraManager.isRecording {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 9, height: 9)
+                    Text(formatDuration(cameraManager.recordingDuration))
+                        .font(.system(size: 16, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.65))
+                .clipShape(Capsule())
+            }
+
+            HStack(alignment: .center) {
+                // Left Button: Script Book (hidden while recording to keep focus clean)
+                if !cameraManager.isRecording {
+                    Button {
+                        showScriptsSheet = true
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "text.book.closed.fill")
+                                .font(.system(size: 22))
+                            Text("脚本")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 68, height: 58)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                } else {
+                    // During recording: quick Reset-to-Top button on left
+                    Button {
+                        prompterResetToken += 1
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.system(size: 20, weight: .bold))
+                            Text("词回顶")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 68, height: 58)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+
+                Spacer()
+
+                // Center Big Record / Stop Button
+                Button {
+                    handleRecordButtonTap()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white, lineWidth: 4.5)
+                            .frame(width: 80, height: 80)
+
+                        if cameraManager.isRecording {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.red)
+                                .frame(width: 34, height: 34)
+                        } else {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 64, height: 64)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                // Right Button: Camera & Prompter Settings (or Pause/Resume scroll while recording)
+                if !cameraManager.isRecording {
+                    Button {
+                        showSettingsSheet = true
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 22))
+                            Text("参数")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 68, height: 58)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                } else {
+                    Button {
+                        isPrompterScrolling.toggle()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: isPrompterScrolling ? "pause.fill" : "play.fill")
+                                .font(.system(size: 20, weight: .bold))
+                            Text(isPrompterScrolling ? "停滚" : "续滚")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(isPrompterScrolling ? .black : .white)
+                        .frame(width: 68, height: 58)
+                        .background(isPrompterScrolling ? Color.yellow : Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Actions
+    private func handleRecordButtonTap() {
+        if countdownRemaining > 0 {
+            cancelCountdown()
+            return
+        }
+
+        if cameraManager.isRecording {
+            isPrompterScrolling = false
+            cameraManager.stopRecording()
+            return
+        }
+
+        if settings.autoResetOnNewTake {
+            prompterResetToken += 1
+        }
+
+        if settings.countdownSeconds > 0 {
+            startCountdown(seconds: settings.countdownSeconds)
+        } else {
+            beginRecordingNow()
+        }
+    }
+
+    private func startCountdown(seconds: Int) {
+        countdownTask?.cancel()
+        countdownRemaining = seconds
+        countdownTask = Task {
+            for remaining in stride(from: seconds, through: 1, by: -1) {
+                await MainActor.run { countdownRemaining = remaining }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+            }
+            await MainActor.run {
+                countdownRemaining = 0
+                beginRecordingNow()
+            }
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdownRemaining = 0
+    }
+
+    private func beginRecordingNow() {
+        isPrompterScrolling = true
+        cameraManager.startRecording(settings: settings)
+    }
+
+    private func setupRecordingCallbacks() {
+        cameraManager.onRecordingFinished = { fileURL, duration in
+            Task {
+                do {
+                    _ = try await photoManager.saveVideoToPhotos(fileURL: fileURL, duration: duration)
+                    await MainActor.run {
+                        showToast("✓ 已自动存进系统相册（\(cameraManager.activeResolutionLabel)）", isError: false)
+                    }
+                } catch {
+                    await MainActor.run {
+                        showToast(error.localizedDescription, isError: true)
+                    }
+                }
+            }
+        }
+        cameraManager.onRecordingError = { msg in
+            showToast(msg, isError: true)
+        }
+    }
+
+    private func performDeleteLastClip() async {
+        let deleted = await photoManager.deleteLastClip()
+        await MainActor.run {
+            if deleted {
+                if settings.autoResetOnNewTake {
+                    prompterResetToken += 1
+                }
+                showToast("🗑 已从相册删除废片，提词已回顶", isError: false)
+            } else {
+                showToast("已取消删除", isError: false)
+            }
+        }
+    }
+
+    private func showToast(_ text: String, isError: Bool) {
+        withAnimation {
+            toastMessage = text
+            toastIsError = isError
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
+            withAnimation {
+                if toastMessage == text {
+                    toastMessage = nil
+                }
+            }
+        }
+    }
+
+    private func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+}
+
+// MARK: - Live Multi-Segment Audio Meter View
+struct AudioLevelMeterView: View {
+    let level: Float // 0.0 ... 1.0
+    let isClipping: Bool
+
+    private let segmentCount = 10
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(0..<segmentCount, id: \.self) { idx in
+                let threshold = Float(idx + 1) / Float(segmentCount)
+                let active = level >= (threshold - 0.08)
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(segmentColor(index: idx, active: active))
+                    .frame(width: 3.5, height: 12)
+            }
+        }
+    }
+
+    private func segmentColor(index: Int, active: Bool) -> Color {
+        guard active else { return Color.white.opacity(0.18) }
+        if index >= 8 || isClipping { return .red }
+        if index >= 6 { return .yellow }
+        return .green
+    }
+}

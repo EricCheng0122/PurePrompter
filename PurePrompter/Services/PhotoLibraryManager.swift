@@ -1,0 +1,127 @@
+import Foundation
+import Photos
+import AVFoundation
+import UIKit
+
+struct RecordedClipInfo: Identifiable, Equatable {
+    let id: String // PHAsset localIdentifier
+    let tempFileURL: URL?
+    let thumbnail: UIImage?
+    let duration: TimeInterval
+    let recordedAt: Date
+}
+
+final class PhotoLibraryManager: ObservableObject {
+    @Published var lastClip: RecordedClipInfo?
+    @Published var statusMessage: String?
+
+    func requestPermissionIfNeeded() async -> Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .authorized || status == .limited {
+            return true
+        }
+        let result = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        return result == .authorized || result == .limited
+    }
+
+    /// Saves recorded 4K video directly to iPhone system Photos library and generates a preview thumbnail.
+    func saveVideoToPhotos(fileURL: URL, duration: TimeInterval) async throws -> RecordedClipInfo {
+        let allowed = await requestPermissionIfNeeded()
+        guard allowed else {
+            throw NSError(
+                domain: "PhotoLibraryManager",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "未授权相册权限，请在系统设置中开启「照片 → 完全访问」"]
+            )
+        }
+
+        let thumb = Self.generateThumbnail(for: fileURL)
+        var createdLocalID: String?
+
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+            createdLocalID = request?.placeholderForCreatedAsset?.localIdentifier
+        }
+
+        guard let localID = createdLocalID else {
+            throw NSError(
+                domain: "PhotoLibraryManager",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "保存到相册失败，未获取到视频标识"]
+            )
+        }
+
+        let info = RecordedClipInfo(
+            id: localID,
+            tempFileURL: fileURL,
+            thumbnail: thumb,
+            duration: duration,
+            recordedAt: Date()
+        )
+
+        await MainActor.run {
+            // Remove older temp copy if any
+            if let oldURL = self.lastClip?.tempFileURL, oldURL != fileURL {
+                try? FileManager.default.removeItem(at: oldURL)
+            }
+            self.lastClip = info
+        }
+        return info
+    }
+
+    /// Deletes the exact last recorded video directly from iPhone system Photos library.
+    func deleteLastClip() async -> Bool {
+        guard let clip = await MainActor.run(body: { self.lastClip }) else { return false }
+
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
+        guard let asset = fetchResult.firstObject else {
+            await MainActor.run {
+                if let url = clip.tempFileURL { try? FileManager.default.removeItem(at: url) }
+                self.lastClip = nil
+            }
+            return true
+        }
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets([asset] as NSFastEnumeration)
+            }
+            await MainActor.run {
+                if let url = clip.tempFileURL { try? FileManager.default.removeItem(at: url) }
+                self.lastClip = nil
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func fetchAVAssetForLastClip() async -> AVAsset? {
+        guard let clip = await MainActor.run(body: { self.lastClip }) else { return nil }
+        if let url = clip.tempFileURL, FileManager.default.fileExists(atPath: url.path) {
+            return AVURLAsset(url: url)
+        }
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
+        guard let phAsset = fetchResult.firstObject else { return nil }
+
+        return await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, _ in
+                continuation.resume(returning: avAsset)
+            }
+        }
+    }
+
+    private static func generateThumbnail(for url: URL) -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 240, height: 240)
+        if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+            return UIImage(cgImage: cgImage)
+        }
+        return nil
+    }
+}
