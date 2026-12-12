@@ -16,6 +16,7 @@ struct MainCameraView: View {
 
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
+    @State private var lastRecordTapTime: Date = .distantPast
 
     var body: some View {
         ZStack {
@@ -198,6 +199,11 @@ struct MainCameraView: View {
             if newPhase == .active && !cameraManager.isSessionRunning {
                 cameraManager.refreshDiagnostics()
                 cameraManager.start(with: settings, forcePrompt: false)
+            } else if newPhase == .background {
+                isPrompterScrolling = false
+                if cameraManager.isRecording {
+                    cameraManager.stopRecording()
+                }
             }
         }
         .onDisappear {
@@ -259,33 +265,8 @@ struct MainCameraView: View {
 
             Spacer(minLength: 4)
 
-            // Right: Live Mic Indicator + Dynamic Audio Level Bar (DJI Mic monitoring)
-            HStack(spacing: 6) {
-                Image(systemName: cameraManager.isExternalMicConnected ? "mic.badge.plus" : "mic.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(cameraManager.isExternalMicConnected ? .green : .white)
-
-                Text(cameraManager.activeMicName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(cameraManager.isExternalMicConnected ? .green : .white.opacity(0.9))
-                    .lineLimit(1)
-                    .frame(maxWidth: 74, alignment: .leading)
-
-                AudioLevelMeterView(
-                    level: cameraManager.audioLevelNormalized,
-                    isClipping: cameraManager.isAudioClipping
-                )
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.58))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule().stroke(
-                    cameraManager.isAudioClipping ? Color.red : (cameraManager.isExternalMicConnected ? Color.green.opacity(0.6) : Color.clear),
-                    lineWidth: 1.2
-                )
-            )
+            // Right: Isolated Live Mic Indicator + Dynamic Audio Level Bar (zero full-screen redraws!)
+            AudioMeterBadgeView(meter: cameraManager.audioMeter)
         }
     }
 
@@ -358,6 +339,7 @@ struct MainCameraView: View {
                 let isSelected = (settings.selectedLens == lens)
                 Button {
                     guard settings.selectedLens != lens else { return }
+                    triggerHaptic(.light)
                     withAnimation(.easeInOut(duration: 0.18)) {
                         settings.selectedLens = lens
                         if !lens.isFront {
@@ -405,7 +387,7 @@ struct MainCameraView: View {
                     Circle()
                         .fill(Color.red)
                         .frame(width: 9, height: 9)
-                    Text(formatDuration(cameraManager.recordingDuration))
+                    Text(formatDuration(TimeInterval(cameraManager.recordingSeconds)))
                         .font(.system(size: 16, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
                 }
@@ -540,7 +522,13 @@ struct MainCameraView: View {
 
     // MARK: - Actions
     private func handleRecordButtonTap() {
+        // 0.35s debounce prevents accidental double-tap creating 0-second broken clips
+        let now = Date()
+        guard now.timeIntervalSince(lastRecordTapTime) >= 0.35 else { return }
+        lastRecordTapTime = now
+
         if cameraManager.isRecording {
+            triggerHaptic(.medium)
             isPrompterScrolling = false
             cameraManager.stopRecording()
             return
@@ -552,6 +540,7 @@ struct MainCameraView: View {
             return
         }
 
+        triggerHaptic(.medium)
         if settings.selectedLens.isFront {
             if settings.autoResetOnNewTake {
                 prompterResetToken += 1
@@ -561,7 +550,15 @@ struct MainCameraView: View {
         cameraManager.startRecording(settings: settings)
     }
 
+    private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.impactOccurred()
+    }
+
     private func setupRecordingCallbacks() {
+        cameraManager.onSessionInterrupted = {
+            isPrompterScrolling = false
+        }
         cameraManager.onRecordingFinished = { fileURL, duration in
             Task {
                 do {
@@ -614,28 +611,47 @@ struct MainCameraView: View {
     }
 }
 
-// MARK: - Live Multi-Segment Audio Meter View
-struct AudioLevelMeterView: View {
-    let level: Float // 0.0 ... 1.0
-    let isClipping: Bool
-
+// MARK: - Isolated Audio Meter Capsule (Only this tiny view updates with mic level!)
+struct AudioMeterBadgeView: View {
+    @ObservedObject var meter: AudioMeterModel
     private let segmentCount = 10
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(0..<segmentCount, id: \.self) { idx in
-                let threshold = Float(idx + 1) / Float(segmentCount)
-                let active = level >= (threshold - 0.08)
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(segmentColor(index: idx, active: active))
-                    .frame(width: 3.5, height: 12)
+        HStack(spacing: 6) {
+            Image(systemName: meter.isExternalMic ? "mic.badge.plus" : "mic.fill")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(meter.isExternalMic ? .green : .white)
+
+            Text(meter.micName)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(meter.isExternalMic ? .green : .white.opacity(0.9))
+                .lineLimit(1)
+                .frame(maxWidth: 74, alignment: .leading)
+
+            HStack(spacing: 2) {
+                ForEach(0..<segmentCount, id: \.self) { idx in
+                    let active = idx < meter.activeSegments
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(segmentColor(index: idx, active: active))
+                        .frame(width: 3.5, height: 12)
+                }
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.58))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule().stroke(
+                meter.isClipping ? Color.red : (meter.isExternalMic ? Color.green.opacity(0.6) : Color.clear),
+                lineWidth: 1.2
+            )
+        )
     }
 
     private func segmentColor(index: Int, active: Bool) -> Color {
         guard active else { return Color.white.opacity(0.18) }
-        if index >= 8 || isClipping { return .red }
+        if index >= 8 || meter.isClipping { return .red }
         if index >= 6 { return .yellow }
         return .green
     }

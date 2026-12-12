@@ -15,6 +15,23 @@ final class PhotoLibraryManager: ObservableObject {
     @Published var lastClip: RecordedClipInfo?
     @Published var statusMessage: String?
 
+    init() {
+        cleanupOrphanedTempVideos()
+    }
+
+    /// Removes stale temporary PurePrompter_*.mov files left from previous app runs (never touches Photos library).
+    func cleanupOrphanedTempVideos() {
+        let tempDir = FileManager.default.temporaryDirectory
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: nil
+        ) else { return }
+
+        for url in items where url.lastPathComponent.hasPrefix("PurePrompter_") && url.pathExtension.lowercased() == "mov" {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     func requestPermissionIfNeeded() async -> Bool {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if status == .authorized || status == .limited {

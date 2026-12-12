@@ -48,12 +48,15 @@ final class ScriptStore: ObservableObject {
         didSet {
             if let id = selectedScriptID {
                 UserDefaults.standard.set(id.uuidString, forKey: selectedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: selectedKey)
             }
         }
     }
 
     private let fileURL: URL
     private let selectedKey = "pp_selected_script_id"
+    private let initializedKey = "pp_scripts_initialized_v1"
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -69,12 +72,20 @@ final class ScriptStore: ObservableObject {
     }
 
     func load() {
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode([ScriptItem].self, from: data),
-           !decoded.isEmpty {
+        let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
+        let alreadyInitialized = UserDefaults.standard.bool(forKey: initializedKey)
+
+        if fileExists,
+           let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode([ScriptItem].self, from: data) {
+            // Respect empty array if the user intentionally deleted all scripts (never resurrect sample scripts!)
             scripts = decoded
+            UserDefaults.standard.set(true, forKey: initializedKey)
+        } else if alreadyInitialized {
+            scripts = []
         } else {
             scripts = Self.sampleScripts
+            UserDefaults.standard.set(true, forKey: initializedKey)
             save()
         }
 

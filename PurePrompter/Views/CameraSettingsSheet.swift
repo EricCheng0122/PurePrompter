@@ -326,6 +326,18 @@ struct CameraSettingsSheet: View {
                 Slider(value: $settings.exposureBias, in: -2.0...2.0, step: 0.1)
                     .tint(.yellow)
             }
+
+            // Lock exposure & WB automatically during recording (anti-breathing & anti-color-shift)
+            Toggle(isOn: $settings.lockExposureAndWBDuringRecording) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("录制时自动锁曝光与色温")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.yellow)
         }
     }
 

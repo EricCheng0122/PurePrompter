@@ -70,8 +70,24 @@ struct ScriptListView: View {
                     .padding(.vertical, 12)
                 }
 
-                // Script list
-                List {
+                // Script list (shows clean empty state when user deletes all scripts)
+                if filteredScripts.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 36))
+                            .foregroundColor(.secondary)
+                        Text("暂无口播脚本")
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+                        Text("点上方黄色按钮一键粘贴剪贴板，或点右上角「+」新建")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    List {
                     ForEach(filteredScripts) { item in
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -132,8 +148,9 @@ struct ScriptListView: View {
                             }
                         }
                     }
+                    }
+                    .listStyle(.plain)
                 }
-                .listStyle(.plain)
             }
             .navigationTitle("口播脚本")
             .navigationBarTitleDisplayMode(.inline)

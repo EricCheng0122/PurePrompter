@@ -27,10 +27,11 @@
 | **v1.0.5** | 6 | 拍摄主界面提词框下方重构为双行对称磨砂胶囊，新增 **「字号 − / +」（±2pt，18~46pt）** 与 **「语速 − / +」（±0.1x）** 并排实时调节。 |
 | **v1.0.6** | 7 | 将全屏遮挡式设置弹窗重构为**底部半透明悬浮专业调参栏**（`色温` / `光与画质` / `提词与成片` 三栏）：调画面参数时自动隐藏提词框留出 65%+ 完整人像预览；拆分 `applyWhiteBalanceLive` / `applyExposureLive` 避免拖动滑块时重复 `beginConfiguration()` 导致卡顿闪屏。 |
 | **v1.1.0** | 8 | 新增原生**后置多镜头拍摄**（`[ 前置 | 0.5x · 1x · 2x · 4x ]`），直调独立物理镜头并持久化默认镜头；切后置自动隐藏提词框并暂停滚词，后置预览与成片始终不镜像。 |
+| **v1.2.0** | 9 | 录制期自动锁定白平衡与曝光（防偏色/防曝光呼吸）；待机自动 ISO 升级为 EMA 滤波 + 滞回宽死区抗呼吸算法；修复脚本全删光后重启复活示例稿的 Bug；音频电平条抽离为独立 `AudioMeterModel` 并录制期降频至 8Hz（零全屏重绘）+ 计时仅按秒刷新；增加启动清理旧临时 4K 缓存、切后台中断保护、触感反馈与 0.35s 快门防连点。 |
 
 ---
 
-## 三、后续开发必须牢记的 6 条真机铁律（防踩坑）
+## 三、后续开发必须牢记的 7 条真机铁律（防踩坑）
 
 1. **禁止同时添加 `AVCaptureMovieFileOutput` 和 `AVCaptureAudioDataOutput`**：单用 `AVCaptureMovieFileOutput` 即可完成 4K 录影 + 音频直录 + `audioChannels.first?.averagePowerLevel` 实时电平监测。
 2. **禁止在 App 启动时并发请求多个系统权限（相机 + 相册）**：开屏只顺序处理相机/麦克风；相册权限延迟到保存第一条视频时再触发。
@@ -38,3 +39,4 @@
 4. **拖动色温/亮度滑块时禁止调用 `session.beginConfiguration()`**：必须走 `applyWhiteBalanceLive` / `applyExposureLive` 直接 `device.lockForConfiguration()`，否则实时预览会卡顿黑闪。
 5. **白平衡增益必须严格 Clamp 到 `[1.0, maxWhiteBalanceGain - 0.01]`**：否则极端色温下 `setWhiteBalanceModeLocked` 会抛出 `NSInvalidArgumentException` 闪退。
 6. **后置摄像头强制关闭镜像**：`RotationCoordinator` 设置预览镜像时必须按 `device.position == .front` 判断；`configureMovieConnection` 同理，后置成片永远 `isVideoMirrored = false`。
+7. **高频 UI 状态（电平条 / 计时）必须与 `CameraManager` 主对象隔离**：音频电平已独立拆入 `AudioMeterModel` 仅由右上角胶囊局部订阅，严禁再把 10Hz+ 高频 `@Published` 放回主 `CameraManager`，避免录制 4K 60fps 时触发整个拍摄页面反复 diff 重绘。

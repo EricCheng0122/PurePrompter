@@ -126,6 +126,10 @@ final class CameraSettings: ObservableObject {
     @Published var lockISO: Bool {
         didSet { defaults.set(lockISO, forKey: Keys.lockISO) }
     }
+    /// Automatically lock current White Balance & ISO the moment recording starts (prevents color drift & exposure breathing)
+    @Published var lockExposureAndWBDuringRecording: Bool {
+        didSet { defaults.set(lockExposureAndWBDuringRecording, forKey: Keys.lockExposureAndWBDuringRecording) }
+    }
     /// Exposure compensation in EV (-2.0 ... +2.0)
     @Published var exposureBias: Float {
         didSet { defaults.set(exposureBias, forKey: Keys.exposureBias) }
@@ -182,6 +186,7 @@ final class CameraSettings: ObservableObject {
         static let frameRate = "pp_frameRate"
         static let antiFlicker50Hz = "pp_antiFlicker50Hz"
         static let lockISO = "pp_lockISO"
+        static let lockExposureAndWBDuringRecording = "pp_lockExposureAndWBDuringRecording"
         static let exposureBias = "pp_exposureBias"
         static let wbMode = "pp_wbMode"
         static let wbKelvin = "pp_wbKelvin"
@@ -206,6 +211,7 @@ final class CameraSettings: ObservableObject {
 
         self.antiFlicker50Hz = defaults.object(forKey: Keys.antiFlicker50Hz) as? Bool ?? true
         self.lockISO = defaults.object(forKey: Keys.lockISO) as? Bool ?? false
+        self.lockExposureAndWBDuringRecording = defaults.object(forKey: Keys.lockExposureAndWBDuringRecording) as? Bool ?? true
         self.exposureBias = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
 
         let savedWB = defaults.string(forKey: Keys.wbMode) ?? WhiteBalanceModeSetting.auto.rawValue

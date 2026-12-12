@@ -3,11 +3,21 @@ import AVFoundation
 import UIKit
 import os
 
+/// Isolated observable audio meter state so high-frequency bar updates ONLY re-render the tiny top-right badge
+/// and NEVER trigger full-screen SwiftUI redraws of the 4K preview or teleprompter during recording.
+final class AudioMeterModel: ObservableObject {
+    @Published var activeSegments: Int = 0 // 0 ... 10
+    @Published var isClipping: Bool = false
+    @Published var micName: String = "iPhone 麦克风"
+    @Published var isExternalMic: Bool = false
+}
+
 final class CameraManager: NSObject, ObservableObject {
     private let logger = Logger(subsystem: "com.pureprompter.camera", category: "Camera")
 
     // MARK: - Capture Session
     let session = AVCaptureSession()
+    let audioMeter = AudioMeterModel()
     private let sessionQueue = DispatchQueue(label: "com.pureprompter.camera.session")
 
     private var videoDevice: AVCaptureDevice?
@@ -20,10 +30,10 @@ final class CameraManager: NSObject, ObservableObject {
     private var captureRotationObservation: NSKeyValueObservation?
     private var currentCaptureRotationAngle: CGFloat = 0
 
-    // MARK: - Published Live State
+    // MARK: - Published Live State (Low-frequency only!)
     @Published var isSessionRunning = false
     @Published var isRecording = false
-    @Published var recordingDuration: TimeInterval = 0
+    @Published var recordingSeconds: Int = 0
     @Published var permissionError: String?
     @Published var startupStatusText: String? = "等待激活前置相机..."
     @Published var videoAuthSummary: String = "未检测"
@@ -34,24 +44,26 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var activeShutterLabel: String = "1/100s"
     @Published var activeISOLabel: String = "AUTO"
     @Published var activeKelvinLabel: String = "自动"
-    @Published var activeMicName: String = "iPhone 麦克风"
-    @Published var isExternalMicConnected: Bool = false
-
-    /// Normalized 0.0 ... 1.0 audio level for live meter bar
-    @Published var audioLevelNormalized: Float = 0.0
-    @Published var audioPeakNormalized: Float = 0.0
-    @Published var isAudioClipping: Bool = false
 
     var onRecordingFinished: ((URL, TimeInterval) -> Void)?
     var onRecordingError: ((String) -> Void)?
+    var onSessionInterrupted: (() -> Void)?
 
     private var currentSettings: CameraSettings?
     private var recordingStartTime: Date?
     private var recordTimer: Timer?
-    private var meteringTimer: Timer?
+    private var meteringTimer: DispatchSourceTimer?
     private var autoISOTimer: DispatchSourceTimer?
     private var isConfigured = false
     private var isStarting = false
+
+    // Anti-breathing EMA state for standby Auto-ISO
+    private var filteredErrorEV: Float = 0.0
+    private var isActivelyAdjustingISO: Bool = false
+
+    // Recording auto-lock restoration flags
+    private var didAutoLockWBForRecording: Bool = false
+    private var didAutoLockExposureForRecording: Bool = false
 
     override init() {
         super.init()
@@ -88,7 +100,7 @@ final class CameraManager: NSObject, ObservableObject {
         stopTimers()
     }
 
-    // MARK: - Preview Layer & Official iOS 17+ RotationCoordinator (Fixes iPhone 17 18MP Front Sensor Orientation!)
+    // MARK: - Preview Layer & Official iOS 17+ RotationCoordinator
     func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
         DispatchQueue.main.async {
             if self.previewLayer === layer && self.rotationCoordinator != nil {
@@ -209,14 +221,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Directly starts AVCaptureSession so iOS cameracaptured triggers the native hardware permission prompt itself.
     func startSessionDirectly(with settings: CameraSettings) {
         self.currentSettings = settings
         refreshDiagnostics()
 
         DispatchQueue.main.async {
             self.permissionError = nil
-            self.startupStatusText = "正在直连前置 4K 相机硬件..."
+            self.startupStatusText = "正在直连 4K 相机硬件..."
         }
 
         sessionQueue.async { [weak self] in
@@ -229,13 +240,10 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             if !self.session.isRunning {
-                self.logger.info("Direct start: calling session.startRunning()")
                 self.session.startRunning()
             }
 
             let running = self.session.isRunning
-            let hasVideoConn = self.movieOutput.connection(with: .video)?.isActive ?? false
-            self.logger.info("Direct start result: running=\(running), videoConnActive=\(hasVideoConn)")
             self.refreshDiagnostics()
 
             DispatchQueue.main.async {
@@ -243,7 +251,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.isSessionRunning = running
                 if running {
                     self.startupStatusText = nil
-                    self.startMeteringTimer()
+                    self.startMeteringTimer(isRecording: false)
                     self.refreshAudioRouteInfo()
                 } else {
                     self.startupStatusText = "直连启动失败（请检查系统相机权限）"
@@ -260,7 +268,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Lifecycle & Sequential Permissions (No TCC Collision!)
     func start(with settings: CameraSettings, forcePrompt: Bool = false) {
         self.currentSettings = settings
         refreshDiagnostics()
@@ -280,7 +287,6 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
 
-        // If .notDetermined and not triggered by user tap, wait briefly or let user tap button cleanly
         if !forcePrompt {
             DispatchQueue.main.async {
                 self.startupStatusText = "请点击下方按钮授权前置相机"
@@ -326,6 +332,9 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.stopAutoISOLoop()
+            if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            }
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -363,6 +372,7 @@ final class CameraManager: NSObject, ObservableObject {
     @objc private func handleSessionInterrupted(_ notification: Notification) {
         DispatchQueue.main.async {
             self.startupStatusText = "相机被系统暂时中断..."
+            self.onSessionInterrupted?()
         }
     }
 
@@ -378,8 +388,13 @@ final class CameraManager: NSObject, ObservableObject {
             let name = input.portName
             let isExternal = (input.portType != .builtInMic)
             DispatchQueue.main.async {
-                self.activeMicName = isExternal ? name : "iPhone 麦克风"
-                self.isExternalMicConnected = isExternal
+                let displayName = isExternal ? name : "iPhone 麦克风"
+                if self.audioMeter.micName != displayName {
+                    self.audioMeter.micName = displayName
+                }
+                if self.audioMeter.isExternalMic != isExternal {
+                    self.audioMeter.isExternalMic = isExternal
+                }
             }
         }
     }
@@ -393,7 +408,6 @@ final class CameraManager: NSObject, ObservableObject {
         let targetLens = settings.selectedLens
         guard let device = resolveDevice(for: targetLens) ?? resolveDevice(for: .front) else {
             session.commitConfiguration()
-            logger.error("No camera device found for \(targetLens.rawValue)")
             DispatchQueue.main.async {
                 self.permissionError = "未检测到可用摄像头"
                 self.startupStatusText = nil
@@ -401,19 +415,15 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
         self.videoDevice = device
-        logger.info("Using camera: \(device.localizedName) for \(targetLens.rawValue)")
 
         do {
             let vInput = try AVCaptureDeviceInput(device: device)
             if session.canAddInput(vInput) {
                 session.addInput(vInput)
                 self.videoInput = vInput
-            } else {
-                logger.error("session.canAddInput(videoInput) returned false")
             }
         } catch {
             session.commitConfiguration()
-            logger.error("Video input error: \(error.localizedDescription)")
             DispatchQueue.main.async {
                 self.permissionError = "相机初始化失败：\(error.localizedDescription)"
                 self.startupStatusText = nil
@@ -432,8 +442,6 @@ final class CameraManager: NSObject, ObservableObject {
         if session.canAddOutput(movieOutput) {
             session.addOutput(movieOutput)
             movieOutput.movieFragmentInterval = .invalid
-        } else {
-            logger.error("session.canAddOutput(movieOutput) returned false")
         }
 
         configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
@@ -441,7 +449,6 @@ final class CameraManager: NSObject, ObservableObject {
 
         session.commitConfiguration()
         isConfigured = true
-        logger.info("configureCaptureSession committed successfully")
 
         DispatchQueue.main.async { [weak self] in
             guard let self, let layer = self.previewLayer else { return }
@@ -457,11 +464,12 @@ final class CameraManager: NSObject, ObservableObject {
             guard let targetDevice = self.resolveDevice(for: lens) else { return }
 
             self.stopAutoISOLoop()
+            self.filteredErrorEV = 0.0
+            self.isActivelyAdjustingISO = false
 
             let isSamePhysicalDevice = (self.videoDevice?.uniqueID == targetDevice.uniqueID)
 
             if isSamePhysicalDevice {
-                // Fast path (e.g., 1x <-> 2x on the same 48MP Main Wide sensor)
                 self.applyZoomFactor(lens.targetZoomFactor, to: targetDevice)
                 if self.session.isRunning {
                     self.applyExposure(settings: settings)
@@ -498,12 +506,12 @@ final class CameraManager: NSObject, ObservableObject {
                 )
                 self.session.commitConfiguration()
 
+                // Rebuild RotationCoordinator immediately on main thread so capture angle updates before next take
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let layer = self.previewLayer else { return }
                     self.setupRotationCoordinatorOnMain(device: targetDevice, previewLayer: layer)
                 }
 
-                // Re-apply fixed white balance & 50Hz shutter after brief sensor settle
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
                     self.applyWhiteBalance(settings: latest)
@@ -551,25 +559,22 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Zero-stutter live white balance update while dragging Kelvin/Tint sliders.
     func applyWhiteBalanceLive(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured, self.session.isRunning else { return }
+            guard let self, self.isConfigured, self.session.isRunning, !self.movieOutput.isRecording else { return }
             self.applyWhiteBalance(settings: settings)
         }
     }
 
-    /// Zero-stutter live exposure / 50Hz anti-flicker / EV update while dragging sliders.
     func applyExposureLive(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured, self.session.isRunning else { return }
+            guard let self, self.isConfigured, self.session.isRunning, !self.movieOutput.isRecording else { return }
             self.applyExposure(settings: settings)
         }
     }
 
-    /// Updates recorded video mirror flag without reconfiguring activeFormat.
     func applyMirrorSettingOnly(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
@@ -647,7 +652,6 @@ final class CameraManager: NSObject, ObservableObject {
                 device.unlockForConfiguration()
 
                 let resTag = dims.width >= 3840 ? "4K" : "\(dims.height)P"
-                logger.info("Selected format \(dims.width)x\(dims.height) @ \(Int(desiredFPS))fps SDR")
                 DispatchQueue.main.async {
                     self.activeResolutionLabel = "\(resTag) \(Int(desiredFPS))P SDR"
                 }
@@ -675,7 +679,6 @@ final class CameraManager: NSObject, ObservableObject {
 
         if videoConnection.isVideoMirroringSupported {
             videoConnection.automaticallyAdjustsVideoMirroring = false
-            // Rear camera is NEVER mirrored; front camera follows user setting (default false = auto un-mirrored)
             videoConnection.isVideoMirrored = isFrontCamera ? mirrorRecordedVideo : false
         }
 
@@ -743,6 +746,65 @@ final class CameraManager: NSObject, ObservableObject {
         } catch {}
     }
 
+    /// Automatically freezes current white balance & exposure during recording so footage never shifts color or breathes.
+    private func lockColorAndExposureForRecordingIfNeeded(settings: CameraSettings) {
+        guard let device = videoDevice else { return }
+        didAutoLockWBForRecording = false
+        didAutoLockExposureForRecording = false
+
+        // 1. ALWAYS lock White Balance during recording if currently in Auto mode (prevents mid-take color shift!)
+        if settings.wbMode == .auto && device.isWhiteBalanceModeSupported(.locked) {
+            let gains = clampedGains(device.deviceWhiteBalanceGains, maxGain: device.maxWhiteBalanceGain)
+            let tempTint = device.temperatureAndTintValues(for: gains)
+            let approxK = Int(min(max((tempTint.temperature / 50).rounded() * 50, 3000), 7500))
+            do {
+                try device.lockForConfiguration()
+                device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+                device.unlockForConfiguration()
+                didAutoLockWBForRecording = true
+                DispatchQueue.main.async {
+                    self.activeKelvinLabel = "\(approxK)K 录锁"
+                }
+            } catch {}
+        }
+
+        // 2. Lock Exposure / ISO during recording when enabled (prevents exposure breathing when raising product bottles!)
+        if settings.lockExposureAndWBDuringRecording {
+            if settings.antiFlicker50Hz {
+                if !settings.lockISO {
+                    stopAutoISOLoop()
+                    didAutoLockExposureForRecording = true
+                    let lockedISO = Int(device.iso)
+                    DispatchQueue.main.async {
+                        self.activeISOLabel = "ISO \(lockedISO) 录锁"
+                    }
+                }
+            } else if device.isExposureModeSupported(.locked) {
+                do {
+                    try device.lockForConfiguration()
+                    device.exposureMode = .locked
+                    device.unlockForConfiguration()
+                    didAutoLockExposureForRecording = true
+                    DispatchQueue.main.async {
+                        self.activeISOLabel = "曝光录锁"
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    private func restoreColorAndExposureAfterRecording() {
+        guard let settings = currentSettings else { return }
+        if didAutoLockWBForRecording {
+            didAutoLockWBForRecording = false
+            applyWhiteBalance(settings: settings)
+        }
+        if didAutoLockExposureForRecording {
+            didAutoLockExposureForRecording = false
+            applyExposure(settings: settings)
+        }
+    }
+
     private func clampedGains(_ gains: AVCaptureDevice.WhiteBalanceGains, maxGain: Float) -> AVCaptureDevice.WhiteBalanceGains {
         let upper = max(1.0, maxGain - 0.01)
         return AVCaptureDevice.WhiteBalanceGains(
@@ -752,9 +814,11 @@ final class CameraManager: NSObject, ObservableObject {
         )
     }
 
-    // MARK: - Exposure & 50Hz Anti-Flicker
+    // MARK: - Exposure & Anti-Breathing 50Hz Shutter Priority
     private func applyExposure(settings: CameraSettings) {
         guard let device = videoDevice else { return }
+        filteredErrorEV = 0.0
+        isActivelyAdjustingISO = false
 
         if settings.antiFlicker50Hz && device.isExposureModeSupported(.custom) {
             let denom = settings.frameRate.antiFlickerShutterDenominator
@@ -807,31 +871,54 @@ final class CameraManager: NSObject, ObservableObject {
         return desired
     }
 
+    /// Cinema-damped EMA + hysteresis Auto-ISO loop to completely eliminate exposure breathing / pumping.
     private func startAutoISOLoop(shutterDenominator: Int32) {
         stopAutoISOLoop()
         let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
-        timer.schedule(deadline: .now() + 0.08, repeating: 0.08)
+        // 120ms gentle cadence (~8.3 Hz) reduces CPU/power and avoids chasing 1-frame transient highlights
+        timer.schedule(deadline: .now() + 0.12, repeating: 0.12)
         timer.setEventHandler { [weak self] in
             guard let self, let device = self.videoDevice, let settings = self.currentSettings else { return }
             guard self.session.isRunning, settings.antiFlicker50Hz, !settings.lockISO else { return }
+            // Never pump ISO while hardware is still applying previous exposure change
+            guard !device.isAdjustingExposure else { return }
+
+            let rawErrorEV = device.exposureTargetOffset - settings.exposureBias
+            // Exponential moving average suppresses momentary bottle reflections / hand gestures
+            self.filteredErrorEV = self.filteredErrorEV * 0.65 + rawErrorEV * 0.35
+
+            // Hysteresis band: require >0.18 EV drift to begin adjusting, settle cleanly once within 0.08 EV
+            if !self.isActivelyAdjustingISO {
+                if abs(self.filteredErrorEV) < 0.18 {
+                    return
+                }
+                self.isActivelyAdjustingISO = true
+            } else if abs(self.filteredErrorEV) < 0.08 {
+                self.isActivelyAdjustingISO = false
+                return
+            }
+
+            // Clamp per-step EV shift to max ±0.06 EV for invisible cinema-smooth transitions
+            let stepEV = min(max(-self.filteredErrorEV * 0.18, -0.06), 0.06)
+            let factor = pow(2.0, stepEV)
+            let currentISO = max(device.iso, device.activeFormat.minISO)
+            let nextISO = min(max(currentISO * factor, device.activeFormat.minISO), device.activeFormat.maxISO)
+
+            guard abs(nextISO - currentISO) >= 2.0 else { return }
 
             let targetDuration = self.clampedDuration(CMTime(value: 1, timescale: shutterDenominator), device: device)
-            let errorEV = device.exposureTargetOffset - settings.exposureBias
-
-            if abs(errorEV) > 0.07 {
-                let damping: Float = 0.28
-                let factor = pow(2.0, -errorEV * damping)
-                let currentISO = max(device.iso, device.activeFormat.minISO)
-                let nextISO = min(max(currentISO * factor, device.activeFormat.minISO), device.activeFormat.maxISO)
-                do {
-                    try device.lockForConfiguration()
-                    device.setExposureModeCustom(duration: targetDuration, iso: nextISO, completionHandler: nil)
-                    device.unlockForConfiguration()
-                    DispatchQueue.main.async {
-                        self.activeISOLabel = "ISO \(Int(nextISO))"
+            do {
+                try device.lockForConfiguration()
+                device.setExposureModeCustom(duration: targetDuration, iso: nextISO, completionHandler: nil)
+                device.unlockForConfiguration()
+                let isoInt = Int(nextISO)
+                DispatchQueue.main.async {
+                    let label = "ISO \(isoInt)"
+                    if self.activeISOLabel != label {
+                        self.activeISOLabel = label
                     }
-                } catch {}
-            }
+                }
+            } catch {}
         }
         autoISOTimer = timer
         timer.resume()
@@ -852,7 +939,9 @@ final class CameraManager: NSObject, ObservableObject {
                     device.focusPointOfInterest = devicePoint
                     device.focusMode = .autoFocus
                 }
-                if device.isExposurePointOfInterestSupported && !(self.currentSettings?.antiFlicker50Hz ?? false) {
+                if device.isExposurePointOfInterestSupported
+                    && !self.movieOutput.isRecording
+                    && !(self.currentSettings?.antiFlicker50Hz ?? false) {
                     device.exposurePointOfInterest = devicePoint
                     if device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
@@ -863,26 +952,27 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Recording Control (Strictly guarded against crashing if session isn't ready!)
+    // MARK: - Recording Control
     func startRecording(settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
             guard let self else { return }
             guard !self.movieOutput.isRecording else { return }
 
-            // Guard against ObjC NSInvalidArgumentException in -[AVCaptureOutput liveConnections]
             guard self.isConfigured,
                   self.session.isRunning,
                   let videoConn = self.movieOutput.connection(with: .video),
                   videoConn.isEnabled,
                   videoConn.isActive else {
-                self.logger.error("Blocked startRecording: configured=\(self.isConfigured), running=\(self.session.isRunning)")
                 DispatchQueue.main.async {
                     self.onRecordingError?("相机尚未就绪，请稍候或检查相机权限")
                 }
                 self.start(with: settings)
                 return
             }
+
+            // Lock White Balance & Exposure right before first frame is encoded!
+            self.lockColorAndExposureForRecordingIfNeeded(settings: settings)
 
             self.configureMovieConnection(
                 isFrontCamera: (self.videoDevice?.position == .front),
@@ -904,10 +994,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Live Audio Metering
-    private func startMeteringTimer() {
-        meteringTimer?.invalidate()
-        meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+    // MARK: - Low-Overhead Isolated Audio Metering (Throttled to 8Hz while recording, zero full-screen redraws!)
+    private func startMeteringTimer(isRecording: Bool) {
+        meteringTimer?.cancel()
+        let intervalMs = isRecording ? 125 : 85 // 8 Hz during 4K60 recording, ~12 Hz in standby
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs))
+        timer.setEventHandler { [weak self] in
             guard let self else { return }
             guard let connection = self.movieOutput.connection(with: .audio),
                   let channel = connection.audioChannels.first else { return }
@@ -916,18 +1009,26 @@ final class CameraManager: NSObject, ObservableObject {
             let peakDB = channel.peakHoldLevel
 
             let normAvg = min(max((avgDB + 55.0) / 55.0, 0.0), 1.0)
-            let normPeak = min(max((peakDB + 55.0) / 55.0, 0.0), 1.0)
+            let segments = Int((normAvg * 10.0).rounded())
+            let clipping = peakDB > -2.0
 
-            self.audioLevelNormalized = normAvg
-            self.audioPeakNormalized = normPeak
-            self.isAudioClipping = peakDB > -2.0
+            DispatchQueue.main.async {
+                if self.audioMeter.activeSegments != segments {
+                    self.audioMeter.activeSegments = segments
+                }
+                if self.audioMeter.isClipping != clipping {
+                    self.audioMeter.isClipping = clipping
+                }
+            }
         }
+        meteringTimer = timer
+        timer.resume()
     }
 
     private func stopTimers() {
         recordTimer?.invalidate()
         recordTimer = nil
-        meteringTimer?.invalidate()
+        meteringTimer?.cancel()
         meteringTimer = nil
     }
 }
@@ -938,11 +1039,18 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         DispatchQueue.main.async {
             self.isRecording = true
             self.recordingStartTime = Date()
-            self.recordingDuration = 0
+            self.recordingSeconds = 0
+            // Drop meter polling frequency to 8Hz while recording 4K 60fps
+            self.startMeteringTimer(isRecording: true)
+
             self.recordTimer?.invalidate()
-            self.recordTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            // Update only when integer second changes (reduces main-thread diffs by 90%)
+            self.recordTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 guard let self, let start = self.recordingStartTime else { return }
-                self.recordingDuration = Date().timeIntervalSince(start)
+                let secs = max(0, Int(Date().timeIntervalSince(start)))
+                if self.recordingSeconds != secs {
+                    self.recordingSeconds = secs
+                }
             }
         }
     }
@@ -953,12 +1061,21 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
         from connections: [AVCaptureConnection],
         error: Error?
     ) {
-        let elapsed = recordingStartTime.map { Date().timeIntervalSince($0) } ?? recordingDuration
+        let elapsed = recordingStartTime.map { Date().timeIntervalSince($0) } ?? TimeInterval(recordingSeconds)
+
+        sessionQueue.async { [weak self] in
+            self?.restoreColorAndExposureAfterRecording()
+        }
+
         DispatchQueue.main.async {
             self.isRecording = false
             self.recordTimer?.invalidate()
             self.recordTimer = nil
             self.recordingStartTime = nil
+            // Restore standby 12Hz meter polling
+            if self.isSessionRunning {
+                self.startMeteringTimer(isRecording: false)
+            }
 
             if let error {
                 self.onRecordingError?("录制出错：\(error.localizedDescription)")
