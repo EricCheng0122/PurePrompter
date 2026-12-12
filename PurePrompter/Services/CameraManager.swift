@@ -6,24 +6,23 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Capture Session
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.pureprompter.camera.session")
-    private let audioQueue = DispatchQueue(label: "com.pureprompter.camera.audio")
 
     private var videoDevice: AVCaptureDevice?
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private let movieOutput = AVCaptureMovieFileOutput()
-    private let audioDataOutput = AVCaptureAudioDataOutput()
 
     // MARK: - Published Live State
     @Published var isSessionRunning = false
     @Published var isRecording = false
     @Published var recordingDuration: TimeInterval = 0
     @Published var permissionError: String?
+    @Published var runtimeDebugNotice: String?
     @Published var activeResolutionLabel: String = "4K 60P SDR"
     @Published var activeShutterLabel: String = "1/100s"
     @Published var activeISOLabel: String = "AUTO"
     @Published var activeKelvinLabel: String = "自动"
-    @Published var activeMicName: String = "内置麦克风"
+    @Published var activeMicName: String = "iPhone 麦克风"
     @Published var isExternalMicConnected: Bool = false
 
     /// Normalized 0.0 ... 1.0 audio level for live meter bar
@@ -31,7 +30,6 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var audioPeakNormalized: Float = 0.0
     @Published var isAudioClipping: Bool = false
 
-    /// Callback when a take finishes writing to a temporary file
     var onRecordingFinished: ((URL, TimeInterval) -> Void)?
     var onRecordingError: ((String) -> Void)?
 
@@ -49,6 +47,12 @@ final class CameraManager: NSObject, ObservableObject {
             selector: #selector(handleAudioRouteChange),
             name: AVAudioSession.routeChangeNotification,
             object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSessionRuntimeError),
+            name: .AVCaptureSessionRuntimeError,
+            object: session
         )
     }
 
@@ -72,19 +76,32 @@ final class CameraManager: NSObject, ObservableObject {
 
             sessionQueue.async { [weak self] in
                 guard let self else { return }
-                self.configureAudioSession()
                 if !self.isConfigured {
                     self.configureCaptureSession(settings: settings)
-                } else {
-                    self.applySettingsOnSessionQueue(settings)
                 }
+
                 if !self.session.isRunning {
                     self.session.startRunning()
                 }
+
+                let running = self.session.isRunning
                 DispatchQueue.main.async {
-                    self.isSessionRunning = self.session.isRunning
+                    self.isSessionRunning = running
+                    if !running {
+                        self.runtimeDebugNotice = "相机启动未就绪，请检查系统相机权限或重试"
+                    } else {
+                        self.runtimeDebugNotice = nil
+                    }
                     self.startMeteringTimer()
                     self.refreshAudioRouteInfo()
+                }
+
+                // Wait briefly after startRunning() so initial auto-exposure meters the scene
+                // before locking 1/100s 50Hz shutter / fixed white balance.
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, self.session.isRunning, let latest = self.currentSettings else { return }
+                    self.applyWhiteBalance(settings: latest)
+                    self.applyExposure(settings: latest)
                 }
             }
         }
@@ -115,24 +132,28 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Audio Session (Supports USB-C DJI Mic at full quality)
-    private func configureAudioSession() {
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            // Use .videoRecording mode so iOS picks external USB-C mics (DJI Mic / Lark) cleanly without HFP downgrade
-            try audioSession.setCategory(
-                .playAndRecord,
-                mode: .videoRecording,
-                options: [.defaultToSpeaker, .allowBluetoothA2DP]
-            )
-            try audioSession.setActive(true)
-        } catch {
-            // Non-fatal; AVCaptureSession will fallback to default audio session
-        }
-    }
-
     @objc private func handleAudioRouteChange(_ notification: Notification) {
         refreshAudioRouteInfo()
+    }
+
+    @objc private func handleSessionRuntimeError(_ notification: Notification) {
+        guard let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError else { return }
+        DispatchQueue.main.async {
+            self.runtimeDebugNotice = "相机运行异常：\(error.localizedDescription)"
+        }
+        // Automatically attempt recovery
+        sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            if !self.session.isRunning {
+                self.session.startRunning()
+                DispatchQueue.main.async {
+                    self.isSessionRunning = self.session.isRunning
+                    if self.session.isRunning {
+                        self.runtimeDebugNotice = nil
+                    }
+                }
+            }
+        }
     }
 
     func refreshAudioRouteInfo() {
@@ -147,13 +168,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Session Configuration
+    // MARK: - Session Configuration (Clean single MovieFileOutput pipeline, zero output conflict)
     private func configureCaptureSession(settings: CameraSettings) {
         session.beginConfiguration()
-        session.automaticallyConfiguresApplicationAudioSession = false
+        // Let AVCaptureSession configure the audio session cleanly (avoids black-screen audio-graph deadlock)
+        session.automaticallyConfiguresApplicationAudioSession = true
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
-        // Prefer builtInWideAngleCamera at .front (exposes full 4K 60fps formats on iPhone 17 Pro Max 18MP front sensor)
         let frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
             ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
 
@@ -187,54 +208,53 @@ final class CameraManager: NSObject, ObservableObject {
             self.audioInput = aInput
         }
 
+        // Use ONLY AVCaptureMovieFileOutput (handles both video+audio recording AND live audioChannels metering)
         if session.canAddOutput(movieOutput) {
             session.addOutput(movieOutput)
-            // Prevent default 10-second fragment limit issues on long oral-broadcast takes
             movieOutput.movieFragmentInterval = .invalid
         }
 
-        if session.canAddOutput(audioDataOutput) {
-            session.addOutput(audioDataOutput)
-            audioDataOutput.setSampleBufferDelegate(self, queue: audioQueue)
-        }
+        // Configure 4K SDR format INSIDE beginConfiguration() with .inputPriority
+        configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate)
+        configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
 
         session.commitConfiguration()
         isConfigured = true
-
-        applySettingsOnSessionQueue(settings)
     }
 
     // MARK: - Apply Pro Camera Settings (4K SDR, 50Hz Anti-Flicker, Fixed WB, Mirror)
     func applySettings(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
-            self?.applySettingsOnSessionQueue(settings)
+            guard let self, let device = self.videoDevice else { return }
+
+            if !self.movieOutput.isRecording {
+                self.session.beginConfiguration()
+                self.configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate)
+                self.configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
+                self.session.commitConfiguration()
+            }
+
+            if self.session.isRunning {
+                self.applyWhiteBalance(settings: settings)
+                self.applyExposure(settings: settings)
+            }
         }
     }
 
-    private func applySettingsOnSessionQueue(_ settings: CameraSettings) {
-        guard let device = videoDevice else { return }
-
-        // 1. Select best native 4K SDR format matching requested FPS (only when not actively recording)
-        if !movieOutput.isRecording {
-            configureBest4KSDRFormat(device: device, targetFPS: settings.frameRate)
-            configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
-        }
-
-        // 2. Apply White Balance
-        applyWhiteBalance(device: device, settings: settings)
-
-        // 3. Apply Exposure / 50Hz Anti-Flicker
-        applyExposure(device: device, settings: settings)
-    }
-
-    private func configureBest4KSDRFormat(device: AVCaptureDevice, targetFPS: VideoFrameRate) {
+    private func configureBest4KSDRFormatInsideConfiguration(device: AVCaptureDevice, targetFPS: VideoFrameRate) {
         let desiredFPS = Double(targetFPS.rawValue)
 
-        // Filter formats supporting desired FPS and prefer exact 3840x2160 8-bit SDR (420v / 420f)
-        let matchingFPSFormats = device.formats.filter { format in
-            format.videoSupportedFrameRateRanges.contains { range in
-                range.minFrameRate <= desiredFPS && desiredFPS <= range.maxFrameRate
+        // Strictly pick 16:9 video formats (avoid square photo-only or incompatible depth formats)
+        let videoFormats = device.formats.filter { format in
+            guard format.mediaType == .video else { return false }
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            guard dims.width > 0 && dims.height > 0 else { return false }
+            let aspect = Double(dims.width) / Double(dims.height)
+            // Standard 16:9 video formats (~1.777)
+            let is16by9 = abs(aspect - (16.0 / 9.0)) < 0.05
+            return is16by9 && format.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= desiredFPS && desiredFPS <= $0.maxFrameRate
             }
         }
 
@@ -242,108 +262,91 @@ final class CameraManager: NSObject, ObservableObject {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
             var pts = 0
-            // Strongly prefer 4K UHD (3840x2160)
+            // Exact 4K UHD (3840x2160)
             if dims.width == 3840 && dims.height == 2160 {
-                pts += 10_000
-            } else if dims.width >= 3840 {
-                pts += 8_000
+                pts += 20_000
+            } else if dims.width == 1920 && dims.height == 1080 {
+                pts += 5_000
             } else {
                 pts += Int(dims.width)
             }
-            // Strongly prefer 8-bit SDR pixel formats (avoid 10-bit HLG/Dolby HDR formats)
+            // Prefer 8-bit SDR (420v / 420f) over 10-bit HDR (x420)
             if subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-                pts += 2_000
+                pts += 4_000
             } else if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-                pts += 1_800
+                pts += 3_500
             }
-            // Prefer non-binned full-sensor readout
-            if !format.isVideoBinned {
+            // Prefer non-HDR native formats
+            if !format.isVideoHDRSupported {
                 pts += 500
             }
-            // Prefer standard video stabilization support
             if format.isVideoStabilizationModeSupported(.standard) {
                 pts += 200
             }
             return pts
         }
 
-        guard let chosenFormat = matchingFPSFormats.max(by: { score($0) < score($1) })
-            ?? device.formats.max(by: { score($0) < score($1) }) else {
-            return
+        if let chosenFormat = videoFormats.max(by: { score($0) < score($1) }) {
+            let dims = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
+            do {
+                session.sessionPreset = .inputPriority
+                try device.lockForConfiguration()
+                device.activeFormat = chosenFormat
+
+                let frameDuration = CMTime(value: 1, timescale: Int32(desiredFPS))
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+
+                // Strictly enforce SDR (no Dolby Vision / HDR washout)
+                device.automaticallyAdjustsVideoHDREnabled = false
+                if chosenFormat.isVideoHDRSupported {
+                    device.isVideoHDREnabled = false
+                }
+
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if device.isSmoothAutoFocusSupported {
+                    device.isSmoothAutoFocusEnabled = true
+                }
+                device.unlockForConfiguration()
+
+                let resTag = dims.width >= 3840 ? "4K" : "\(dims.height)P"
+                DispatchQueue.main.async {
+                    self.activeResolutionLabel = "\(resTag) \(Int(desiredFPS))P SDR"
+                }
+                return
+            } catch {
+                // Fall through to safe preset fallback below
+            }
         }
 
-        let dims = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
-        let actualFPS: Double
-        if chosenFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= desiredFPS && desiredFPS <= $0.maxFrameRate }) {
-            actualFPS = desiredFPS
+        // Safe fallback preset so preview NEVER stays black
+        if session.canSetSessionPreset(.hd4K3840x2160) {
+            session.sessionPreset = .hd4K3840x2160
+            DispatchQueue.main.async { self.activeResolutionLabel = "4K SDR" }
         } else {
-            actualFPS = chosenFormat.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 30
-        }
-
-        do {
-            try device.lockForConfiguration()
-
-            device.activeFormat = chosenFormat
-            let frameDuration = CMTime(value: 1, timescale: Int32(actualFPS))
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
-
-            // Strictly enforce SDR (no Dolby Vision / HDR washout)
-            device.automaticallyAdjustsVideoHDREnabled = false
-            if chosenFormat.isVideoHDRSupported {
-                device.isVideoHDREnabled = false
-            }
-            if chosenFormat.supportedColorSpaces.contains(.P3_D65) {
-                device.activeColorSpace = .P3_D65
-            } else if chosenFormat.supportedColorSpaces.contains(.sRGB) {
-                device.activeColorSpace = .sRGB
-            }
-
-            // Disable automatic Center Stage digital zoom so framing stays predictable
-            if chosenFormat.isCenterStageSupported {
-                AVCaptureDevice.centerStageControlMode = .app
-                AVCaptureDevice.isCenterStageEnabled = false
-            }
-
-            // Smooth continuous autofocus on face
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            if device.isSmoothAutoFocusSupported {
-                device.isSmoothAutoFocusEnabled = true
-            }
-
-            device.unlockForConfiguration()
-
-            let resTag = dims.width >= 3840 ? "4K" : "\(dims.height)P"
-            DispatchQueue.main.async {
-                self.activeResolutionLabel = "\(resTag) \(Int(actualFPS))P SDR"
-            }
-        } catch {
-            // Keep existing format on configuration failure
+            session.sessionPreset = .high
+            DispatchQueue.main.async { self.activeResolutionLabel = "HD SDR" }
         }
     }
 
     private func configureMovieConnection(mirrorRecordedVideo: Bool) {
         guard let videoConnection = movieOutput.connection(with: .video) else { return }
 
-        // Portrait 9:16 recording orientation
         if videoConnection.isVideoRotationAngleSupported(90) {
             videoConnection.videoRotationAngle = 90
         }
 
-        // Control whether saved video is un-mirrored (false = product bottle text reads forward) or mirrored (true)
         if videoConnection.isVideoMirroringSupported {
             videoConnection.automaticallyAdjustsVideoMirroring = false
             videoConnection.isVideoMirrored = mirrorRecordedVideo
         }
 
-        // Native optical/EIS video stabilization
         if videoConnection.isVideoStabilizationSupported {
             videoConnection.preferredVideoStabilizationMode = .standard
         }
 
-        // High-efficiency native HEVC hardware encoding
         if movieOutput.availableVideoCodecTypes.contains(.hevc) {
             movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: videoConnection)
         }
@@ -375,7 +378,8 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func applyWhiteBalance(device: AVCaptureDevice, settings: CameraSettings) {
+    private func applyWhiteBalance(settings: CameraSettings) {
+        guard let device = videoDevice else { return }
         do {
             try device.lockForConfiguration()
             switch settings.wbMode {
@@ -385,7 +389,7 @@ final class CameraManager: NSObject, ObservableObject {
                 }
                 DispatchQueue.main.async { self.activeKelvinLabel = "自动" }
 
-            case .lockedCurrent:
+            case .lockedCurrent, .manualKelvin:
                 if device.isWhiteBalanceModeSupported(.locked) {
                     let tempTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
                         temperature: settings.wbKelvin,
@@ -396,20 +400,8 @@ final class CameraManager: NSObject, ObservableObject {
                     device.setWhiteBalanceModeLocked(with: safe, completionHandler: nil)
                 }
                 let k = Int(settings.wbKelvin)
-                DispatchQueue.main.async { self.activeKelvinLabel = "\(k)K 锁" }
-
-            case .manualKelvin:
-                if device.isWhiteBalanceModeSupported(.locked) {
-                    let tempTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
-                        temperature: settings.wbKelvin,
-                        tint: settings.wbTint
-                    )
-                    let raw = device.deviceWhiteBalanceGains(for: tempTint)
-                    let safe = clampedGains(raw, maxGain: device.maxWhiteBalanceGain)
-                    device.setWhiteBalanceModeLocked(with: safe, completionHandler: nil)
-                }
-                let k = Int(settings.wbKelvin)
-                DispatchQueue.main.async { self.activeKelvinLabel = "\(k)K" }
+                let suffix = settings.wbMode == .lockedCurrent ? " 锁" : ""
+                DispatchQueue.main.async { self.activeKelvinLabel = "\(k)K\(suffix)" }
             }
             device.unlockForConfiguration()
         } catch {}
@@ -425,11 +417,16 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - Exposure & 50Hz Anti-Flicker Shutter Priority
-    private func applyExposure(device: AVCaptureDevice, settings: CameraSettings) {
+    private func applyExposure(settings: CameraSettings) {
+        guard let device = videoDevice else { return }
+
         if settings.antiFlicker50Hz && device.isExposureModeSupported(.custom) {
             let denom = settings.frameRate.antiFlickerShutterDenominator
             let targetDuration = clampedDuration(CMTime(value: 1, timescale: denom), device: device)
-            let safeISO = min(max(device.iso, device.activeFormat.minISO), device.activeFormat.maxISO)
+            let minISO = device.activeFormat.minISO
+            let maxISO = device.activeFormat.maxISO
+            let initialISO = device.iso > 0 ? device.iso : min(max(200, minISO), maxISO)
+            let safeISO = min(max(initialISO, minISO), maxISO)
 
             do {
                 try device.lockForConfiguration()
@@ -445,7 +442,7 @@ final class CameraManager: NSObject, ObservableObject {
             if settings.lockISO {
                 stopAutoISOLoop()
             } else {
-                startAutoISOLoop(shutterDenominator: denom, exposureBias: settings.exposureBias)
+                startAutoISOLoop(shutterDenominator: denom)
             }
         } else {
             stopAutoISOLoop()
@@ -474,22 +471,22 @@ final class CameraManager: NSObject, ObservableObject {
         return desired
     }
 
-    private func startAutoISOLoop(shutterDenominator: Int32, exposureBias: Float) {
+    private func startAutoISOLoop(shutterDenominator: Int32) {
         stopAutoISOLoop()
         let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
         timer.schedule(deadline: .now() + 0.08, repeating: 0.08)
         timer.setEventHandler { [weak self] in
             guard let self, let device = self.videoDevice, let settings = self.currentSettings else { return }
-            guard settings.antiFlicker50Hz && !settings.lockISO else { return }
+            guard self.session.isRunning, settings.antiFlicker50Hz, !settings.lockISO else { return }
 
             let targetDuration = self.clampedDuration(CMTime(value: 1, timescale: shutterDenominator), device: device)
             let errorEV = device.exposureTargetOffset - settings.exposureBias
 
-            // Only step ISO when outside deadband to avoid visible pumping
             if abs(errorEV) > 0.07 {
                 let damping: Float = 0.28
                 let factor = pow(2.0, -errorEV * damping)
-                let nextISO = min(max(device.iso * factor, device.activeFormat.minISO), device.activeFormat.maxISO)
+                let currentISO = max(device.iso, device.activeFormat.minISO)
+                let nextISO = min(max(currentISO * factor, device.activeFormat.minISO), device.activeFormat.maxISO)
                 do {
                     try device.lockForConfiguration()
                     device.setExposureModeCustom(duration: targetDuration, iso: nextISO, completionHandler: nil)
@@ -552,18 +549,17 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Live Audio Metering (Works in Standby AND Recording)
+    // MARK: - Live Audio Metering via MovieFileOutput Audio Connection
     private func startMeteringTimer() {
         meteringTimer?.invalidate()
         meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let connection = self.audioDataOutput.connection(with: .audio) ?? self.movieOutput.connection(with: .audio)
-            guard let channel = connection?.audioChannels.first else { return }
+            guard let connection = self.movieOutput.connection(with: .audio),
+                  let channel = connection.audioChannels.first else { return }
 
             let avgDB = channel.averagePowerLevel
             let peakDB = channel.peakHoldLevel
 
-            // Map -55 dB ... 0 dB into 0.0 ... 1.0 visually intuitive meter
             let normAvg = min(max((avgDB + 55.0) / 55.0, 0.0), 1.0)
             let normPeak = min(max((peakDB + 55.0) / 55.0, 0.0), 1.0)
 
@@ -615,12 +611,5 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 self.onRecordingFinished?(outputFileURL, elapsed)
             }
         }
-    }
-}
-
-// MARK: - AVCaptureAudioDataOutputSampleBufferDelegate
-extension CameraManager: AVCaptureAudioDataOutputSampleBufferDelegate {
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        // Presence of active audioDataOutput enables real-time audioChannels power metering even before recording starts.
     }
 }

@@ -20,7 +20,10 @@ struct MainCameraView: View {
     var body: some View {
         ZStack {
             // 1. Full-screen Native 4K Camera Preview
-            CameraPreviewView(session: cameraManager.session) { devicePoint in
+            CameraPreviewView(
+                session: cameraManager.session,
+                isSessionRunning: cameraManager.isSessionRunning
+            ) { devicePoint in
                 cameraManager.focus(at: devicePoint)
             }
             .ignoresSafeArea()
@@ -30,6 +33,17 @@ struct MainCameraView: View {
                 topStatusBar
                     .padding(.top, 4)
                     .padding(.horizontal, 12)
+
+                if let debugNotice = cameraManager.runtimeDebugNotice {
+                    Text(debugNotice)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.85))
+                        .clipShape(Capsule())
+                        .padding(.top, 6)
+                }
 
                 // Teleprompter pinned directly beneath the front camera lens
                 TeleprompterOverlayView(

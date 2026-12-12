@@ -3,6 +3,7 @@ import AVFoundation
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    let isSessionRunning: Bool
     var onTapToFocus: ((CGPoint) -> Void)?
 
     func makeUIView(context: Context) -> PreviewContainerView {
@@ -14,9 +15,13 @@ struct CameraPreviewView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
-        uiView.previewLayer.session = session
+        if uiView.previewLayer.session !== session {
+            uiView.previewLayer.session = session
+        }
         uiView.onTapToFocus = onTapToFocus
-        uiView.applyPortraitMirroredConnection()
+        if isSessionRunning {
+            uiView.applyPortraitMirroredConnection()
+        }
     }
 }
 
