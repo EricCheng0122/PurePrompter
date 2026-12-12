@@ -425,7 +425,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Apply Pro Camera Settings
+    // MARK: - Apply Pro Camera Settings (Split for Zero-Stutter Live Preview!)
     func applySettings(_ settings: CameraSettings) {
         self.currentSettings = settings
         sessionQueue.async { [weak self] in
@@ -442,6 +442,33 @@ final class CameraManager: NSObject, ObservableObject {
                 self.applyWhiteBalance(settings: settings)
                 self.applyExposure(settings: settings)
             }
+        }
+    }
+
+    /// Zero-stutter live white balance update while dragging Kelvin/Tint sliders.
+    func applyWhiteBalanceLive(_ settings: CameraSettings) {
+        self.currentSettings = settings
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, self.session.isRunning else { return }
+            self.applyWhiteBalance(settings: settings)
+        }
+    }
+
+    /// Zero-stutter live exposure / 50Hz anti-flicker / EV update while dragging sliders.
+    func applyExposureLive(_ settings: CameraSettings) {
+        self.currentSettings = settings
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, self.session.isRunning else { return }
+            self.applyExposure(settings: settings)
+        }
+    }
+
+    /// Updates recorded video mirror flag without reconfiguring activeFormat.
+    func applyMirrorSettingOnly(_ settings: CameraSettings) {
+        self.currentSettings = settings
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, !self.movieOutput.isRecording else { return }
+            self.configureMovieConnection(mirrorRecordedVideo: settings.mirrorRecordedVideo)
         }
     }
 

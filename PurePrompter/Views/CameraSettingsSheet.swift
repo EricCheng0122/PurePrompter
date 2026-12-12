@@ -1,261 +1,409 @@
 import SwiftUI
 
+enum ProPanelTab: String, CaseIterable, Identifiable {
+    case whiteBalance = "色温"
+    case exposure = "光与画质"
+    case prompter = "提词与成片"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .whiteBalance: return "thermometer.sun.fill"
+        case .exposure: return "camera.aperture"
+        case .prompter: return "text.alignleft"
+        }
+    }
+}
+
+/// Compact frosted bottom cinema control drawer so the upper 65%+ camera preview remains completely visible live.
 struct CameraSettingsSheet: View {
     @ObservedObject var settings: CameraSettings
     @ObservedObject var cameraManager: CameraManager
-    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedTab: ProPanelTab
+    let onClose: () -> Void
 
-    private let kelvinPresets: [(label: String, value: Float)] = [
-        ("4200K", 4200),
-        ("5000K", 5000),
-        ("5600K", 5600),
-        ("6500K", 6500)
+    private let kelvinPresets: [(label: String, sub: String, value: Float)] = [
+        ("4200K", "暖白", 4200),
+        ("5000K", "日光", 5000),
+        ("5600K", "标准", 5600),
+        ("6500K", "冷白", 6500)
     ]
 
     var body: some View {
-        NavigationStack {
-            List {
-                // MARK: - 1. Video Quality & 50Hz Anti-Flicker
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("视频帧率（始终直出 4K 标准 SDR，零美颜）")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                        Picker("帧率", selection: $settings.frameRate) {
-                            ForEach(VideoFrameRate.allCases) { fps in
-                                Text(fps.label).tag(fps)
+        VStack(spacing: 12) {
+            // Header: Tabs + Close Button
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    ForEach(ProPanelTab.allCases) { tab in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                selectedTab = tab
                             }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                    .padding(.vertical, 4)
-
-                    Toggle(isOn: $settings.antiFlicker50Hz) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("50Hz 室内灯光防闪烁")
-                                .font(.body.weight(.medium))
-                            Text("锁定快门 1/\(settings.frameRate.antiFlickerShutterDenominator)s，自动平滑调节 ISO")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    if settings.antiFlicker50Hz {
-                        Toggle(isOn: $settings.lockISO) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("锁定当前 ISO（棚拍固定灯光）")
-                                Text("当前 \(cameraManager.activeISOLabel)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(tab.rawValue)
+                                    .font(.system(size: 12, weight: .bold))
                             }
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(selectedTab == tab ? Color.yellow : Color.white.opacity(0.09))
+                            .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.85))
+                            .clipShape(Capsule())
                         }
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("画面亮度（曝光补偿 EV）")
-                            Spacer()
-                            Text(String(format: "%+.1f EV", settings.exposureBias))
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundColor(.yellow)
-                        }
-                        Slider(value: $settings.exposureBias, in: -2.0...2.0, step: 0.1)
-                            .tint(.yellow)
-                    }
-                } header: {
-                    Text("画质与防闪烁")
                 }
 
-                // MARK: - 2. Fixed White Balance (Kelvin)
-                Section {
-                    Picker("色温模式", selection: $settings.wbMode) {
-                        ForEach(WhiteBalanceModeSetting.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                Spacer(minLength: 4)
 
-                    Button {
-                        cameraManager.lockCurrentWhiteBalance(into: settings)
-                    } label: {
-                        HStack {
-                            Image(systemName: "lock.fill")
-                            Text("一键锁定当前画面色温")
-                            Spacer()
-                            Text(cameraManager.activeKelvinLabel)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    if settings.wbMode != .auto {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("色温 K 值")
-                                Spacer()
-                                Text("\(Int(settings.wbKelvin))K")
-                                    .font(.subheadline.monospacedDigit().bold())
-                                    .foregroundColor(.yellow)
-                            }
-                            Slider(value: $settings.wbKelvin, in: 3000...7500, step: 50)
-                                .tint(.orange)
-                                .onChange(of: settings.wbKelvin) { _, _ in
-                                    if settings.wbMode != .manualKelvin {
-                                        settings.wbMode = .manualKelvin
-                                    }
-                                }
-
-                            HStack(spacing: 8) {
-                                ForEach(kelvinPresets, id: \.value) { preset in
-                                    Button {
-                                        settings.wbKelvin = preset.value
-                                        settings.wbMode = .manualKelvin
-                                    } label: {
-                                        Text(preset.label)
-                                            .font(.caption.weight(.semibold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                Int(settings.wbKelvin) == Int(preset.value)
-                                                ? Color.orange.opacity(0.35)
-                                                : Color.white.opacity(0.08)
-                                            )
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-
-                            HStack {
-                                Text("色调微调 (绿 ↔ 品红)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(String(format: "%+.0f", settings.wbTint))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundColor(.secondary)
-                            }
-                            Slider(value: $settings.wbTint, in: -40...40, step: 1)
-                                .tint(.pink)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                } header: {
-                    Text("固定色温（防止口播中途偏色）")
-                }
-
-                // MARK: - 3. Output Mirror & Filming Flow
-                Section {
-                    Toggle(isOn: $settings.mirrorRecordedVideo) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("保存成片保持镜像")
-                            Text(settings.mirrorRecordedVideo
-                                 ? "开启：成片与预览一致（包装文字为反向）"
-                                 : "关闭（推荐）：成片自动翻正，手里拿哈药包装文字是正的")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle("开拍时自动提词回顶（默认关闭，方便分段跳切）", isOn: $settings.autoResetOnNewTake)
-                } header: {
-                    Text("成片方向与拍摄流程")
-                }
-
-                // MARK: - 4. Teleprompter Appearance
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("滚动速度（0.1 精细调节）")
-                            Spacer()
-                            Text(String(format: "%.1f", settings.scrollSpeed))
-                                .font(.subheadline.monospacedDigit().bold())
-                                .foregroundColor(.yellow)
-                        }
-                        HStack(spacing: 10) {
-                            Button("-0.1") { settings.adjustSpeed(by: -0.1) }
-                                .buttonStyle(.bordered)
-                            Slider(value: $settings.scrollSpeed, in: 1.0...10.0, step: 0.1)
-                                .tint(.yellow)
-                            Button("+0.1") { settings.adjustSpeed(by: 0.1) }
-                                .buttonStyle(.bordered)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("字号")
-                            Spacer()
-                            Text("\(Int(settings.fontSize)) pt")
-                                .foregroundColor(.secondary)
-                        }
-                        Slider(value: $settings.fontSize, in: 18...46, step: 1)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("行间距")
-                            Spacer()
-                            Text("\(Int(settings.lineSpacing)) pt")
-                                .foregroundColor(.secondary)
-                        }
-                        Slider(value: $settings.lineSpacing, in: 4...24, step: 1)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("背景黑底透明度")
-                            Spacer()
-                            Text("\(Int(settings.overlayOpacity * 100))%")
-                                .foregroundColor(.secondary)
-                        }
-                        Slider(value: $settings.overlayOpacity, in: 0.15...0.85, step: 0.05)
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("提词框高度快捷档")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                        HStack(spacing: 8) {
-                            ForEach(PrompterHeightPreset.allCases) { preset in
-                                Button(preset.label) {
-                                    settings.prompterHeight = Double(preset.heightPoints)
-                                }
-                                .buttonStyle(.bordered)
-                                .frame(maxWidth: .infinity)
-                            }
-                        }
-                    }
-
-                    Toggle(isOn: $settings.highlightHook) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("前 3 秒钩子高亮显示")
-                            Text("自动把首段文字标成暖黄色")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("提词器样式")
+                Button(action: onClose) {
+                    Text("完成")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Color.white)
+                        .clipShape(Capsule())
                 }
             }
-            .navigationTitle("拍摄与提词设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .fontWeight(.semibold)
+
+            Divider()
+                .background(Color.white.opacity(0.15))
+
+            // Tab Content (Compact, live preview visible above!)
+            Group {
+                switch selectedTab {
+                case .whiteBalance:
+                    whiteBalanceControls
+                case .exposure:
+                    exposureAndQualityControls
+                case .prompter:
+                    prompterAndOutputControls
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 22)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Color.black.opacity(0.62))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                )
+        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
+        // Live zero-stutter hardware callbacks
+        .onChange(of: settings.wbMode) { _, _ in cameraManager.applyWhiteBalanceLive(settings) }
+        .onChange(of: settings.wbKelvin) { _, _ in cameraManager.applyWhiteBalanceLive(settings) }
+        .onChange(of: settings.wbTint) { _, _ in cameraManager.applyWhiteBalanceLive(settings) }
+        .onChange(of: settings.antiFlicker50Hz) { _, _ in cameraManager.applyExposureLive(settings) }
+        .onChange(of: settings.lockISO) { _, _ in cameraManager.applyExposureLive(settings) }
+        .onChange(of: settings.exposureBias) { _, _ in cameraManager.applyExposureLive(settings) }
         .onChange(of: settings.frameRate) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.antiFlicker50Hz) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.lockISO) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.exposureBias) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.wbMode) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.wbKelvin) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.wbTint) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applySettings(settings) }
+        .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
+    }
+
+    // MARK: - Tab 1: Live White Balance / Fixed Kelvin
+    private var whiteBalanceControls: some View {
+        VStack(spacing: 12) {
+            // Mode row + One-tap Lock Current
+            HStack(spacing: 8) {
+                ForEach(WhiteBalanceModeSetting.allCases) { mode in
+                    Button {
+                        if mode == .lockedCurrent {
+                            cameraManager.lockCurrentWhiteBalance(into: settings)
+                        } else {
+                            settings.wbMode = mode
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if mode == .lockedCurrent {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 11))
+                            }
+                            Text(mode.label)
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(settings.wbMode == mode ? Color.orange : Color.white.opacity(0.1))
+                        .foregroundColor(settings.wbMode == mode ? .black : .white)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+
+            // 4 Quick Kelvin Presets
+            HStack(spacing: 8) {
+                ForEach(kelvinPresets, id: \.value) { preset in
+                    let isSelected = settings.wbMode != .auto && Int(settings.wbKelvin) == Int(preset.value)
+                    Button {
+                        settings.wbKelvin = preset.value
+                        settings.wbMode = .manualKelvin
+                    } label: {
+                        VStack(spacing: 1) {
+                            Text(preset.label)
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            Text(preset.sub)
+                                .font(.system(size: 10))
+                                .opacity(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(isSelected ? Color.orange.opacity(0.35) : Color.white.opacity(0.08))
+                        .foregroundColor(isSelected ? .yellow : .white.opacity(0.9))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(isSelected ? Color.orange : Color.clear, lineWidth: 1.2)
+                        )
+                    }
+                }
+            }
+
+            // Live Kelvin Slider with subtle warm-cool indicator
+            VStack(spacing: 6) {
+                HStack {
+                    Text("色温 K 值（实时预览）")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                    Spacer()
+                    Text(settings.wbMode == .auto ? "自动" : "\(Int(settings.wbKelvin))K")
+                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .foregroundColor(.orange)
+                }
+
+                HStack(spacing: 8) {
+                    Text("暖")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.orange)
+                    Slider(value: $settings.wbKelvin, in: 3000...7500, step: 50)
+                        .tint(.orange)
+                        .onChange(of: settings.wbKelvin) { _, _ in
+                            if settings.wbMode == .auto {
+                                settings.wbMode = .manualKelvin
+                            }
+                        }
+                    Text("冷")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.cyan)
+                }
+            }
+
+            // Live Tint Slider
+            VStack(spacing: 4) {
+                HStack {
+                    Text("色调微调（绿 ↔ 品红）")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.75))
+                    Spacer()
+                    Text(String(format: "%+.0f", settings.wbTint))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+                Slider(value: $settings.wbTint, in: -40...40, step: 1)
+                    .tint(.pink)
+                    .onChange(of: settings.wbTint) { _, _ in
+                        if settings.wbMode == .auto {
+                            settings.wbMode = .manualKelvin
+                        }
+                    }
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Live Exposure, 50Hz Anti-Flicker & 4K FPS
+    private var exposureAndQualityControls: some View {
+        VStack(spacing: 12) {
+            // Frame Rate Selector (4K SDR always)
+            HStack(spacing: 8) {
+                ForEach(VideoFrameRate.allCases) { fps in
+                    Button {
+                        settings.frameRate = fps
+                    } label: {
+                        Text(fps.label)
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(settings.frameRate == fps ? Color.yellow : Color.white.opacity(0.1))
+                            .foregroundColor(settings.frameRate == fps ? .black : .white)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+
+            // 50Hz Anti-Flicker + Lock ISO side-by-side cards
+            HStack(spacing: 10) {
+                Button {
+                    settings.antiFlicker50Hz.toggle()
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("50Hz 防闪烁")
+                                .font(.system(size: 13, weight: .bold))
+                            Spacer()
+                            Image(systemName: settings.antiFlicker50Hz ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.45))
+                        }
+                        Text(settings.antiFlicker50Hz
+                             ? "锁定快门 1/\(settings.frameRate.antiFlickerShutterDenominator)s"
+                             : "当前：自动快门")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.75))
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(settings.antiFlicker50Hz ? Color.yellow.opacity(0.2) : Color.white.opacity(0.08))
+                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(settings.antiFlicker50Hz ? Color.yellow.opacity(0.7) : Color.clear, lineWidth: 1)
+                    )
+                }
+
+                Button {
+                    if settings.antiFlicker50Hz {
+                        settings.lockISO.toggle()
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("锁 ISO")
+                                .font(.system(size: 13, weight: .bold))
+                            Spacer()
+                            Image(systemName: settings.lockISO ? "lock.fill" : "lock.open")
+                                .foregroundColor(settings.lockISO ? .orange : .white.opacity(0.45))
+                        }
+                        Text(cameraManager.activeISOLabel)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.75))
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(settings.lockISO ? Color.orange.opacity(0.22) : Color.white.opacity(0.08))
+                    .foregroundColor(settings.antiFlicker50Hz ? .white : .white.opacity(0.4))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(settings.lockISO ? Color.orange.opacity(0.7) : Color.clear, lineWidth: 1)
+                    )
+                }
+                .disabled(!settings.antiFlicker50Hz)
+            }
+
+            // Live Exposure Brightness Slider (EV)
+            VStack(spacing: 6) {
+                HStack {
+                    Text("画面亮度（曝光补偿 EV）")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                    Spacer()
+                    Text(String(format: "%+.1f EV", settings.exposureBias))
+                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                    if abs(settings.exposureBias) > 0.01 {
+                        Button("归零") {
+                            settings.exposureBias = 0.0
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.15))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                    }
+                }
+                Slider(value: $settings.exposureBias, in: -2.0...2.0, step: 0.1)
+                    .tint(.yellow)
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Live Teleprompter Style & Recorded Output Mirror
+    private var prompterAndOutputControls: some View {
+        VStack(spacing: 11) {
+            // Background Opacity & Line Spacing (live over teleprompter!)
+            VStack(spacing: 4) {
+                HStack {
+                    Text("提词框黑底透明度")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.8))
+                    Spacer()
+                    Text("\(Int(settings.overlayOpacity * 100))%")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                }
+                Slider(value: $settings.overlayOpacity, in: 0.15...0.85, step: 0.05)
+                    .tint(.yellow)
+            }
+
+            VStack(spacing: 4) {
+                HStack {
+                    Text("行间距")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.8))
+                    Spacer()
+                    Text("\(Int(settings.lineSpacing)) pt")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                }
+                Slider(value: $settings.lineSpacing, in: 4...24, step: 1)
+                    .tint(.white)
+            }
+
+            // Height presets
+            HStack(spacing: 8) {
+                Text("框高")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.75))
+                ForEach(PrompterHeightPreset.allCases) { preset in
+                    Button {
+                        settings.prompterHeight = Double(preset.heightPoints)
+                    } label: {
+                        Text(preset.label)
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                            .background(Color.white.opacity(0.12))
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+
+            // Compact Switches: Output Mirror + Hook Highlight + Auto-Reset
+            VStack(spacing: 6) {
+                Toggle(isOn: $settings.mirrorRecordedVideo) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("保存成片保持镜像")
+                            .font(.system(size: 13, weight: .medium))
+                        Text(settings.mirrorRecordedVideo ? "开启：瓶身文字反向" : "关闭（推荐）：成片自动翻正，包装文字为正")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.6))
+                    }
+                }
+                .tint(.yellow)
+
+                HStack(spacing: 12) {
+                    Toggle("钩子高亮", isOn: $settings.highlightHook)
+                        .font(.system(size: 12, weight: .medium))
+                        .tint(.yellow)
+
+                    Toggle("开拍回顶", isOn: $settings.autoResetOnNewTake)
+                        .font(.system(size: 12, weight: .medium))
+                        .tint(.yellow)
+                }
+            }
+        }
     }
 }

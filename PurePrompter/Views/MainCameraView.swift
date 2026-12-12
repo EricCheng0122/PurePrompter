@@ -10,7 +10,8 @@ struct MainCameraView: View {
     @State private var isPrompterScrolling = false
     @State private var prompterResetToken = 0
     @State private var showScriptsSheet = false
-    @State private var showSettingsSheet = false
+    @State private var showSettingsPanel = false
+    @State private var settingsPanelTab: ProPanelTab = .whiteBalance
     @State private var showLastClipPlayer = false
 
     @State private var toastMessage: String?
@@ -37,18 +38,30 @@ struct MainCameraView: View {
                     .padding(.top, 4)
                     .padding(.horizontal, 12)
 
-                // Teleprompter pinned directly beneath the front camera lens
-                TeleprompterOverlayView(
-                    settings: settings,
-                    script: scriptStore.activeScript,
-                    isScrolling: $isPrompterScrolling,
-                    resetToken: $prompterResetToken,
-                    isRecording: cameraManager.isRecording,
-                    onOpenScripts: { showScriptsSheet = true }
-                )
-                .padding(.top, 6)
+                // Teleprompter pinned directly beneath the front camera lens.
+                // Auto-hides while adjusting Color Temp / Exposure so 65%+ live 4K face preview is completely unobstructed!
+                if !showSettingsPanel || settingsPanelTab == .prompter {
+                    TeleprompterOverlayView(
+                        settings: settings,
+                        script: scriptStore.activeScript,
+                        isScrolling: $isPrompterScrolling,
+                        resetToken: $prompterResetToken,
+                        isRecording: cameraManager.isRecording,
+                        onOpenScripts: { showScriptsSheet = true }
+                    )
+                    .padding(.top, 6)
+                    .transition(.opacity)
+                }
 
+                // Tapping open preview area closes the floating Pro Settings Drawer cleanly
                 Spacer()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSettingsPanel = false
+                        }
+                    }
+                    .allowsHitTesting(showSettingsPanel)
 
                 // Interactive Camera Startup & Diagnostics Card (auto-hides as soon as 4K preview is live)
                 if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
@@ -113,17 +126,32 @@ struct MainCameraView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                // Quick Review & One-Tap Delete Last Take Bar (Big thumb-friendly buttons!)
-                if !cameraManager.isRecording, let clip = photoManager.lastClip {
-                    lastClipQuickActionBar(clip: clip)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 14)
-                }
+                if showSettingsPanel && !cameraManager.isRecording {
+                    // Floating translucent Pro Control Panel with unobstructed live 4K preview above
+                    CameraSettingsSheet(
+                        settings: settings,
+                        cameraManager: cameraManager,
+                        selectedTab: $settingsPanelTab,
+                        onClose: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showSettingsPanel = false
+                            }
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    // Quick Review & One-Tap Delete Last Take Bar (Big thumb-friendly buttons!)
+                    if !cameraManager.isRecording, let clip = photoManager.lastClip {
+                        lastClipQuickActionBar(clip: clip)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 14)
+                    }
 
-                // Bottom Control Dock
-                bottomControlBar
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 22)
+                    // Bottom Control Dock
+                    bottomControlBar
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 22)
+                }
             }
 
             // 3. Camera / Mic Permission Error Overlay
@@ -174,9 +202,6 @@ struct MainCameraView: View {
         .sheet(isPresented: $showScriptsSheet) {
             ScriptListView(store: scriptStore)
         }
-        .sheet(isPresented: $showSettingsSheet) {
-            CameraSettingsSheet(settings: settings, cameraManager: cameraManager)
-        }
         .fullScreenCover(isPresented: $showLastClipPlayer) {
             if let clip = photoManager.lastClip {
                 LastClipPlayerView(
@@ -194,7 +219,9 @@ struct MainCameraView: View {
             // Left: Resolution, Shutter (50Hz), WB Kelvin
             Button {
                 if !cameraManager.isRecording {
-                    showSettingsSheet = true
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showSettingsPanel.toggle()
+                    }
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -394,7 +421,9 @@ struct MainCameraView: View {
                 // Right Button: Camera & Prompter Settings (or Pause/Resume scroll while recording)
                 if !cameraManager.isRecording {
                     Button {
-                        showSettingsSheet = true
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showSettingsPanel = true
+                        }
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: "slider.horizontal.3")
