@@ -65,6 +65,10 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         coordinator.setAutoScrolling(isAutoScrolling)
     }
 
+    static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
+        coordinator.stopDisplayLink()
+    }
+
     private func buildAttributedText() -> NSAttributedString {
         guard let script, !script.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let p = NSMutableParagraphStyle()
@@ -156,11 +160,13 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             guard displayLink == nil else { return }
             lastTimestamp = 0
             let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
+            // Cap prompter scrolling to 60Hz on ProMotion displays to reduce heat & battery drain
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
 
-        private func stopDisplayLink() {
+        func stopDisplayLink() {
             displayLink?.invalidate()
             displayLink = nil
             lastTimestamp = 0

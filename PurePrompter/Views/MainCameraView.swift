@@ -28,6 +28,7 @@ struct MainCameraView: View {
     @State private var isRetryingSave: Bool = false
     @State private var hasTriggeredSequentialPhotosAuth: Bool = false
     @State private var showPhotosDeniedAlert: Bool = false
+    @State private var showNoAudioWarningAlert: Bool = false
 
     var body: some View {
         ZStack {
@@ -215,14 +216,11 @@ struct MainCameraView: View {
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active && !cameraManager.isSessionRunning {
-                cameraManager.refreshDiagnostics()
-                cameraManager.start(with: settings, forcePrompt: false)
+            if newPhase == .active {
+                cameraManager.handleEnterForeground(with: settings)
             } else if newPhase == .background {
                 isPrompterScrolling = false
-                if cameraManager.isRecording {
-                    cameraManager.stopRecording()
-                }
+                cameraManager.handleEnterBackground()
             }
         }
         .onDisappear {
@@ -251,6 +249,22 @@ struct MainCameraView: View {
             Button("稍后再说", role: .cancel) {}
         } message: {
             Text("录完视频将无法自动存入系统相册。建议前往「设置 → 原感提词 → 照片」开启完全访问，防止素材无法保存。")
+        }
+        .alert("当前没有声音，录出来是无声视频", isPresented: $showNoAudioWarningAlert) {
+            Button("去设置开启") {
+                isPrompterScrolling = false
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("仍然录制") {
+                beginRecordingTake()
+            }
+            Button("取消", role: .cancel) {
+                isPrompterScrolling = false
+            }
+        } message: {
+            Text("未检测到可用的麦克风音频输入（可能未开启麦克风权限）。建议前往「设置 → 原感提词」开启麦克风后再拍，避免录出无声素材。")
         }
     }
 
@@ -620,6 +634,20 @@ struct MainCameraView: View {
             return
         }
 
+        // Validate microphone permission & active audio connection before starting recording
+        cameraManager.checkAudioReadyForRecording { isAudioReady in
+            guard !cameraManager.isRecording && cameraManager.isSessionRunning else { return }
+            if isAudioReady {
+                beginRecordingTake()
+            } else {
+                isPrompterScrolling = false
+                showNoAudioWarningAlert = true
+            }
+        }
+    }
+
+    private func beginRecordingTake() {
+        guard !cameraManager.isRecording && cameraManager.isSessionRunning else { return }
         triggerHaptic(.medium)
         if settings.selectedLens.isFront {
             if settings.autoResetOnNewTake {
@@ -657,6 +685,7 @@ struct MainCameraView: View {
             saveRecordedClipToPhotos(fileURL: fileURL, duration: duration, wasInterrupted: wasInterrupted)
         }
         cameraManager.onRecordingError = { msg in
+            isPrompterScrolling = false
             showToast(msg, isError: true)
         }
     }
