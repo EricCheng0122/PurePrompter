@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.3.0）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.3.1）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -34,6 +34,7 @@
 | **v1.2.4** | CI自增 | **第四批（数据安全、后台解码与 CI 优化）**：⑱ `ScriptStore` 读取 JSON 损坏时先重命名备份为 `pure_prompter_scripts.json.bak` 再初始化为空，`save()` 改用 `do/catch` + `Logger` 记录错误并通过状态条/Toast 提示用户保存失败；⑲ `PhotoLibraryManager.deleteLastClip()` 改返回 `ClipDeleteResult` 枚举，区分已删除、取消与 `.limited` 有限访问无权读取/删除，受限时弹窗引导前往系统设置改为「完全访问」；⑳ `generateThumbnail(for:)` 改用 `Task.detached(priority: .userInitiated)` + `await generator.image(at: .zero)` 移出主线程解码 4K 首帧，停录零卡顿；㉑ `startRecording` 前检查可用磁盘空间（低于 1GB 警告，低于 500MB 拦截），同时配置 `movieOutput.minFreeDiskSpaceLimit = 500MB` 保底；㉒ 清理未使用的 `CameraSettings.countdownSeconds` 与 `CameraManager.isStarting`，诊断卡片镜头名称改为按 `settings.selectedLens` 动态显示，参数面板框高三档按钮补上黄色选中态高亮并将默认 `prompterHeight` 从 `230` 对齐为标准档 `240`；㉓ `.github/workflows/build-ipa.yml` 顶层增加 `concurrency` 并发取消，并在 `xcodebuild` 注入 `CURRENT_PROJECT_VERSION=${{ github.run_number }}` 实现云端构建号自动递增。 |
 | **v1.2.5** | CI自增 | **外接麦（大疆接收器）无电平波动强提醒**：① 在 `CameraManager` 的 `sessionQueue` 电平采集中新增外接麦波动检测（结合 dBFS 电平与 16 帧滑动窗口波动幅度，精准区分真实环境底噪与仅连接收器的纯静默/死线，严守铁律 #1 与 #7 零主界面重绘）；② 新增独立局部订阅视图 `ExternalMicNoSignalBannerView`（顶部红黄脉冲强提醒横幅 + 警告震动 + 支持临时忽略与有声自动解除）及右上角 `AudioMeterBadgeView` 红标「无波动」联动；③ `checkAudioReadyForRecording` 升级为 `AudioReadinessStatus` 枚举，开录前若外接麦无波动则弹窗强拦截提示「外接麦没有声音波动！」（提供「先去检查 / 仍然录制」）；④ 在 `CameraSettings` 与 `CameraSettingsSheet`「光与画质」页新增「外接麦无波动强提醒」持久化开关（默认开启）。 |
 | **v1.3.0** | CI自增 | **离线中文语音跟随 + 多麦拾音自由切换（经独立 Beta 真机 3 轮验证后合并正式版）**：① 底层录影从 `AVCaptureMovieFileOutput` 升级为 `AVCaptureVideoDataOutput` + `AVCaptureAudioDataOutput` + `AVAssetWriter`（仍保 4K 60fps SDR HEVC 直出与 10 秒分片保片），音频流直通电平计算、录影写入与语音识别，零通道冲突；② 新增 `VoiceFollowEngine`：基于苹果端侧离线 `SFSpeechRecognizer`，结合当前脚本词库偏置（`contextualStrings`）、拼音平翘舌/前后鼻音模糊滑动窗口匹配、60Hz 弹性平滑追随、手指拖滑重定位与 48 秒无缝续接（首次点击「语音跟读」才请求语音识别权限，严守 TCC 串行铁律）；③ 定位并解决热插拔外接麦与蓝牙耳机共存问题：显式配置 `AVAudioSession`（`.playAndRecord` + `.allowBluetooth` + `.defaultToSpeaker`）并设 `usesApplicationAudioSession = true` + `automaticallyConfiguresApplicationAudioSession = false`，新增右上角「选择拾音设备」二级面板支持大疆 USB-C 麦 / 华为 FreeClip 2 等蓝牙耳机 / iPhone 机内麦自动优先与手动一键切换，并按采样率自适应 AAC 码率（16kHz 蓝牙 HFP → 64kbps，48kHz 大疆麦 → 192kbps）。 |
+| **v1.3.1** | CI自增 | **语音跟读防提前翻行优化**：① `VoiceFollowEngine` 滚动锚点向后留出 3 字缓冲（`max(0, matchedIdx - 3)`），确保当前行完全念完并进入下一行 3 字左右才平稳滚动；② 收紧前瞻窗口从 +55 字降至 +28 字，且跨度 >8 字强制要求 ≥3 字命中且高匹配率，彻底防止下方重复词提前把顶部行拽走；③ `SmoothPrompterTextView` 语音跟读阻尼系数由 `8.5` 柔和调整为 `5.2`，翻行更顺眼不突兀。 |
 
 ---
 

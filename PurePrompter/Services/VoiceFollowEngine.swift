@@ -285,7 +285,8 @@ final class VoiceFollowEngine {
         let tail = Array(heardTokens.suffix(tailLen))
 
         let searchStart = max(0, currentTokenIndex - 3)
-        let searchEnd = min(scriptTokens.count - 1, currentTokenIndex + 55)
+        // Limit forward search to ~28 chars (~1.5-2 lines) to prevent accidental jumps on repeated words below
+        let searchEnd = min(scriptTokens.count - 1, currentTokenIndex + 28)
         guard searchStart <= searchEnd else { return }
 
         var bestEndIndex: Int?
@@ -300,17 +301,19 @@ final class VoiceFollowEngine {
                 minScriptIndex: searchStart
             )
             guard matchResult.matchedCount >= 2 else { continue }
+            let delta = candidateEnd - currentTokenIndex
+            // Require a stronger multi-word match when jumping >8 chars ahead (prevents premature next-line scroll)
+            if delta > 8 && matchResult.matchedCount < 3 { continue }
             let ratio = matchResult.weightedHits / Double(tail.count)
-            let minRequiredRatio = tail.count <= 3 ? 0.58 : 0.45
+            let minRequiredRatio = delta > 8 ? 0.60 : (tail.count <= 3 ? 0.62 : 0.48)
             guard ratio >= minRequiredRatio || matchResult.matchedCount >= 4 else { continue }
 
             // Gentle distance bias prefers natural forward progression over distant repeated words
-            let delta = candidateEnd - currentTokenIndex
             let distancePenalty: Double
             if delta < 0 {
-                distancePenalty = Double(-delta) * 0.12
+                distancePenalty = Double(-delta) * 0.14
             } else {
-                distancePenalty = Double(delta) * 0.015
+                distancePenalty = Double(delta) * 0.025
             }
 
             let totalScore = matchResult.weightedHits - distancePenalty
@@ -326,7 +329,10 @@ final class VoiceFollowEngine {
         if matchedIdx >= currentTokenIndex || (currentTokenIndex - matchedIdx <= 2 && heardTokens.count > lastMatchedHeardCount) {
             currentTokenIndex = matchedIdx
             lastMatchedHeardCount = heardTokens.count
-            let targetOffset = scriptTokens[matchedIdx].utf16Offset
+            // Trail the scroll anchor 3 tokens behind the latest spoken character so the current top line
+            // NEVER scrolls off-screen before the actor finishes reading its final words!
+            let anchorIdx = max(0, matchedIdx - 3)
+            let targetOffset = scriptTokens[anchorIdx].utf16Offset
             DispatchQueue.main.async {
                 if self.state.matchedUTF16Offset != targetOffset {
                     self.state.matchedUTF16Offset = targetOffset

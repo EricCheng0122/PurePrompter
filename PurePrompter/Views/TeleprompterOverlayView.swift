@@ -227,7 +227,8 @@ struct SmoothPrompterTextView: UIViewRepresentable {
                 let currentY = tv.contentOffset.y
                 let diff = clampedTarget - currentY
                 if abs(diff) > 0.5 {
-                    let alpha = min(1.0, CGFloat(dt * 8.5))
+                    // Gentle cinema easing so newly finished lines glide away smoothly instead of snapping
+                    let alpha = min(1.0, CGFloat(dt * 5.2))
                     let nextY = currentY + diff * alpha
                     tv.contentOffset = CGPoint(x: tv.contentOffset.x, y: nextY)
                 }
