@@ -9,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.2.5"
-    CURRENT_PROJECT_VERSION: "14"
+    MARKETING_VERSION: "1.3.0-beta.1"
+    CURRENT_PROJECT_VERSION: "16"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -30,7 +30,7 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: PurePrompter/Resources/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera
-        PRODUCT_NAME: PurePrompter
+        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera.voicebeta
+        PRODUCT_NAME: PurePrompterBeta
         CODE_SIGN_STYLE: Automatic
         ENABLE_BITCODE: NO

@@ -2,7 +2,7 @@ name: Build PurePrompter iOS IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, exp/voice-follow ]
     paths-ignore:
       - 'docs/**'
       - 'README.md'
@@ -46,17 +46,17 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             build
 
-      - name: Package PurePrompter.ipa (for SideStore / Sideloadly)
+      - name: Package PurePrompterBeta.ipa (for SideStore / Sideloadly)
         run: |
           mkdir -p build/ipa/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/PurePrompter.app build/ipa/Payload/
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/PurePrompterBeta.app build/ipa/Payload/
           cd build/ipa
-          zip -r -y ../PurePrompter.ipa Payload
-          ls -lh ../PurePrompter.ipa
+          zip -r -y ../PurePrompterBeta.ipa Payload
+          ls -lh ../PurePrompterBeta.ipa
 
-      - name: Upload PurePrompter.ipa Artifact
+      - name: Upload PurePrompterBeta.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PurePrompter-iOS-IPA
-          path: build/PurePrompter.ipa
+          name: PurePrompter-Beta-IPA
+          path: build/PurePrompterBeta.ipa
           retention-days: 30

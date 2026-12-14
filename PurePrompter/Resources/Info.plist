@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>原感提词</string>
+	<string>原感提词Beta</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -30,6 +30,8 @@
 	<string>原感提词需要将录制的 4K 原画视频直接保存到系统相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>原感提词需要访问系统相册，以支持录完即存、快捷回看及一键删除刚拍废片。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>原感提词 Beta 需要离线语音识别权限，用于在口播时自动跟随演员说的台词滚动提词器。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

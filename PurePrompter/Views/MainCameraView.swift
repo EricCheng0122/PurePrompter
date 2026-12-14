@@ -13,6 +13,7 @@ struct MainCameraView: View {
     @StateObject private var scriptStore = ScriptStore()
     @StateObject private var cameraManager = CameraManager()
     @StateObject private var photoManager = PhotoLibraryManager()
+    @State private var voiceFollowEngine = VoiceFollowEngine()
 
     @State private var isPrompterScrolling = false
     @State private var prompterResetToken = 0
@@ -80,11 +81,25 @@ struct MainCameraView: View {
 
                     TeleprompterOverlayView(
                         settings: settings,
+                        voiceState: voiceFollowEngine.state,
                         script: scriptStore.activeScript,
                         isScrolling: $isPrompterScrolling,
                         resetToken: $prompterResetToken,
                         isRecording: cameraManager.isRecording,
-                        onOpenScripts: { showScriptsSheet = true }
+                        onOpenScripts: { showScriptsSheet = true },
+                        onToggleVoiceFollow: {
+                            let nextEnabled = !voiceFollowEngine.state.isEnabled
+                            if nextEnabled {
+                                isPrompterScrolling = false
+                            }
+                            voiceFollowEngine.setEnabled(nextEnabled, script: scriptStore.activeScript)
+                        },
+                        onResetVoiceCursor: {
+                            voiceFollowEngine.resetToTop()
+                        },
+                        onManualScrollToUTF16Offset: { offset in
+                            voiceFollowEngine.syncCursorToUTF16Offset(offset)
+                        }
                     )
                     .padding(.top, 6)
                     .opacity(isPrompterVisible ? 1 : 0)
@@ -235,19 +250,30 @@ struct MainCameraView: View {
         .onChange(of: isPrompterVisible) { _, visible in
             if !visible {
                 isPrompterScrolling = false
+                if voiceFollowEngine.state.isEnabled {
+                    voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
+                }
             }
+        }
+        .onChange(of: scriptStore.activeScript?.id) { _, _ in
+            voiceFollowEngine.updateScript(scriptStore.activeScript)
+        }
+        .onChange(of: scriptStore.activeScript?.content) { _, _ in
+            voiceFollowEngine.updateScript(scriptStore.activeScript)
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 cameraManager.handleEnterForeground(with: settings)
             } else if newPhase == .background {
                 isPrompterScrolling = false
+                voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
                 cameraManager.handleEnterBackground()
             }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             isPrompterScrolling = false
+            voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
             cameraManager.stop()
         }
         .sheet(isPresented: $showScriptsSheet) {
@@ -588,6 +614,7 @@ struct MainCameraView: View {
                     // During front recording: quick Reset-to-Top button on left
                     Button {
                         prompterResetToken += 1
+                        voiceFollowEngine.resetToTop()
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: "arrow.up.to.line")
@@ -732,8 +759,11 @@ struct MainCameraView: View {
         if settings.selectedLens.isFront {
             if settings.autoResetOnNewTake {
                 prompterResetToken += 1
+                voiceFollowEngine.resetToTop()
             }
-            isPrompterScrolling = true
+            if !voiceFollowEngine.state.isEnabled {
+                isPrompterScrolling = true
+            }
         }
         cameraManager.startRecording(settings: settings)
     }
@@ -767,6 +797,11 @@ struct MainCameraView: View {
                     }
                 }
             }
+        }
+        let engine = voiceFollowEngine
+        engine.updateScript(scriptStore.activeScript)
+        cameraManager.onAudioSampleBufferForSpeech = { sampleBuffer in
+            engine.appendAudioSampleBuffer(sampleBuffer)
         }
         cameraManager.onSessionInterrupted = {
             scrollingBinding.wrappedValue = false
