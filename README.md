@@ -4,7 +4,7 @@
 
 > 换电脑继续开发或查看完整历史决策，请直接阅读：
 > - 产品背景与完整需求：[docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md)
-> - v1.0.0 → v1.4.2 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
+> - v1.0.0 → v1.5.0 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
 ### 换电脑 / 新对话继续开发：一键接力提示词（点右上角直接复制）
@@ -20,7 +20,7 @@
 
 ---
 
-## 核心特性（v1.4.2）
+## 核心特性（v1.5.0）
 
 1. **前后置高码率原生 4K / 1080P 60fps SDR 直出（零美颜、零 B 帧闪烁）**
    - 直接调用苹果底层硬件编码管线（HEVC Main Profile，关闭 B 帧重排输出纯 `IPPP...`，GOP = 帧率，锁定 `420v` 8-bit Video Range + Rec.709 色彩属性），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰），支持 **4K 60fps（88 Mbps）/ 4K 50fps（73 Mbps）/ 4K 30fps（44 Mbps）/ 1080P 60fps（35 Mbps 高码率）**，为后期调色裁剪留足空间。
@@ -65,14 +65,16 @@ PurePrompter/
     │   ├── CameraSettings.swift          # 镜头、帧率、50Hz 防闪烁、色温、提词配置持久化
     │   └── ScriptItem.swift              # 脚本模型、首段钩子拆分与 JSON 本地存储
     ├── Services/
-    │   ├── CameraManager.swift           # 原生 AVAssetWriter 4K SDR 多镜头、RotationCoordinator、色温/快门/多麦切换与电平引擎
+    │   ├── CameraManager.swift           # 原生 AVAssetWriter 4K/1080P SDR 多镜头、RotationCoordinator、色温/快门/多麦切换与电平引擎
+    │   ├── CameraLevelMotionManager.swift # CoreMotion 双轴电子水平仪（120Hz 待机 / 30Hz 录影幽灵态、EMA 滤波、迟滞防抖与待机轻震）
     │   ├── VoiceFollowEngine.swift       # 离线中文语音跟随（脚本词库偏置 + 拼音模糊滑动窗口匹配 + 48秒无缝续接）
     │   └── PhotoLibraryManager.swift     # 直存系统相册、缩略图、一键删废片
     ├── Views/
-    │   ├── MainCameraView.swift          # 主拍摄界面、镜头胶囊、电平 HUD、底部控制栏
+    │   ├── MainCameraView.swift          # 主拍摄界面、可点击直达顶部胶囊、镜头胶囊、电平 HUD、底部控制栏
+    │   ├── CameraLevelHUDView.swift      # 独立 Canvas 双轴电子水平仪（平拍双轴 + 俯仰拍双十字准星 + 录影静默幽灵态）
     │   ├── CameraPreviewView.swift       # AVCaptureVideoPreviewLayer 预览与点按对焦
-    │   ├── TeleprompterOverlayView.swift # CADisplayLink 丝滑滚动、全区拖滑、语速/字号双胶囊
-    │   ├── CameraSettingsSheet.swift     # 底部半透明实时悬浮调参面板
+    │   ├── TeleprompterOverlayView.swift # CADisplayLink 丝滑滚动、全区拖滑、语音跟读、语速/字号双胶囊
+    │   ├── CameraSettingsSheet.swift     # 底部半透明实时悬浮调参面板 + 独立偏好设置 Sheet
     │   ├── ScriptListView.swift          # 分类脚本本与一键粘贴剪贴板
     │   └── LastClipPlayerView.swift      # 刚拍成片回看与删除页
     └── Resources/
@@ -94,6 +96,7 @@ PurePrompter/
 
 | 版本 | 核心更新内容 |
 | :--- | :--- |
+| **v1.5.0** | **专业双轴电子水平仪 + 顶部直达胶囊 + 参数抽屉分层减负**：① 新增基于 `CoreMotion` 与独立 `Canvas` 的专业双轴电子水平仪（重力矢量无万向节死锁、EMA 低通滤波、±0.4° 磁吸归零 / ±1.2° 滞回防连震、±18° 斜构图自动淡出、>75° 自动切换俯仰拍双十字准星、待机 `.rigid` 机械卡扣轻震、录制中完全静默并淡化为 0.28 幽灵参考态且降频省电，严守零主界面重绘铁律）；② 顶部状态栏拆分为「画质·快门」与「色温」两个独立胶囊，点击直达对应参数 Tab 防拥挤截断，录制计时胶囊旁新增基于真实码率的预计可录时长；③ 底部悬浮抽屉精简为纯高频实时调参，6 项低频偏好开关统一收进抽屉右上角齿轮入口的独立「偏好设置」Sheet。 |
 | **v1.4.2** | **修复 `-11822 无法编码媒体` 并恢复原版稳健音频会话**：改用苹果官方 `recommendedVideoSettingsForAssetWriter` / `recommendedAudioSettingsForAssetWriter` 作为硬件安全基底（移除引发拒编的 `AVVideoProfileLevelKey` 与 `sourceFormatHint`），仅精准覆盖高码率（4K60 88 Mbps / 1080P60 35 Mbps）、关闭 B 帧重排（纯 `IPPP...`）与 1 秒 GOP；音频会话回退至稳健原版配置，保持秒开录与严格音画同步。 |
 | **v1.4.1** | **紧急修复点击录制延迟 5 秒问题**：彻底移除开录前保留 4K 视频帧缓冲导致的 `CVPixelBufferPool` 枯竭阻塞，改为零视频帧滞留同步起录（`alwaysDiscardsLateVideoFrames = true` + 仅保留 4 包极小 PCM 音频 + 80ms 兜底）、待机期零 `writerQueue` 派发、连接属性按需差量写入并补充 `sourceFormatHint`，恢复秒开录手感同时保持严格音画同步与 88 Mbps 高码率。 |
 | **v1.4.0** | **高码率母带级编码 + 48kHz 立体声与严格音画同步 + 1080P 60fps**：① 4K 60fps 提至 **88 Mbps** HEVC（纯 `IPPP...` 关闭 B 帧消除清晰度闪烁、GOP=fps、锁定 `420v` + Rec.709）；② 新增 **1080P 60fps（35 Mbps 高码率）** 档位降低发热同时保留大后期空间；③ 内置麦升级 48kHz 立体声并随前后镜头自动指向，开录等待首帧音视频双到达取 `max(vPTS, aPTS)` 严格对齐 `0.000s` 并对齐结尾；④ 格式筛选优先最宽 `videoFieldOfView`，新增「前置视频防抖」开关默认关闭消除 10% 裁切。 |

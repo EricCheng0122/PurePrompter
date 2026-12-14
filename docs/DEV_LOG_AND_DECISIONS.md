@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.4.2）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.5.0）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -38,6 +38,7 @@
 | **v1.4.0** | CI自增 | **对齐原相机高码率 IPPP 编码 + 48kHz 立体声严格音画同步 + 1080P 60fps + 最宽前置视角**：① 视频编码升级为 HEVC Main Profile、`AVVideoAllowFrameReorderingKey = false`（纯 `IPPP...` 消除 B 帧锐度闪烁）、`AVVideoMaxKeyFrameIntervalKey = fps`、显式锁定 `420v` + Rec.709；4K 60fps 提升至 **88 Mbps**（其他 4K 按像素吞吐量等比缩放），新增 **1080P 60fps（35 Mbps 高码率）** 选项；② `AVAudioSession` 设 `preferredSampleRate = 48000`，内置麦按前后镜头自动选 `dataSource` 并启用 `.stereo` 立体声指向，提升内置麦响度；③ `AVAssetWriter` 开录等待首帧视频与首包音频双到达（300ms 静音兜底）以 `max(firstVideoPTS, firstAudioPTS)` 启动会话，停录以 `min(lastVideoEndPTS, lastAudioEndPTS)` 结束会话，彻底消除 +37.2ms 音频滞后；④ 格式评分引入 `videoFieldOfView` 优先最宽原生视角，新增「前置视频防抖」开关默认关闭消除 10% 裁切，并开启 `isSubjectAreaChangeMonitoringEnabled`。 |
 | **v1.4.1** | CI自增 | **修复 v1.4.0 点击录制延迟 5 秒（铁律 #9）**：① 定位原因为 `pendingSyncVideoBuffers` 滞留硬件 `CVPixelBuffer` 且 `alwaysDiscardsLateVideoFrames = false` 触发缓冲池枯竭阻塞，同时待机期音频每包都向 `writerQueue` 派发；② 改为零视频帧滞留的同步起录（`alwaysDiscardsLateVideoFrames = true`，仅保留最近 4 包极小 PCM 音频 + 80ms 兜底），待机期完全不派发 `writerQueue`，`configureVideoDataConnection` 改为仅在属性真正变化时写入，并为 `AVAssetWriterInput` 传入 `sourceFormatHint` 加速硬件编码器初始化，恢复秒开录。 |
 | **v1.4.2** | CI自增 | **修复 `-11822 无法编码媒体`（铁律 #10）**：① 定位为 HEVC 强传仅适用于 H.264 的 `AVVideoProfileLevelKey` + `sourceFormatHint` 严格校验冲突，以及手写 2 声道缺少 `AVChannelLayoutKey`；② 全面改用苹果官方 `recommendedVideoSettingsForAssetWriter` 与 `recommendedAudioSettingsForAssetWriter` 作为硬件安全基底，仅覆盖高码率（4K60 88 Mbps / 1080P60 35 Mbps）、`AVVideoAllowFrameReorderingKey = false` 与 1 秒 GOP；③ 按用户需求将音频会话回退至原版稳健配置（移除激进的内置麦立体声极性覆写），错误日志补充底层 `NSError.code` 便于排错。 |
+| **v1.5.0** | CI自增 | **拍摄界面与交互体验全面升级**：① 新增 `CameraLevelMotionManager` + `CameraLevelHUDView` 独立双轴电子水平仪（基于 3D 重力矢量零万向节死锁、120Hz 待机 / 30Hz 录影、EMA alpha=0.20、±0.4° 磁吸 / ±1.2° 迟滞防连震、±18° 智能淡出、>75° 自动切双十字俯仰拍准星、待机 `.rigid(0.45)` 轻震、录制中 100% 禁震并淡化为 0.28 幽灵参考态，与 `MainCameraView` 零重绘隔离）；② 重构 `topStatusBar` 为「画质·快门」与「色温」两个独立可点击直达 Tab 的紧凑胶囊防拥挤，并在录制计时旁展示按当前真实码率估算的预计可录时长；③ 底部 `CameraSettingsSheet` 减负为纯高频实时调参，顶部新增齿轮按钮打开独立 `PreferencesSheet` 集中收纳 6 项低频偏好开关（所有 `UserDefaults` Key 100% 保持兼容）。 |
 
 ---
 

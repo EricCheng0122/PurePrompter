@@ -160,6 +160,10 @@ final class CameraSettings: ObservableObject {
     @Published var frontVideoStabilization: Bool {
         didSet { defaults.set(frontVideoStabilization, forKey: Keys.frontVideoStabilization) }
     }
+    /// Dual-axis electronic spirit level HUD (pre-record rigid haptic + silent ghost mode while recording)
+    @Published var showSpiritLevel: Bool {
+        didSet { defaults.set(showSpiritLevel, forKey: Keys.showSpiritLevel) }
+    }
     /// Exposure compensation in EV (-2.0 ... +2.0)
     @Published var exposureBias: Float {
         didSet { defaults.set(exposureBias, forKey: Keys.exposureBias) }
@@ -215,6 +219,7 @@ final class CameraSettings: ObservableObject {
         static let lockExposureAndWBDuringRecording = "pp_lockExposureAndWBDuringRecording"
         static let externalMicNoSignalAlert = "pp_externalMicNoSignalAlert"
         static let frontVideoStabilization = "pp_frontVideoStabilization"
+        static let showSpiritLevel = "pp_showSpiritLevel"
         static let exposureBias = "pp_exposureBias"
         static let wbMode = "pp_wbMode"
         static let wbKelvin = "pp_wbKelvin"
@@ -241,6 +246,7 @@ final class CameraSettings: ObservableObject {
         self.lockExposureAndWBDuringRecording = defaults.object(forKey: Keys.lockExposureAndWBDuringRecording) as? Bool ?? true
         self.externalMicNoSignalAlert = defaults.object(forKey: Keys.externalMicNoSignalAlert) as? Bool ?? true
         self.frontVideoStabilization = defaults.object(forKey: Keys.frontVideoStabilization) as? Bool ?? false
+        self.showSpiritLevel = defaults.object(forKey: Keys.showSpiritLevel) as? Bool ?? true
         self.exposureBias = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
 
         let savedWB = defaults.string(forKey: Keys.wbMode) ?? WhiteBalanceModeSetting.auto.rawValue

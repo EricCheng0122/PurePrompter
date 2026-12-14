@@ -14,6 +14,7 @@ struct MainCameraView: View {
     @StateObject private var cameraManager = CameraManager()
     @StateObject private var photoManager = PhotoLibraryManager()
     @State private var voiceFollowEngine = VoiceFollowEngine()
+    @State private var levelMotionManager = CameraLevelMotionManager()
 
     @State private var isPrompterScrolling = false
     @State private var prompterResetToken = 0
@@ -22,6 +23,7 @@ struct MainCameraView: View {
     @State private var settingsPanelTab: ProPanelTab = .whiteBalance
     @State private var showLastClipPlayer = false
     @State private var showAudioInputPicker = false
+    @State private var estimatedRemainingMinutes: Int? = nil
 
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
@@ -55,6 +57,14 @@ struct MainCameraView: View {
                 onTapToFocus: { devicePoint in
                     cameraManager.focus(at: devicePoint)
                 }
+            )
+            .ignoresSafeArea()
+
+            // 1.5 Isolated Pro Dual-Axis Electronic Spirit Level HUD (120fps Canvas, zero MainCameraView redraws!)
+            CameraLevelHUDView(
+                motion: levelMotionManager,
+                isRecording: isRecordEngaged,
+                isEnabled: settings.showSpiritLevel && cameraManager.isSessionRunning
             )
             .ignoresSafeArea()
 
@@ -244,9 +254,24 @@ struct MainCameraView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             setupRecordingCallbacks()
             cameraManager.refreshDiagnostics()
+            levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 cameraManager.start(with: settings, forcePrompt: false)
             }
+        }
+        .onChange(of: isRecordEngaged) { _, engaged in
+            levelMotionManager.updateState(isRecording: engaged, enabled: settings.showSpiritLevel)
+            if engaged {
+                estimatedRemainingMinutes = cameraManager.estimatedRemainingRecordingMinutes(for: settings.frameRate)
+            }
+        }
+        .onChange(of: cameraManager.recordingSeconds) { _, secs in
+            if cameraManager.isRecording && secs > 0 && secs % 15 == 0 {
+                estimatedRemainingMinutes = cameraManager.estimatedRemainingRecordingMinutes(for: settings.frameRate)
+            }
+        }
+        .onChange(of: settings.showSpiritLevel) { _, enabled in
+            levelMotionManager.updateState(isRecording: isRecordEngaged, enabled: enabled)
         }
         .onChange(of: isPrompterVisible) { _, visible in
             if !visible {
@@ -265,9 +290,11 @@ struct MainCameraView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 cameraManager.handleEnterForeground(with: settings)
+                levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
             } else if newPhase == .background {
                 isPrompterScrolling = false
                 voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
+                levelMotionManager.stop()
                 cameraManager.handleEnterBackground()
             }
         }
@@ -275,6 +302,7 @@ struct MainCameraView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             isPrompterScrolling = false
             voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
+            levelMotionManager.stop()
             cameraManager.stop()
         }
         .sheet(isPresented: $showScriptsSheet) {
@@ -352,41 +380,90 @@ struct MainCameraView: View {
         }
     }
 
-    // MARK: - Top Pro Status & Live DJI Mic Audio Meter Bar
+    // MARK: - Top Pro Status (Independent Click-to-Tab Pills + Live Mic Meter)
     private var topStatusBar: some View {
-        HStack(spacing: 8) {
-            // Left: Active Lens, Resolution, Shutter (50Hz), WB Kelvin
+        HStack(spacing: 6) {
+            // Pill 1: Resolution / FPS + Shutter -> Direct jump to "光与画质" Tab
             Button {
-                if !isRecordEngaged {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showSettingsPanel.toggle()
+                guard !isRecordEngaged else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if showSettingsPanel && settingsPanelTab == .exposure {
+                        showSettingsPanel = false
+                    } else {
+                        settingsPanelTab = .exposure
+                        showSettingsPanel = true
                     }
                 }
             } label: {
-                HStack(spacing: 5) {
-                    Text(settings.selectedLens.statusTag)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(settings.selectedLens.isFront ? .white : .yellow)
-                    Text("·")
-                        .foregroundColor(.white.opacity(0.45))
-                    Text(cameraManager.activeResolutionLabel)
+                HStack(spacing: 4) {
+                    Text(settings.frameRate.label)
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
                     Text("·")
                         .foregroundColor(.white.opacity(0.45))
-                    Text(cameraManager.activeShutterLabel)
+                    Text(compactShutterText)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.85))
-                    Text("·")
-                        .foregroundColor(.white.opacity(0.45))
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    (showSettingsPanel && settingsPanelTab == .exposure && !isRecordEngaged)
+                    ? Color.yellow.opacity(0.28)
+                    : Color.black.opacity(0.58)
+                )
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        (showSettingsPanel && settingsPanelTab == .exposure && !isRecordEngaged)
+                        ? Color.yellow.opacity(0.85)
+                        : Color.white.opacity(0.16),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+
+            // Pill 2: White Balance Kelvin -> Direct jump to "色温" Tab
+            Button {
+                guard !isRecordEngaged else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if showSettingsPanel && settingsPanelTab == .whiteBalance {
+                        showSettingsPanel = false
+                    } else {
+                        settingsPanelTab = .whiteBalance
+                        showSettingsPanel = true
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "thermometer.sun.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.75) : .orange)
                     Text(cameraManager.activeKelvinLabel)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.85) : .orange)
+                        .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.9) : .orange)
                 }
-                .padding(.horizontal, 10)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(Color.black.opacity(0.58))
+                .background(
+                    (showSettingsPanel && settingsPanelTab == .whiteBalance && !isRecordEngaged)
+                    ? Color.orange.opacity(0.28)
+                    : Color.black.opacity(0.58)
+                )
                 .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        (showSettingsPanel && settingsPanelTab == .whiteBalance && !isRecordEngaged)
+                        ? Color.orange.opacity(0.85)
+                        : Color.white.opacity(0.16),
+                        lineWidth: 1
+                    )
+                )
             }
             .buttonStyle(.plain)
 
@@ -400,6 +477,10 @@ struct MainCameraView: View {
                 }
             }
         }
+    }
+
+    private var compactShutterText: String {
+        cameraManager.activeShutterLabel == "自动快门" ? "自动" : cameraManager.activeShutterLabel
     }
 
     // MARK: - Failed Save Retry Bar
@@ -572,13 +653,23 @@ struct MainCameraView: View {
     private var bottomControlBar: some View {
         VStack(spacing: 12) {
             if cameraManager.isRecording {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 9, height: 9)
-                    Text(formatDuration(TimeInterval(cameraManager.recordingSeconds)))
-                        .font(.system(size: 16, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 9, height: 9)
+                        Text(formatDuration(TimeInterval(cameraManager.recordingSeconds)))
+                            .font(.system(size: 16, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                    }
+
+                    if let remMin = estimatedRemainingMinutes {
+                        Text("·")
+                            .foregroundColor(.white.opacity(0.45))
+                        Text(remMin >= 60 ? "余 \(remMin / 60)时\(remMin % 60)分" : "余约\(remMin)分")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(remMin < 15 ? .orange : .white.opacity(0.82))
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)

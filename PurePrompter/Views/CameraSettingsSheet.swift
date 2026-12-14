@@ -3,7 +3,7 @@ import SwiftUI
 enum ProPanelTab: String, CaseIterable, Identifiable {
     case whiteBalance = "色温"
     case exposure = "光与画质"
-    case prompter = "提词与成片"
+    case prompter = "提词"
 
     var id: String { rawValue }
 
@@ -22,6 +22,7 @@ struct CameraSettingsSheet: View {
     @ObservedObject var cameraManager: CameraManager
     @Binding var selectedTab: ProPanelTab
     let onClose: () -> Void
+    @State private var showPreferencesSheet = false
 
     private let kelvinPresets: [(label: String, sub: String, value: Float)] = [
         ("4200K", "暖白", 4200),
@@ -57,6 +58,17 @@ struct CameraSettingsSheet: View {
                 }
 
                 Spacer(minLength: 4)
+
+                Button {
+                    showPreferencesSheet = true
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.9))
+                        .frame(width: 32, height: 32)
+                        .background(Color.white.opacity(0.14))
+                        .clipShape(Circle())
+                }
 
                 Button(action: onClose) {
                     Text("完成")
@@ -121,6 +133,9 @@ struct CameraSettingsSheet: View {
         .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
         .onChange(of: settings.frontVideoStabilization) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
         .onChange(of: settings.externalMicNoSignalAlert) { _, _ in cameraManager.updateExternalMicAlertSetting(settings) }
+        .sheet(isPresented: $showPreferencesSheet) {
+            PreferencesSheet(settings: settings)
+        }
     }
 
     // MARK: - Tab 1: Live White Balance / Fixed Kelvin
@@ -343,42 +358,6 @@ struct CameraSettingsSheet: View {
                     .disabled(isEVSliderDisabled)
             }
             .opacity(isEVSliderDisabled ? 0.45 : 1.0)
-
-            // Lock exposure & WB automatically during recording (anti-breathing & anti-color-shift)
-            Toggle(isOn: $settings.lockExposureAndWBDuringRecording) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("录制时自动锁曝光与色温")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
-
-            // Front camera stabilization toggle (off = widest zero-crop FOV matching iOS Camera)
-            Toggle(isOn: $settings.frontVideoStabilization) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("前置视频防抖（关闭视角最宽）")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(settings.frontVideoStabilization ? "已开启标准防抖（画面约裁切 10%）" : "已关闭（推荐）：无裁切原相机最宽视角")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
-
-            // External mic (DJI Mic RX) no-signal strong alert
-            Toggle(isOn: $settings.externalMicNoSignalAlert) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("外接麦无波动强提醒")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("仅连大疆接收器但无电平波动时强提醒（防演员没带麦/麦没开）")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
         }
     }
 
@@ -435,29 +414,112 @@ struct CameraSettingsSheet: View {
                 }
             }
 
-            // Compact Switches: Output Mirror + Hook Highlight + Auto-Reset
-            VStack(spacing: 6) {
-                Toggle(isOn: $settings.mirrorRecordedVideo) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("保存成片保持镜像")
-                            .font(.system(size: 13, weight: .medium))
-                        Text(settings.mirrorRecordedVideo ? "开启：瓶身文字反向" : "关闭（推荐）：成片自动翻正，包装文字为正")
-                            .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.6))
-                    }
+            // Live Hook Highlight switch (directly visible on teleprompter)
+            Toggle(isOn: $settings.highlightHook) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("首段钩子暖黄高亮")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("高亮前 3 秒开场金句，方便提词抓重点")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
                 }
-                .tint(.yellow)
+            }
+            .tint(.yellow)
+        }
+    }
+}
 
-                HStack(spacing: 12) {
-                    Toggle("钩子高亮", isOn: $settings.highlightHook)
-                        .font(.system(size: 12, weight: .medium))
-                        .tint(.yellow)
+// MARK: - Dedicated Preferences Sheet (Low-Frequency Shooting & Assist Toggles)
+struct PreferencesSheet: View {
+    @ObservedObject var settings: CameraSettings
+    @Environment(\.dismiss) private var dismiss
 
-                    Toggle("开拍回顶", isOn: $settings.autoResetOnNewTake)
-                        .font(.system(size: 12, weight: .medium))
-                        .tint(.yellow)
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("辅助构图") {
+                    Toggle(isOn: $settings.showSpiritLevel) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("电子水平仪")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("拍摄前双轴调平与轻震提醒，录制中自动静默并淡化为低存在感参考线")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+                }
+
+                Section("拍摄与画质偏好") {
+                    Toggle(isOn: $settings.lockExposureAndWBDuringRecording) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("录制时自动锁曝光与色温")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+
+                    Toggle(isOn: $settings.frontVideoStabilization) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("前置视频防抖")
+                                .font(.system(size: 15, weight: .medium))
+                            Text(settings.frontVideoStabilization ? "已开启标准防抖（画面约裁切 10%）" : "已关闭（推荐）：无裁切还原原相机最宽视角")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+
+                    Toggle(isOn: $settings.mirrorRecordedVideo) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("保存成片保持镜像")
+                                .font(.system(size: 15, weight: .medium))
+                            Text(settings.mirrorRecordedVideo ? "开启：与自拍预览一致，瓶身文字反向" : "关闭（推荐）：成片自动翻正，包装文字为正")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+                }
+
+                Section("音频与提词偏好") {
+                    Toggle(isOn: $settings.externalMicNoSignalAlert) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("外接麦无波动强提醒")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("仅连大疆接收器但无电平波动时强提醒（防演员没带麦或麦没开）")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+
+                    Toggle(isOn: $settings.autoResetOnNewTake) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("新片自动词回顶")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("关闭（推荐）：保持当前滚动位置，适配分段拍短句跳切")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+                }
+            }
+            .navigationTitle("偏好设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .bold()
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }

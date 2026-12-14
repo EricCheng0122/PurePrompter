@@ -1924,6 +1924,25 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// Estimates remaining recording minutes based on current preset's real video+audio bitrate
+    /// and available disk space (minus 500MB safety floor). Call only at low frequency.
+    func estimatedRemainingRecordingMinutes(for preset: VideoFrameRate) -> Int? {
+        guard let freeBytes = availableDiskSpaceBytes() else { return nil }
+        let safetyFloorBytes: Int64 = 500 * 1024 * 1024
+        let usableBytes = max(0, freeBytes - safetyFloorBytes)
+        let videoBitrateBps: Double
+        switch preset {
+        case .fps60: videoBitrateBps = 88_000_000
+        case .fps50: videoBitrateBps = 73_333_333
+        case .fps30: videoBitrateBps = 44_000_000
+        case .fhd1080p60: videoBitrateBps = 35_000_000
+        }
+        let totalBytesPerSecond = (videoBitrateBps + 192_000.0) / 8.0
+        guard totalBytesPerSecond > 0 else { return nil }
+        let remainingSeconds = Double(usableBytes) / totalBytesPerSecond
+        return max(0, Int(remainingSeconds / 60.0))
+    }
+
     private func availableDiskSpaceBytes() -> Int64? {
         let homeURL = URL(fileURLWithPath: NSHomeDirectory())
         if let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
