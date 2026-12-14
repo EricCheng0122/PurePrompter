@@ -23,7 +23,7 @@ cd PurePrompter
 请先阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解「原感提词（PurePrompter）」的完整背景、代码架构、iPhone 17 Pro Max（iOS 27.2）真机排坑铁律和 GitHub Actions 云端打包流程。
 读完后帮我继续迭代以下新需求：
 1. （在这里写你的新想法或要改的地方）
-改完请顺便升级 project.yml 版本号、推送到 GitHub 触发云端构建，并帮我把编好的新 PurePrompter.ipa 下载到 dist/PurePrompter.ipa。
+改完请顺便升级 project.yml 版本号、更新 README.md 更新记录与 docs 文档、推送到 GitHub 触发云端构建；编译完成后帮我把新 PurePrompter.ipa 下载到本地，并同步发布对应版本的 GitHub Release（将 PurePrompter.ipa 上传到 Assets）。
 ```
 
 ---
