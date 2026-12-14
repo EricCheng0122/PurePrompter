@@ -20,10 +20,13 @@ cd PurePrompter
 直接复制下面这段话发给 Antigravity 即可：
 
 ```text
-请先阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解「原感提词（PurePrompter）」的完整背景、代码架构、iPhone 17 Pro Max（iOS 27.2）真机排坑铁律和 GitHub Actions 云端打包流程。
-读完后帮我继续迭代以下新需求：
-1. （在这里写你的新想法或要改的地方）
-改完请顺便升级 project.yml 版本号、更新 README.md 更新记录与 docs 文档、推送到 GitHub 触发云端构建；编译完成后帮我把新 PurePrompter.ipa 下载到本地，并同步发布对应版本的 GitHub Release（将 PurePrompter.ipa 上传到 Assets）。
+请继续迭代我的 iOS 项目「原感提词（PurePrompter）」，GitHub 仓库地址：https://github.com/EricCheng0122/PurePrompter
+1. 如果当前工作区还没有仓库代码，请先帮我 git clone 到当前目录；
+2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 7 条真机排坑铁律；
+3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub main 触发云端编译 → 等编译通过后下载最新 PurePrompter.ipa 到本地 builds/ 目录供我安装测试 → 同步发布对应版本 GitHub Release 并将 PurePrompter.ipa 上传到 Assets。
+
+本次需要迭代的新需求如下：
+- （在这里写你的新想法或要改的地方）
 ```
 
 ---
@@ -40,7 +43,7 @@ gh auth login -h github.com -p https -w -s workflow
 
 ## 常用快捷指令参考
 
-- **直接下载永久保存的 `v1.1.0` 安装包**：打开 https://github.com/EricCheng0122/PurePrompter/releases 下载 `PurePrompter.ipa`。
+- **直接下载永久保存的最新版安装包**：打开 https://github.com/EricCheng0122/PurePrompter/releases 下载最新的 `PurePrompter.ipa`。
 - **USB 抓取 iPhone 崩溃日志（排查真机问题时）**：
   ```powershell
   pip install pymobiledevice3

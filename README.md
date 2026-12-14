@@ -7,10 +7,15 @@
 > - v1.0.0 → v1.2.5 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
-### 换电脑继续对话：一键接力提示词（点右上角直接复制）
+### 换电脑 / 新对话继续开发：一键接力提示词（点右上角直接复制）
 
 ```text
-请先阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解「原感提词」的完整背景、架构和 iPhone 17 Pro Max 排坑铁律，然后帮我继续迭代以下新需求：
+请继续迭代我的 iOS 项目「原感提词（PurePrompter）」，GitHub 仓库地址：https://github.com/EricCheng0122/PurePrompter
+1. 如果当前工作区还没有仓库代码，请先帮我 git clone 到当前目录；
+2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 7 条真机排坑铁律；
+3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub main 触发云端编译 → 等编译通过后下载最新 PurePrompter.ipa 到本地 builds/ 目录供我安装测试 → 同步发布对应版本 GitHub Release 并将 PurePrompter.ipa 上传到 Assets。
+
+本次需要迭代的新需求如下：
 ```
 
 ---
