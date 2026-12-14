@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.4.1）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.4.2）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -37,6 +37,7 @@
 | **v1.3.1** | CI自增 | **语音跟读防提前翻行优化**：① `VoiceFollowEngine` 滚动锚点向后留出 3 字缓冲（`max(0, matchedIdx - 3)`），确保当前行完全念完并进入下一行 3 字左右才平稳滚动；② 收紧前瞻窗口从 +55 字降至 +28 字，且跨度 >8 字强制要求 ≥3 字命中且高匹配率，彻底防止下方重复词提前把顶部行拽走；③ `SmoothPrompterTextView` 语音跟读阻尼系数由 `8.5` 柔和调整为 `5.2`，翻行更顺眼不突兀。 |
 | **v1.4.0** | CI自增 | **对齐原相机高码率 IPPP 编码 + 48kHz 立体声严格音画同步 + 1080P 60fps + 最宽前置视角**：① 视频编码升级为 HEVC Main Profile、`AVVideoAllowFrameReorderingKey = false`（纯 `IPPP...` 消除 B 帧锐度闪烁）、`AVVideoMaxKeyFrameIntervalKey = fps`、显式锁定 `420v` + Rec.709；4K 60fps 提升至 **88 Mbps**（其他 4K 按像素吞吐量等比缩放），新增 **1080P 60fps（35 Mbps 高码率）** 选项；② `AVAudioSession` 设 `preferredSampleRate = 48000`，内置麦按前后镜头自动选 `dataSource` 并启用 `.stereo` 立体声指向，提升内置麦响度；③ `AVAssetWriter` 开录等待首帧视频与首包音频双到达（300ms 静音兜底）以 `max(firstVideoPTS, firstAudioPTS)` 启动会话，停录以 `min(lastVideoEndPTS, lastAudioEndPTS)` 结束会话，彻底消除 +37.2ms 音频滞后；④ 格式评分引入 `videoFieldOfView` 优先最宽原生视角，新增「前置视频防抖」开关默认关闭消除 10% 裁切，并开启 `isSubjectAreaChangeMonitoringEnabled`。 |
 | **v1.4.1** | CI自增 | **修复 v1.4.0 点击录制延迟 5 秒（铁律 #9）**：① 定位原因为 `pendingSyncVideoBuffers` 滞留硬件 `CVPixelBuffer` 且 `alwaysDiscardsLateVideoFrames = false` 触发缓冲池枯竭阻塞，同时待机期音频每包都向 `writerQueue` 派发；② 改为零视频帧滞留的同步起录（`alwaysDiscardsLateVideoFrames = true`，仅保留最近 4 包极小 PCM 音频 + 80ms 兜底），待机期完全不派发 `writerQueue`，`configureVideoDataConnection` 改为仅在属性真正变化时写入，并为 `AVAssetWriterInput` 传入 `sourceFormatHint` 加速硬件编码器初始化，恢复秒开录。 |
+| **v1.4.2** | CI自增 | **修复 `-11822 无法编码媒体`（铁律 #10）**：① 定位为 HEVC 强传仅适用于 H.264 的 `AVVideoProfileLevelKey` + `sourceFormatHint` 严格校验冲突，以及手写 2 声道缺少 `AVChannelLayoutKey`；② 全面改用苹果官方 `recommendedVideoSettingsForAssetWriter` 与 `recommendedAudioSettingsForAssetWriter` 作为硬件安全基底，仅覆盖高码率（4K60 88 Mbps / 1080P60 35 Mbps）、`AVVideoAllowFrameReorderingKey = false` 与 1 秒 GOP；③ 按用户需求将音频会话回退至原版稳健配置（移除激进的内置麦立体声极性覆写），错误日志补充底层 `NSError.code` 便于排错。 |
 
 ---
 

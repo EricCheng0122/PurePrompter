@@ -1,6 +1,5 @@
 import Foundation
 import AVFoundation
-import VideoToolbox
 import UIKit
 import os
 
@@ -88,8 +87,10 @@ final class CameraManager: NSObject, ObservableObject {
     private var hasStartedWriterSession: Bool = false
     private var currentOutputURL: URL?
     private var pendingWriterFPS: Int = 60
+    private var pendingRecommendedVideoSettings: [String: Any]?
+    private var pendingRecommendedAudioSettings: [String: Any]?
     private var pendingAudioSampleRate: Double = 48_000
-    private var pendingAudioChannels: Int = 2
+    private var pendingAudioChannels: Int = 1
     private var isFinishingWriter: Bool = false
     private var expectAudioTrackForSync: Bool = true
     private var writerArmedAt: CFAbsoluteTime = 0
@@ -106,7 +107,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var isRecordingForMeterThrottle: Bool = false
     private var shouldForwardAudioToWriterOnAudioQueue: Bool = false
     private var cachedAudioSampleRateOnAudioQueue: Double = 48_000
-    private var cachedAudioChannelsOnAudioQueue: Int = 2
+    private var cachedAudioChannelsOnAudioQueue: Int = 1
 
     // MARK: - Published Live State (Low-frequency only!)
     @Published var isSessionRunning = false
@@ -680,8 +681,8 @@ final class CameraManager: NSObject, ObservableObject {
         handleExternalAudioHotPlugOnSessionQueue()
     }
 
-    /// Configures AVAudioSession with 48kHz, .allowBluetooth + .defaultToSpeaker, and directional stereo
-    /// on the built-in mic matching the active front/rear camera lens.
+    /// Configures AVAudioSession with .allowBluetooth + .defaultToSpeaker so BOTH USB-C mics (DJI Mic)
+    /// and Bluetooth HFP headsets (e.g. Huawei FreeClip 2) appear in availableInputs and switch reliably.
     private func configureApplicationAudioSessionOnSessionQueue() {
         let audioSession = AVAudioSession.sharedInstance()
         do {
@@ -690,41 +691,9 @@ final class CameraManager: NSObject, ObservableObject {
                 mode: .videoRecording,
                 options: [.allowBluetooth, .defaultToSpeaker]
             )
-            try audioSession.setPreferredSampleRate(48_000)
             try audioSession.setActive(true)
         } catch {
             logger.error("Failed configuring AVAudioSession: \(error.localizedDescription)")
-        }
-    }
-
-    /// Configures built-in microphone dataSource & stereo polar pattern matching current camera position
-    /// (front vs back) so built-in recording achieves full loudness and stereo separation like iOS Camera.
-    /// Gracefully skips when an external USB-C mic (DJI Mic) or Bluetooth headset is active.
-    private func configureBuiltInStereoMicForActiveLensOnSessionQueue() {
-        let audioSession = AVAudioSession.sharedInstance()
-        guard let activeInput = audioSession.preferredInput ?? audioSession.currentRoute.inputs.first,
-              activeInput.portType == .builtInMic,
-              let dataSources = activeInput.dataSources, !dataSources.isEmpty else {
-            return
-        }
-
-        let isFrontLens = (videoDevice?.position ?? (currentSettings?.selectedLens.isFront == true ? .front : .back)) == .front
-        let desiredOrientation: AVAudioSession.Orientation = isFrontLens ? .front : .back
-
-        guard let targetSource = dataSources.first(where: { $0.orientation == desiredOrientation }) ?? dataSources.first else {
-            return
-        }
-
-        do {
-            if let supportedPatterns = targetSource.supportedPolarPatterns,
-               supportedPatterns.contains(.stereo) {
-                try targetSource.setPreferredPolarPattern(.stereo)
-            }
-            try activeInput.setPreferredDataSource(targetSource)
-            try audioSession.setPreferredInputOrientation(.portrait)
-            logger.info("Configured built-in stereo mic for \(isFrontLens ? "front" : "back") lens")
-        } catch {
-            logger.debug("Built-in stereo polar pattern fallback: \(error.localizedDescription)")
         }
     }
 
@@ -794,7 +763,6 @@ final class CameraManager: NSObject, ObservableObject {
                 logger.error("Failed setting preferred audio input: \(error.localizedDescription)")
             }
         }
-        configureBuiltInStereoMicForActiveLensOnSessionQueue()
     }
 
     /// Handles hot-plugging or unplugging an external USB-C mic (like DJI Mic RX) or Bluetooth headset.
@@ -1191,7 +1159,6 @@ final class CameraManager: NSObject, ObservableObject {
                     frontStabilization: settings.frontVideoStabilization
                 )
                 self.session.commitConfiguration()
-                self.configureBuiltInStereoMicForActiveLensOnSessionQueue()
 
                 // Rebuild RotationCoordinator immediately on main thread so capture angle updates before next take
                 DispatchQueue.main.async { [weak self] in
@@ -1783,6 +1750,9 @@ final class CameraManager: NSObject, ObservableObject {
             let fps = settings.frameRate.actualFPS
             let audioConn = self.audioDataOutput.connection(with: .audio)
             let expectAudio = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
+            // Capture Apple's hardware-validated base settings on sessionQueue so AVAssetWriter never hits -11822
+            let recVideoSettings = self.videoDataOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
+            let recAudioSettings = expectAudio ? self.audioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) : nil
             self.audioDataQueue.async { [weak self] in
                 guard let self else { return }
                 self.isRecordingForMeterThrottle = true
@@ -1791,6 +1761,8 @@ final class CameraManager: NSObject, ObservableObject {
                 let cachedCh = self.cachedAudioChannelsOnAudioQueue
                 self.writerQueue.async { [weak self] in
                     guard let self else { return }
+                    self.pendingRecommendedVideoSettings = recVideoSettings
+                    self.pendingRecommendedAudioSettings = recAudioSettings
                     self.pendingAudioSampleRate = cachedSR
                     self.pendingAudioChannels = cachedCh
                     self.currentOutputURL = outputURL
@@ -1851,7 +1823,16 @@ final class CameraManager: NSObject, ObservableObject {
             writer.finishWriting { [weak self] in
                 guard let self else { return }
                 let status = writer.status
-                let errDesc = writer.error?.localizedDescription
+                let errDesc: String?
+                if let err = writer.error as NSError? {
+                    if let underlying = err.userInfo[NSUnderlyingErrorKey] as? NSError {
+                        errDesc = "\(err.localizedDescription) (code \(err.code)/\(underlying.code))"
+                    } else {
+                        errDesc = "\(err.localizedDescription) (code \(err.code))"
+                    }
+                } else {
+                    errDesc = nil
+                }
                 let fileExists = FileManager.default.fileExists(atPath: outputURL.path)
                 let isPlayable = (status == .completed) && fileExists
                 if !isPlayable {
@@ -1874,6 +1855,8 @@ final class CameraManager: NSObject, ObservableObject {
         assetWriter = nil
         videoWriterInput = nil
         audioWriterInput = nil
+        pendingRecommendedVideoSettings = nil
+        pendingRecommendedAudioSettings = nil
         currentOutputURL = nil
         hasStartedWriterSession = false
         isWriterActive = false
@@ -2108,8 +2091,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Initializes AVAssetWriter with high-bitrate IPPP HEVC (88 Mbps @ 4K60, 35 Mbps @ 1080p60),
-    /// Rec.709 color properties, 48kHz stereo AAC, and strict A/V startPTS alignment.
+    /// Initializes AVAssetWriter using Apple's recommended hardware-validated base settings,
+    /// overriding only bitrate (88 Mbps @ 4K60 / 35 Mbps @ 1080p60), AllowFrameReordering = false (IPPP),
+    /// and 1s keyframe interval so VideoToolbox NEVER fails with -11822 Cannot Encode Media.
     private func setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: CMSampleBuffer, startPTS: CMTime) -> Bool {
         guard let outputURL = currentOutputURL,
               let formatDesc = CMSampleBufferGetFormatDescription(firstVideoSampleBuffer) else {
@@ -2138,25 +2122,20 @@ final class CameraManager: NSObject, ObservableObject {
                 bitrate = max(16_000_000, Int((88_000_000.0 * throughputRatio).rounded()))
             }
 
-            let videoSettings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.hevc,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-                AVVideoColorPropertiesKey: [
-                    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
-                ],
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: bitrate,
-                    AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main_AutoLevel as String,
-                    AVVideoExpectedSourceFrameRateKey: pendingWriterFPS,
-                    AVVideoMaxKeyFrameIntervalKey: max(1, pendingWriterFPS),
-                    AVVideoAllowFrameReorderingKey: false
-                ]
-            ]
+            var videoSettings: [String: Any] = pendingRecommendedVideoSettings ?? [:]
+            videoSettings[AVVideoCodecKey] = AVVideoCodecType.hevc
+            videoSettings[AVVideoWidthKey] = width
+            videoSettings[AVVideoHeightKey] = height
+            var compression = (videoSettings[AVVideoCompressionPropertiesKey] as? [String: Any]) ?? [:]
+            compression[AVVideoAverageBitRateKey] = bitrate
+            compression[AVVideoExpectedSourceFrameRateKey] = pendingWriterFPS
+            compression[AVVideoMaxKeyFrameIntervalKey] = max(1, pendingWriterFPS)
+            compression[AVVideoAllowFrameReorderingKey] = false
+            // Never force H.264-only AVVideoProfileLevelKey on HEVC
+            compression.removeValue(forKey: AVVideoProfileLevelKey)
+            videoSettings[AVVideoCompressionPropertiesKey] = compression
 
-            let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings, sourceFormatHint: formatDesc)
+            let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             vInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(vInput) else {
                 logger.error("AVAssetWriter cannot add HEVC video input")
@@ -2164,28 +2143,31 @@ final class CameraManager: NSObject, ObservableObject {
             }
             writer.add(vInput)
 
-            let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
-            let safeChannels = min(max(pendingAudioChannels, 1), 2)
-            // Scale AAC bitrate safely for Bluetooth HFP (16kHz mono) vs 48kHz Stereo / DJI Mic
-            let safeAudioBitrate: Int
-            if safeSampleRate <= 16_000 {
-                safeAudioBitrate = 64_000
-            } else if safeSampleRate <= 24_000 {
-                safeAudioBitrate = 96_000
-            } else {
-                safeAudioBitrate = 192_000
-            }
-            let audioSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: safeSampleRate,
-                AVNumberOfChannelsKey: safeChannels,
-                AVEncoderBitRateKey: safeAudioBitrate
-            ]
-            let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-            aInput.expectsMediaDataInRealTime = true
-            if writer.canAdd(aInput) {
-                writer.add(aInput)
-                self.audioWriterInput = aInput
+            if expectAudioTrackForSync {
+                let audioSettings: [String: Any]
+                if var recAudio = pendingRecommendedAudioSettings {
+                    let sr = (recAudio[AVSampleRateKey] as? Double) ?? pendingAudioSampleRate
+                    if sr > 24_000 {
+                        recAudio[AVEncoderBitRateKey] = 192_000
+                    }
+                    audioSettings = recAudio
+                } else {
+                    let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
+                    let safeChannels = min(max(pendingAudioChannels, 1), 2)
+                    let safeAudioBitrate: Int = safeSampleRate <= 16_000 ? 64_000 : (safeSampleRate <= 24_000 ? 96_000 : 192_000)
+                    audioSettings = [
+                        AVFormatIDKey: kAudioFormatMPEG4AAC,
+                        AVSampleRateKey: safeSampleRate,
+                        AVNumberOfChannelsKey: safeChannels,
+                        AVEncoderBitRateKey: safeAudioBitrate
+                    ]
+                }
+                let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+                aInput.expectsMediaDataInRealTime = true
+                if writer.canAdd(aInput) {
+                    writer.add(aInput)
+                    self.audioWriterInput = aInput
+                }
             }
 
             guard writer.startWriting() else {
