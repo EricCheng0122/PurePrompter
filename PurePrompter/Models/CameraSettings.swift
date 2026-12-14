@@ -44,26 +44,48 @@ enum VideoFrameRate: Int, CaseIterable, Codable, Identifiable {
     case fps60 = 60
     case fps50 = 50
     case fps30 = 30
+    case fhd1080p60 = 108060
 
     var id: Int { rawValue }
 
+    var actualFPS: Int {
+        switch self {
+        case .fps60, .fhd1080p60: return 60
+        case .fps50: return 50
+        case .fps30: return 30
+        }
+    }
+
+    var is4K: Bool {
+        self != .fhd1080p60
+    }
+
+    var targetWidth: Int32 {
+        is4K ? 3840 : 1920
+    }
+
+    var targetHeight: Int32 {
+        is4K ? 2160 : 1080
+    }
+
     var label: String {
         switch self {
-        case .fps60: return "4K 60fps"
-        case .fps50: return "4K 50fps"
-        case .fps30: return "4K 30fps"
+        case .fps60: return "4K 60"
+        case .fps50: return "4K 50"
+        case .fps30: return "4K 30"
+        case .fhd1080p60: return "1080P 60"
         }
     }
 
     var shortLabel: String {
-        "\(rawValue)P"
+        is4K ? "4K \(actualFPS)P" : "1080P \(actualFPS)P"
     }
 
     /// Optimal shutter denominator for 50Hz anti-flicker under Chinese AC lighting.
     var antiFlickerShutterDenominator: Int32 {
         switch self {
-        case .fps60, .fps50: return 100 // 1/100s
-        case .fps30: return 50          // 1/50s
+        case .fps60, .fps50, .fhd1080p60: return 100 // 1/100s
+        case .fps30: return 50                       // 1/50s
         }
     }
 }
@@ -134,6 +156,10 @@ final class CameraSettings: ObservableObject {
     @Published var externalMicNoSignalAlert: Bool {
         didSet { defaults.set(externalMicNoSignalAlert, forKey: Keys.externalMicNoSignalAlert) }
     }
+    /// Front camera EIS stabilization: false = off (widest native FOV matching iOS Camera, zero 10% crop); true = standard EIS
+    @Published var frontVideoStabilization: Bool {
+        didSet { defaults.set(frontVideoStabilization, forKey: Keys.frontVideoStabilization) }
+    }
     /// Exposure compensation in EV (-2.0 ... +2.0)
     @Published var exposureBias: Float {
         didSet { defaults.set(exposureBias, forKey: Keys.exposureBias) }
@@ -188,6 +214,7 @@ final class CameraSettings: ObservableObject {
         static let lockISO = "pp_lockISO"
         static let lockExposureAndWBDuringRecording = "pp_lockExposureAndWBDuringRecording"
         static let externalMicNoSignalAlert = "pp_externalMicNoSignalAlert"
+        static let frontVideoStabilization = "pp_frontVideoStabilization"
         static let exposureBias = "pp_exposureBias"
         static let wbMode = "pp_wbMode"
         static let wbKelvin = "pp_wbKelvin"
@@ -213,6 +240,7 @@ final class CameraSettings: ObservableObject {
         self.lockISO = defaults.object(forKey: Keys.lockISO) as? Bool ?? false
         self.lockExposureAndWBDuringRecording = defaults.object(forKey: Keys.lockExposureAndWBDuringRecording) as? Bool ?? true
         self.externalMicNoSignalAlert = defaults.object(forKey: Keys.externalMicNoSignalAlert) as? Bool ?? true
+        self.frontVideoStabilization = defaults.object(forKey: Keys.frontVideoStabilization) as? Bool ?? false
         self.exposureBias = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
 
         let savedWB = defaults.string(forKey: Keys.wbMode) ?? WhiteBalanceModeSetting.auto.rawValue

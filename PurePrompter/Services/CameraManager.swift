@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import VideoToolbox
 import UIKit
 import os
 
@@ -88,8 +89,15 @@ final class CameraManager: NSObject, ObservableObject {
     private var currentOutputURL: URL?
     private var pendingWriterFPS: Int = 60
     private var pendingAudioSampleRate: Double = 48_000
-    private var pendingAudioChannels: Int = 1
+    private var pendingAudioChannels: Int = 2
     private var isFinishingWriter: Bool = false
+    private var expectAudioTrackForSync: Bool = true
+    private var writerArmedAt: CFAbsoluteTime = 0
+    private var pendingSyncVideoBuffers: [CMSampleBuffer] = []
+    private var pendingSyncAudioBuffers: [CMSampleBuffer] = []
+    private var sessionStartPTS: CMTime = .invalid
+    private var lastVideoEndPTS: CMTime = .invalid
+    private var lastAudioEndPTS: CMTime = .invalid
 
     // Mirrors recording state on sessionQueue so sessionQueue guards never block on writerQueue
     private var isRecordingOnSessionQueue: Bool = false
@@ -670,8 +678,8 @@ final class CameraManager: NSObject, ObservableObject {
         handleExternalAudioHotPlugOnSessionQueue()
     }
 
-    /// Configures AVAudioSession with .allowBluetooth + .defaultToSpeaker so BOTH USB-C mics (DJI Mic)
-    /// and Bluetooth HFP headsets (e.g. Huawei FreeClip 2) appear in availableInputs and switch reliably.
+    /// Configures AVAudioSession with 48kHz, .allowBluetooth + .defaultToSpeaker, and directional stereo
+    /// on the built-in mic matching the active front/rear camera lens.
     private func configureApplicationAudioSessionOnSessionQueue() {
         let audioSession = AVAudioSession.sharedInstance()
         do {
@@ -680,9 +688,41 @@ final class CameraManager: NSObject, ObservableObject {
                 mode: .videoRecording,
                 options: [.allowBluetooth, .defaultToSpeaker]
             )
+            try audioSession.setPreferredSampleRate(48_000)
             try audioSession.setActive(true)
         } catch {
             logger.error("Failed configuring AVAudioSession: \(error.localizedDescription)")
+        }
+    }
+
+    /// Configures built-in microphone dataSource & stereo polar pattern matching current camera position
+    /// (front vs back) so built-in recording achieves full loudness and stereo separation like iOS Camera.
+    /// Gracefully skips when an external USB-C mic (DJI Mic) or Bluetooth headset is active.
+    private func configureBuiltInStereoMicForActiveLensOnSessionQueue() {
+        let audioSession = AVAudioSession.sharedInstance()
+        guard let activeInput = audioSession.preferredInput ?? audioSession.currentRoute.inputs.first,
+              activeInput.portType == .builtInMic,
+              let dataSources = activeInput.dataSources, !dataSources.isEmpty else {
+            return
+        }
+
+        let isFrontLens = (videoDevice?.position ?? (currentSettings?.selectedLens.isFront == true ? .front : .back)) == .front
+        let desiredOrientation: AVAudioSession.Orientation = isFrontLens ? .front : .back
+
+        guard let targetSource = dataSources.first(where: { $0.orientation == desiredOrientation }) ?? dataSources.first else {
+            return
+        }
+
+        do {
+            if let supportedPatterns = targetSource.supportedPolarPatterns,
+               supportedPatterns.contains(.stereo) {
+                try targetSource.setPreferredPolarPattern(.stereo)
+            }
+            try activeInput.setPreferredDataSource(targetSource)
+            try audioSession.setPreferredInputOrientation(.portrait)
+            logger.info("Configured built-in stereo mic for \(isFrontLens ? "front" : "back") lens")
+        } catch {
+            logger.debug("Built-in stereo polar pattern fallback: \(error.localizedDescription)")
         }
     }
 
@@ -752,6 +792,7 @@ final class CameraManager: NSObject, ObservableObject {
                 logger.error("Failed setting preferred audio input: \(error.localizedDescription)")
             }
         }
+        configureBuiltInStereoMicForActiveLensOnSessionQueue()
     }
 
     /// Handles hot-plugging or unplugging an external USB-C mic (like DJI Mic RX) or Bluetooth headset.
@@ -1001,6 +1042,10 @@ final class CameraManager: NSObject, ObservableObject {
             addAudioInputInsideConfigurationIfNeeded()
         }
 
+        // Explicitly lock 8-bit Video Range (420v) pixel format so luminance stays strictly in Rec.709 16~235
+        videoDataOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ]
         videoDataOutput.alwaysDiscardsLateVideoFrames = false
         videoDataOutput.setSampleBufferDelegate(self, queue: writerQueue)
         if session.canAddOutput(videoDataOutput) {
@@ -1012,8 +1057,12 @@ final class CameraManager: NSObject, ObservableObject {
             session.addOutput(audioDataOutput)
         }
 
-        configureBest4KSDRFormatInsideConfiguration(device: device, targetFPS: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
-        configureVideoDataConnection(isFrontCamera: device.position == .front, mirrorRecordedVideo: settings.mirrorRecordedVideo)
+        configureBestSDRFormatInsideConfiguration(device: device, targetPreset: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
+        configureVideoDataConnection(
+            isFrontCamera: device.position == .front,
+            mirrorRecordedVideo: settings.mirrorRecordedVideo,
+            frontStabilization: settings.frontVideoStabilization
+        )
 
         session.commitConfiguration()
         isConfigured = true
@@ -1128,16 +1177,18 @@ final class CameraManager: NSObject, ObservableObject {
                     return
                 }
 
-                self.configureBest4KSDRFormatInsideConfiguration(
+                self.configureBestSDRFormatInsideConfiguration(
                     device: targetDevice,
-                    targetFPS: settings.frameRate,
+                    targetPreset: settings.frameRate,
                     zoomFactor: lens.targetZoomFactor
                 )
                 self.configureVideoDataConnection(
                     isFrontCamera: targetDevice.position == .front,
-                    mirrorRecordedVideo: settings.mirrorRecordedVideo
+                    mirrorRecordedVideo: settings.mirrorRecordedVideo,
+                    frontStabilization: settings.frontVideoStabilization
                 )
                 self.session.commitConfiguration()
+                self.configureBuiltInStereoMicForActiveLensOnSessionQueue()
 
                 // Rebuild RotationCoordinator immediately on main thread so capture angle updates before next take
                 DispatchQueue.main.async { [weak self] in
@@ -1175,14 +1226,15 @@ final class CameraManager: NSObject, ObservableObject {
 
             if !self.isRecordingOnSessionQueue {
                 self.session.beginConfiguration()
-                self.configureBest4KSDRFormatInsideConfiguration(
+                self.configureBestSDRFormatInsideConfiguration(
                     device: device,
-                    targetFPS: settings.frameRate,
+                    targetPreset: settings.frameRate,
                     zoomFactor: settings.selectedLens.targetZoomFactor
                 )
                 self.configureVideoDataConnection(
                     isFrontCamera: device.position == .front,
-                    mirrorRecordedVideo: settings.mirrorRecordedVideo
+                    mirrorRecordedVideo: settings.mirrorRecordedVideo,
+                    frontStabilization: settings.frontVideoStabilization
                 )
                 self.session.commitConfiguration()
             }
@@ -1248,13 +1300,16 @@ final class CameraManager: NSObject, ObservableObject {
             guard let self, let device = self.videoDevice, self.isConfigured, !self.isRecordingOnSessionQueue else { return }
             self.configureVideoDataConnection(
                 isFrontCamera: device.position == .front,
-                mirrorRecordedVideo: settings.mirrorRecordedVideo
+                mirrorRecordedVideo: settings.mirrorRecordedVideo,
+                frontStabilization: settings.frontVideoStabilization
             )
         }
     }
 
-    private func configureBest4KSDRFormatInsideConfiguration(device: AVCaptureDevice, targetFPS: VideoFrameRate, zoomFactor: CGFloat = 1.0) {
-        let desiredFPS = Double(targetFPS.rawValue)
+    private func configureBestSDRFormatInsideConfiguration(device: AVCaptureDevice, targetPreset: VideoFrameRate, zoomFactor: CGFloat = 1.0) {
+        let desiredFPS = Double(targetPreset.actualFPS)
+        let targetW = targetPreset.targetWidth
+        let targetH = targetPreset.targetHeight
 
         let videoFormats = device.formats.filter { format in
             guard format.mediaType == .video else { return false }
@@ -1271,23 +1326,25 @@ final class CameraManager: NSObject, ObservableObject {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
             var pts = 0
-            if dims.width == 3840 && dims.height == 2160 {
+            if dims.width == targetW && dims.height == targetH {
+                pts += 40_000
+            } else if dims.width == 3840 && dims.height == 2160 {
                 pts += 20_000
             } else if dims.width == 1920 && dims.height == 1080 {
-                pts += 5_000
+                pts += 12_000
             } else {
                 pts += Int(dims.width)
             }
+            // Prefer widest native sensor FOV (eliminates unnecessary 10%~12% crop on front camera!)
+            pts += Int(format.videoFieldOfView * 100.0)
+            // Strictly prefer 8-bit Video Range (420v) for clean Rec.709 SDR
             if subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
                 pts += 4_000
             } else if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-                pts += 3_500
+                pts += 2_000
             }
             if !format.isVideoHDRSupported {
                 pts += 500
-            }
-            if format.isVideoStabilizationModeSupported(.standard) {
-                pts += 200
             }
             return pts
         }
@@ -1308,6 +1365,8 @@ final class CameraManager: NSObject, ObservableObject {
                     device.isVideoHDREnabled = false
                 }
 
+                // Enable native subject/face-driven AE & AF responsiveness
+                device.isSubjectAreaChangeMonitoringEnabled = true
                 if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
                 }
@@ -1328,16 +1387,19 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
-        if session.canSetSessionPreset(.hd4K3840x2160) {
+        if targetPreset.is4K && session.canSetSessionPreset(.hd4K3840x2160) {
             session.sessionPreset = .hd4K3840x2160
             DispatchQueue.main.async { self.activeResolutionLabel = "4K SDR" }
+        } else if session.canSetSessionPreset(.hd1920x1080) {
+            session.sessionPreset = .hd1920x1080
+            DispatchQueue.main.async { self.activeResolutionLabel = "1080P SDR" }
         } else {
             session.sessionPreset = .high
             DispatchQueue.main.async { self.activeResolutionLabel = "HD SDR" }
         }
     }
 
-    private func configureVideoDataConnection(isFrontCamera: Bool, mirrorRecordedVideo: Bool) {
+    private func configureVideoDataConnection(isFrontCamera: Bool, mirrorRecordedVideo: Bool, frontStabilization: Bool) {
         guard let videoConnection = videoDataOutput.connection(with: .video) else { return }
 
         if videoConnection.isVideoRotationAngleSupported(currentCaptureRotationAngle) {
@@ -1350,7 +1412,12 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         if videoConnection.isVideoStabilizationSupported {
-            videoConnection.preferredVideoStabilizationMode = .standard
+            // Front camera defaults to .off (widest zero-crop FOV matching iOS Camera); rear keeps .standard EIS
+            if isFrontCamera {
+                videoConnection.preferredVideoStabilizationMode = frontStabilization ? .standard : .off
+            } else {
+                videoConnection.preferredVideoStabilizationMode = .standard
+            }
         }
     }
 
@@ -1696,7 +1763,8 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.configureVideoDataConnection(
                 isFrontCamera: (self.videoDevice?.position == .front),
-                mirrorRecordedVideo: settings.mirrorRecordedVideo
+                mirrorRecordedVideo: settings.mirrorRecordedVideo,
+                frontStabilization: settings.frontVideoStabilization
             )
 
             let fileName = "PurePrompter_\(Int(Date().timeIntervalSince1970)).mov"
@@ -1704,7 +1772,9 @@ final class CameraManager: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: outputURL)
 
             self.isRecordingOnSessionQueue = true
-            let fps = settings.frameRate.rawValue
+            let fps = settings.frameRate.actualFPS
+            let audioConn = self.audioDataOutput.connection(with: .audio)
+            let expectAudio = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
             self.audioDataQueue.async { [weak self] in
                 self?.isRecordingForMeterThrottle = true
             }
@@ -1712,6 +1782,13 @@ final class CameraManager: NSObject, ObservableObject {
                 guard let self else { return }
                 self.currentOutputURL = outputURL
                 self.pendingWriterFPS = fps
+                self.expectAudioTrackForSync = expectAudio
+                self.writerArmedAt = CFAbsoluteTimeGetCurrent()
+                self.pendingSyncVideoBuffers.removeAll(keepingCapacity: true)
+                self.pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
+                self.sessionStartPTS = .invalid
+                self.lastVideoEndPTS = .invalid
+                self.lastAudioEndPTS = .invalid
                 self.assetWriter = nil
                 self.videoWriterInput = nil
                 self.audioWriterInput = nil
@@ -1747,6 +1824,14 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
+            // Trim track tails strictly to common end time so A/V durations align cleanly
+            if self.lastVideoEndPTS.isValid && self.lastAudioEndPTS.isValid {
+                let commonEnd = CMTimeMinimum(self.lastVideoEndPTS, self.lastAudioEndPTS)
+                if self.sessionStartPTS.isValid && CMTimeCompare(commonEnd, self.sessionStartPTS) > 0 {
+                    writer.endSession(atSourceTime: commonEnd)
+                }
+            }
+
             self.videoWriterInput?.markAsFinished()
             self.audioWriterInput?.markAsFinished()
 
@@ -1780,6 +1865,11 @@ final class CameraManager: NSObject, ObservableObject {
         hasStartedWriterSession = false
         isWriterActive = false
         isFinishingWriter = false
+        pendingSyncVideoBuffers.removeAll(keepingCapacity: true)
+        pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
+        sessionStartPTS = .invalid
+        lastVideoEndPTS = .invalid
+        lastAudioEndPTS = .invalid
     }
 
     private func handleRecordingDidStartOnMain() {
@@ -2005,8 +2095,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Initializes AVAssetWriter on the first video frame so width/height match exact rotated hardware buffers.
-    private func setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: CMSampleBuffer) -> Bool {
+    /// Initializes AVAssetWriter with high-bitrate IPPP HEVC (88 Mbps @ 4K60, 35 Mbps @ 1080p60),
+    /// Rec.709 color properties, 48kHz stereo AAC, and strict A/V startPTS alignment.
+    private func setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: CMSampleBuffer, startPTS: CMTime) -> Bool {
         guard let outputURL = currentOutputURL,
               let formatDesc = CMSampleBufferGetFormatDescription(firstVideoSampleBuffer) else {
             return false
@@ -2021,22 +2112,34 @@ final class CameraManager: NSObject, ObservableObject {
             // Write fragmented headers every 10s so unexpected termination preserves recorded footage
             writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
 
+            // High-bitrate HEVC scaling:
+            // - 4K 60fps: 88 Mbps (aligned with iPhone 17 Pro Max native camera)
+            // - 1080p 60fps: 35 Mbps (mastering-grade high headroom for post-production)
+            // - Other 4K/HD frame rates: proportional to pixel throughput from 88 Mbps @ 4K60
             let is4K = max(width, height) >= 3840
             let bitrate: Int
-            if is4K {
-                bitrate = pendingWriterFPS >= 50 ? 48_000_000 : 32_000_000
+            if !is4K && max(width, height) >= 1920 && pendingWriterFPS >= 50 {
+                bitrate = 35_000_000
             } else {
-                bitrate = pendingWriterFPS >= 50 ? 20_000_000 : 14_000_000
+                let throughputRatio = (Double(width) * Double(height) * Double(pendingWriterFPS)) / (3840.0 * 2160.0 * 60.0)
+                bitrate = max(16_000_000, Int((88_000_000.0 * throughputRatio).rounded()))
             }
 
             let videoSettings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.hevc,
                 AVVideoWidthKey: width,
                 AVVideoHeightKey: height,
+                AVVideoColorPropertiesKey: [
+                    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+                ],
                 AVVideoCompressionPropertiesKey: [
                     AVVideoAverageBitRateKey: bitrate,
+                    AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main_AutoLevel as String,
                     AVVideoExpectedSourceFrameRateKey: pendingWriterFPS,
-                    AVVideoAllowFrameReorderingKey: true
+                    AVVideoMaxKeyFrameIntervalKey: max(1, pendingWriterFPS),
+                    AVVideoAllowFrameReorderingKey: false
                 ]
             ]
 
@@ -2050,7 +2153,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
             let safeChannels = min(max(pendingAudioChannels, 1), 2)
-            // Scale AAC bitrate safely for Bluetooth HFP (16kHz mono) vs USB-C DJI Mic / Built-in (48kHz)
+            // Scale AAC bitrate safely for Bluetooth HFP (16kHz mono) vs 48kHz Stereo / DJI Mic
             let safeAudioBitrate: Int
             if safeSampleRate <= 16_000 {
                 safeAudioBitrate = 64_000
@@ -2077,16 +2180,78 @@ final class CameraManager: NSObject, ObservableObject {
                 return false
             }
 
-            let startPTS = CMSampleBufferGetPresentationTimeStamp(firstVideoSampleBuffer)
             writer.startSession(atSourceTime: startPTS)
 
             self.assetWriter = writer
             self.videoWriterInput = vInput
+            self.sessionStartPTS = startPTS
             self.hasStartedWriterSession = true
             return true
         } catch {
             logger.error("Failed creating AVAssetWriter: \(error.localizedDescription)")
             return false
+        }
+    }
+
+    /// Waits for both first video frame and first audio buffer (with 300ms fallback timeout for silent mode),
+    /// then starts AVAssetWriter at max(firstVideoPTS, firstAudioPTS) so A/V start_time aligns strictly to 0.000s.
+    private func tryStartSynchronizedWriterSessionOnWriterQueue() {
+        guard isWriterActive && !hasStartedWriterSession && !isFinishingWriter else { return }
+        guard let firstVideo = pendingSyncVideoBuffers.first else { return }
+
+        let waitedTooLong = (CFAbsoluteTimeGetCurrent() - writerArmedAt) >= 0.30
+        if expectAudioTrackForSync && pendingSyncAudioBuffers.isEmpty && !waitedTooLong {
+            return
+        }
+
+        let firstVideoPTS = CMSampleBufferGetPresentationTimeStamp(firstVideo)
+        let startPTS: CMTime
+        if let firstAudio = pendingSyncAudioBuffers.first {
+            let firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(firstAudio)
+            startPTS = CMTimeMaximum(firstVideoPTS, firstAudioPTS)
+        } else {
+            startPTS = firstVideoPTS
+        }
+
+        guard setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: firstVideo, startPTS: startPTS) else {
+            isWriterActive = false
+            let urlToClean = currentOutputURL
+            cleanupWriterStateOnWriterQueue()
+            if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
+            finalizeRecordingLifecycle(outputURL: nil, isPlayable: false, wasInterrupted: false, errorDescription: "无法初始化高清视频写入器")
+            return
+        }
+
+        handleRecordingDidStartOnMain()
+
+        // Flush buffered video frames at or after startPTS
+        let bufferedVideos = pendingSyncVideoBuffers
+        pendingSyncVideoBuffers.removeAll(keepingCapacity: true)
+        for vBuf in bufferedVideos {
+            let pts = CMSampleBufferGetPresentationTimeStamp(vBuf)
+            guard CMTimeCompare(pts, startPTS) >= 0 else { continue }
+            if let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
+                if vInput.append(vBuf) {
+                    let dur = CMSampleBufferGetDuration(vBuf)
+                    let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                    lastVideoEndPTS = endPTS
+                }
+            }
+        }
+
+        // Flush buffered audio frames at or after startPTS
+        let bufferedAudios = pendingSyncAudioBuffers
+        pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
+        for aBuf in bufferedAudios {
+            let pts = CMSampleBufferGetPresentationTimeStamp(aBuf)
+            guard CMTimeCompare(pts, startPTS) >= 0 else { continue }
+            if let aInput = audioWriterInput, aInput.isReadyForMoreMediaData {
+                if aInput.append(aBuf) {
+                    let dur = CMSampleBufferGetDuration(aBuf)
+                    let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                    lastAudioEndPTS = endPTS
+                }
+            }
         }
     }
 }
@@ -2105,19 +2270,22 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
             guard isWriterActive && !isFinishingWriter else { return }
 
             if !hasStartedWriterSession {
-                guard setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: sampleBuffer) else {
-                    isWriterActive = false
-                    let urlToClean = currentOutputURL
-                    cleanupWriterStateOnWriterQueue()
-                    if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
-                    finalizeRecordingLifecycle(outputURL: nil, isPlayable: false, wasInterrupted: false, errorDescription: "无法初始化 4K 视频写入器")
-                    return
+                pendingSyncVideoBuffers.append(sampleBuffer)
+                if pendingSyncVideoBuffers.count > 18 {
+                    pendingSyncVideoBuffers.removeFirst(pendingSyncVideoBuffers.count - 18)
                 }
-                handleRecordingDidStartOnMain()
+                tryStartSynchronizedWriterSessionOnWriterQueue()
+                return
             }
 
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            guard !sessionStartPTS.isValid || CMTimeCompare(pts, sessionStartPTS) >= 0 else { return }
             if let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
-                vInput.append(sampleBuffer)
+                if vInput.append(sampleBuffer) {
+                    let dur = CMSampleBufferGetDuration(sampleBuffer)
+                    let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                    lastVideoEndPTS = endPTS
+                }
             }
         } else if output === audioDataOutput {
             // Runs on audioDataQueue
@@ -2138,9 +2306,25 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                         if sr > 8000 { self.pendingAudioSampleRate = sr }
                         if ch >= 1 { self.pendingAudioChannels = min(ch, 2) }
                     }
-                    guard self.isWriterActive && self.hasStartedWriterSession && !self.isFinishingWriter else { return }
+                    guard self.isWriterActive && !self.isFinishingWriter else { return }
+
+                    if !self.hasStartedWriterSession {
+                        self.pendingSyncAudioBuffers.append(sampleBuffer)
+                        if self.pendingSyncAudioBuffers.count > 24 {
+                            self.pendingSyncAudioBuffers.removeFirst(self.pendingSyncAudioBuffers.count - 24)
+                        }
+                        self.tryStartSynchronizedWriterSessionOnWriterQueue()
+                        return
+                    }
+
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                    guard !self.sessionStartPTS.isValid || CMTimeCompare(pts, self.sessionStartPTS) >= 0 else { return }
                     if let aInput = self.audioWriterInput, aInput.isReadyForMoreMediaData {
-                        aInput.append(sampleBuffer)
+                        if aInput.append(sampleBuffer) {
+                            let dur = CMSampleBufferGetDuration(sampleBuffer)
+                            let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                            self.lastAudioEndPTS = endPTS
+                        }
                     }
                 }
             }

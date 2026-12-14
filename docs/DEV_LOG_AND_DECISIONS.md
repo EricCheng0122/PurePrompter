@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.3.1）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.4.0）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -35,6 +35,7 @@
 | **v1.2.5** | CI自增 | **外接麦（大疆接收器）无电平波动强提醒**：① 在 `CameraManager` 的 `sessionQueue` 电平采集中新增外接麦波动检测（结合 dBFS 电平与 16 帧滑动窗口波动幅度，精准区分真实环境底噪与仅连接收器的纯静默/死线，严守铁律 #1 与 #7 零主界面重绘）；② 新增独立局部订阅视图 `ExternalMicNoSignalBannerView`（顶部红黄脉冲强提醒横幅 + 警告震动 + 支持临时忽略与有声自动解除）及右上角 `AudioMeterBadgeView` 红标「无波动」联动；③ `checkAudioReadyForRecording` 升级为 `AudioReadinessStatus` 枚举，开录前若外接麦无波动则弹窗强拦截提示「外接麦没有声音波动！」（提供「先去检查 / 仍然录制」）；④ 在 `CameraSettings` 与 `CameraSettingsSheet`「光与画质」页新增「外接麦无波动强提醒」持久化开关（默认开启）。 |
 | **v1.3.0** | CI自增 | **离线中文语音跟随 + 多麦拾音自由切换（经独立 Beta 真机 3 轮验证后合并正式版）**：① 底层录影从 `AVCaptureMovieFileOutput` 升级为 `AVCaptureVideoDataOutput` + `AVCaptureAudioDataOutput` + `AVAssetWriter`（仍保 4K 60fps SDR HEVC 直出与 10 秒分片保片），音频流直通电平计算、录影写入与语音识别，零通道冲突；② 新增 `VoiceFollowEngine`：基于苹果端侧离线 `SFSpeechRecognizer`，结合当前脚本词库偏置（`contextualStrings`）、拼音平翘舌/前后鼻音模糊滑动窗口匹配、60Hz 弹性平滑追随、手指拖滑重定位与 48 秒无缝续接（首次点击「语音跟读」才请求语音识别权限，严守 TCC 串行铁律）；③ 定位并解决热插拔外接麦与蓝牙耳机共存问题：显式配置 `AVAudioSession`（`.playAndRecord` + `.allowBluetooth` + `.defaultToSpeaker`）并设 `usesApplicationAudioSession = true` + `automaticallyConfiguresApplicationAudioSession = false`，新增右上角「选择拾音设备」二级面板支持大疆 USB-C 麦 / 华为 FreeClip 2 等蓝牙耳机 / iPhone 机内麦自动优先与手动一键切换，并按采样率自适应 AAC 码率（16kHz 蓝牙 HFP → 64kbps，48kHz 大疆麦 → 192kbps）。 |
 | **v1.3.1** | CI自增 | **语音跟读防提前翻行优化**：① `VoiceFollowEngine` 滚动锚点向后留出 3 字缓冲（`max(0, matchedIdx - 3)`），确保当前行完全念完并进入下一行 3 字左右才平稳滚动；② 收紧前瞻窗口从 +55 字降至 +28 字，且跨度 >8 字强制要求 ≥3 字命中且高匹配率，彻底防止下方重复词提前把顶部行拽走；③ `SmoothPrompterTextView` 语音跟读阻尼系数由 `8.5` 柔和调整为 `5.2`，翻行更顺眼不突兀。 |
+| **v1.4.0** | CI自增 | **对齐原相机高码率 IPPP 编码 + 48kHz 立体声严格音画同步 + 1080P 60fps + 最宽前置视角**：① 视频编码升级为 HEVC Main Profile、`AVVideoAllowFrameReorderingKey = false`（纯 `IPPP...` 消除 B 帧锐度闪烁）、`AVVideoMaxKeyFrameIntervalKey = fps`、显式锁定 `420v` + Rec.709；4K 60fps 提升至 **88 Mbps**（其他 4K 按像素吞吐量等比缩放），新增 **1080P 60fps（35 Mbps 高码率）** 选项；② `AVAudioSession` 设 `preferredSampleRate = 48000`，内置麦按前后镜头自动选 `dataSource` 并启用 `.stereo` 立体声指向，提升内置麦响度；③ `AVAssetWriter` 开录等待首帧视频与首包音频双到达（300ms 静音兜底）以 `max(firstVideoPTS, firstAudioPTS)` 启动会话，停录以 `min(lastVideoEndPTS, lastAudioEndPTS)` 结束会话，彻底消除 +37.2ms 音频滞后；④ 格式评分引入 `videoFieldOfView` 优先最宽原生视角，新增「前置视频防抖」开关默认关闭消除 10% 裁切，并开启 `isSubjectAreaChangeMonitoringEnabled`。 |
 
 ---
 

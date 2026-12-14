@@ -119,6 +119,7 @@ struct CameraSettingsSheet: View {
         .onChange(of: settings.exposureBias) { _, _ in cameraManager.applyExposureBiasLive(settings) }
         .onChange(of: settings.frameRate) { _, _ in cameraManager.applySettings(settings) }
         .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
+        .onChange(of: settings.frontVideoStabilization) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
         .onChange(of: settings.externalMicNoSignalAlert) { _, _ in cameraManager.updateExternalMicAlertSetting(settings) }
     }
 
@@ -236,14 +237,14 @@ struct CameraSettingsSheet: View {
     // MARK: - Tab 2: Live Exposure, 50Hz Anti-Flicker & 4K FPS
     private var exposureAndQualityControls: some View {
         VStack(spacing: 12) {
-            // Frame Rate Selector (4K SDR always)
-            HStack(spacing: 8) {
+            // Resolution & Frame Rate Selector (High-bitrate IPPP HEVC SDR)
+            HStack(spacing: 6) {
                 ForEach(VideoFrameRate.allCases) { fps in
                     Button {
                         settings.frameRate = fps
                     } label: {
                         Text(fps.label)
-                            .font(.system(size: 13, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)
                             .background(settings.frameRate == fps ? Color.yellow : Color.white.opacity(0.1))
@@ -349,6 +350,18 @@ struct CameraSettingsSheet: View {
                     Text("录制时自动锁曝光与色温")
                         .font(.system(size: 12, weight: .semibold))
                     Text("防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.yellow)
+
+            // Front camera stabilization toggle (off = widest zero-crop FOV matching iOS Camera)
+            Toggle(isOn: $settings.frontVideoStabilization) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("前置视频防抖（关闭视角最宽）")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(settings.frontVideoStabilization ? "已开启标准防抖（画面约裁切 10%）" : "已关闭（推荐）：无裁切原相机最宽视角")
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.6))
                 }
