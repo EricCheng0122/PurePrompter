@@ -3,6 +3,37 @@ import AVFoundation
 import UIKit
 import os
 
+enum MicInputKind: Equatable {
+    case builtIn
+    case usbExternal
+    case bluetooth
+}
+
+struct AudioInputOption: Identifiable, Equatable {
+    let uid: String
+    let name: String
+    let portType: AVAudioSession.Port
+    let kind: MicInputKind
+
+    var id: String { uid }
+
+    var kindLabel: String {
+        switch kind {
+        case .usbExternal: return "USB 外接麦"
+        case .bluetooth: return "蓝牙耳机麦"
+        case .builtIn: return "手机机内麦"
+        }
+    }
+
+    var systemIcon: String {
+        switch kind {
+        case .usbExternal: return "mic.badge.plus"
+        case .bluetooth: return "headphones"
+        case .builtIn: return "mic.fill"
+        }
+    }
+}
+
 /// Isolated observable audio meter state so high-frequency bar updates ONLY re-render the tiny top-right badge
 /// and NEVER trigger full-screen SwiftUI redraws of the 4K preview or teleprompter during recording.
 final class AudioMeterModel: ObservableObject {
@@ -10,6 +41,11 @@ final class AudioMeterModel: ObservableObject {
     @Published var isClipping: Bool = false
     @Published var micName: String = "iPhone 麦克风"
     @Published var isExternalMic: Bool = false
+    @Published var micKind: MicInputKind = .builtIn
+    @Published var activeInputUID: String = ""
+    @Published var availableInputs: [AudioInputOption] = []
+    /// nil = Auto priority (USB Mic > Bluetooth > Built-in); non-nil = user manually locked this input UID
+    @Published var preferredInputUID: String? = nil
     /// True when an external mic receiver (e.g. DJI Mic RX) is connected but audio level has no fluctuation
     @Published var isExternalMicNoSignal: Bool = false
     /// Temporarily hides the large top warning banner until signal recovers, mic reconnects, or a new take begins
@@ -121,6 +157,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var isExternalMicNoSignalOnSessionQueue: Bool = false
     private var lastAudioRebindTime: Date = .distantPast
     private var lastActiveAudioRouteUID: String?
+    /// nil = Auto (USB > Bluetooth > Built-in); non-nil = user explicitly picked an audio input UID
+    private var manualPreferredInputUIDOnSessionQueue: String?
 
     override init() {
         super.init()
@@ -307,12 +345,14 @@ final class CameraManager: NSObject, ObservableObject {
             let includeAudio = (audioStatus == .authorized || audioStatus == .notDetermined)
 
             if !self.isConfigured {
+                self.configureApplicationAudioSessionOnSessionQueue()
                 self.configureCaptureSession(settings: settings, includeAudio: includeAudio)
             } else {
+                self.configureApplicationAudioSessionOnSessionQueue()
                 // Re-attach microphone input if user enabled audio permission after initial startup
                 self.ensureAudioInputAttachedIfAuthorized()
             }
-            self.selectPreferredExternalMicIfAvailable()
+            self.applyPreferredAudioInputOnSessionQueue()
 
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -466,8 +506,9 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             // Re-attach audio input if user enabled Microphone in iOS Settings while in background
+            self.configureApplicationAudioSessionOnSessionQueue()
             self.ensureAudioInputAttachedIfAuthorized()
-            self.selectPreferredExternalMicIfAvailable()
+            self.applyPreferredAudioInputOnSessionQueue()
 
             let wasRunning = self.session.isRunning
             if !wasRunning {
@@ -629,32 +670,98 @@ final class CameraManager: NSObject, ObservableObject {
         handleExternalAudioHotPlugOnSessionQueue()
     }
 
-    /// Selects external USB-C / wired mic (e.g. DJI Mic RX) as preferred input whenever available,
-    /// or clears preferredInput when unplugged so built-in mic resumes cleanly.
-    private func selectPreferredExternalMicIfAvailable() {
+    /// Configures AVAudioSession with .allowBluetooth + .defaultToSpeaker so BOTH USB-C mics (DJI Mic)
+    /// and Bluetooth HFP headsets (e.g. Huawei FreeClip 2) appear in availableInputs and switch reliably.
+    private func configureApplicationAudioSessionOnSessionQueue() {
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: .videoRecording,
+                options: [.allowBluetooth, .defaultToSpeaker]
+            )
+            try audioSession.setActive(true)
+        } catch {
+            logger.error("Failed configuring AVAudioSession: \(error.localizedDescription)")
+        }
+    }
+
+    /// User-triggered manual mic selection from the top-right Audio Input Picker sheet.
+    /// Pass nil to return to Auto priority (USB-C Mic > Bluetooth Headset > iPhone Built-in Mic).
+    func selectAudioInput(uid: String?) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.manualPreferredInputUIDOnSessionQueue = uid
+            DispatchQueue.main.async {
+                self.audioMeter.preferredInputUID = uid
+            }
+            self.configureApplicationAudioSessionOnSessionQueue()
+            self.applyPreferredAudioInputOnSessionQueue()
+
+            if self.isConfigured && !self.isRecordingOnSessionQueue && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                self.rebindAudioInputOnSessionQueue()
+            }
+
+            self.refreshAudioRouteInfo()
+            DispatchQueue.main.async {
+                self.onAudioRouteSwitched?()
+            }
+
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self else { return }
+                self.refreshAudioRouteInfo()
+                DispatchQueue.main.async {
+                    self.onAudioRouteSwitched?()
+                }
+            }
+        }
+    }
+
+    /// Refreshes available inputs list (called when opening the Mic Picker sheet).
+    func refreshAvailableAudioInputs() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.configureApplicationAudioSessionOnSessionQueue()
+            self.refreshAudioRouteInfo()
+        }
+    }
+
+    /// Selects preferred input based on user manual choice or Auto priority (USB-C > Bluetooth > Built-in).
+    private func applyPreferredAudioInputOnSessionQueue() {
         let audioSession = AVAudioSession.sharedInstance()
         let inputs = audioSession.availableInputs ?? []
-        let preferredExternal =
-            inputs.first(where: { $0.portType == .usbAudio }) ??
-            inputs.first(where: { $0.portType == .headsetMic || $0.portType == .lineIn })
 
-        if audioSession.preferredInput?.uid != preferredExternal?.uid {
+        let targetPort: AVAudioSessionPortDescription?
+        if let manualUID = manualPreferredInputUIDOnSessionQueue,
+           let matchedManual = inputs.first(where: { $0.uid == manualUID }) {
+            targetPort = matchedManual
+        } else {
+            // Auto priority: USB-C external mic (e.g. DJI Mic RX) > wired headset/line-in > Bluetooth HFP > built-in mic
+            targetPort =
+                inputs.first(where: { $0.portType == .usbAudio }) ??
+                inputs.first(where: { $0.portType == .headsetMic || $0.portType == .lineIn }) ??
+                inputs.first(where: { $0.portType == .bluetoothHFP }) ??
+                inputs.first(where: { $0.portType == .builtInMic })
+        }
+
+        if audioSession.preferredInput?.uid != targetPort?.uid {
             do {
-                try audioSession.setPreferredInput(preferredExternal)
-                logger.info("Updated preferred audio input to: \(preferredExternal?.portName ?? "Built-in Mic")")
+                try audioSession.setPreferredInput(targetPort)
+                logger.info("Set preferred audio input to: \(targetPort?.portName ?? "Default")")
             } catch {
                 logger.error("Failed setting preferred audio input: \(error.localizedDescription)")
             }
         }
     }
 
-    /// Handles hot-plugging or unplugging an external USB-C mic (like DJI Mic RX) after the app is already open.
-    /// Automatically switches AVAudioSession preferred input, re-binds AVCaptureSession audioInput when not recording,
-    /// refreshes HUD badge, and notifies VoiceFollowEngine to adapt to the new audio stream format.
+    /// Handles hot-plugging or unplugging an external USB-C mic (like DJI Mic RX) or Bluetooth headset.
     private func handleExternalAudioHotPlugOnSessionQueue() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.selectPreferredExternalMicIfAvailable()
+            self.configureApplicationAudioSessionOnSessionQueue()
+            // If a new USB-C mic was just plugged in while in manual Bluetooth/Built-in mode, keep manual lock
+            // unless that manually locked device is no longer connected.
+            self.applyPreferredAudioInputOnSessionQueue()
 
             let currentUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
             let now = Date()
@@ -674,10 +781,10 @@ final class CameraManager: NSObject, ObservableObject {
                 self.onAudioRouteSwitched?()
             }
 
-            // USB-C audio routes on iOS can take 150~300ms to finish settling; do one clean follow-up check
+            // USB-C & Bluetooth audio routes on iOS can take 200~350ms to finish settling; do one clean follow-up check
             self.sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self else { return }
-                self.selectPreferredExternalMicIfAvailable()
+                self.applyPreferredAudioInputOnSessionQueue()
                 let settledUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
                 if settledUID != self.lastActiveAudioRouteUID,
                    self.isConfigured,
@@ -789,11 +896,31 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    private static func micKind(for portType: AVAudioSession.Port) -> MicInputKind {
+        switch portType {
+        case .builtInMic:
+            return .builtIn
+        case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
+            return .bluetooth
+        default:
+            return .usbExternal
+        }
+    }
+
     func refreshAudioRouteInfo() {
-        let route = AVAudioSession.sharedInstance().currentRoute
+        let audioSession = AVAudioSession.sharedInstance()
+        let route = audioSession.currentRoute
         let input = route.inputs.first
-        let isExternal = input.map { $0.portType != .builtInMic } ?? false
+        let kind: MicInputKind = input.map { Self.micKind(for: $0.portType) } ?? .builtIn
+        let isExternal = (kind != .builtIn)
         let displayName = (isExternal ? input?.portName : nil) ?? "iPhone 麦克风"
+        let activeUID = input?.uid ?? ""
+
+        let options: [AudioInputOption] = (audioSession.availableInputs ?? []).map { port in
+            let k = Self.micKind(for: port.portType)
+            let label = (k == .builtIn) ? "iPhone 麦克风" : port.portName
+            return AudioInputOption(uid: port.uid, name: label, portType: port.portType, kind: k)
+        }
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -823,13 +950,25 @@ final class CameraManager: NSObject, ObservableObject {
             if self.audioMeter.isExternalMic != isExternal {
                 self.audioMeter.isExternalMic = isExternal
             }
+            if self.audioMeter.micKind != kind {
+                self.audioMeter.micKind = kind
+            }
+            if self.audioMeter.activeInputUID != activeUID {
+                self.audioMeter.activeInputUID = activeUID
+            }
+            if self.audioMeter.availableInputs != options {
+                self.audioMeter.availableInputs = options
+            }
         }
     }
 
     // MARK: - Session Configuration
     private func configureCaptureSession(settings: CameraSettings, includeAudio: Bool) {
         session.beginConfiguration()
-        session.automaticallyConfiguresApplicationAudioSession = true
+        // Share our explicitly configured AVAudioSession (.playAndRecord + .allowBluetooth) so
+        // AVCaptureSession never overrides USB-C / Bluetooth HFP preferredInput selection!
+        session.usesApplicationAudioSession = true
+        session.automaticallyConfiguresApplicationAudioSession = false
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
         let targetLens = settings.selectedLens
@@ -1911,11 +2050,20 @@ final class CameraManager: NSObject, ObservableObject {
 
             let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
             let safeChannels = min(max(pendingAudioChannels, 1), 2)
+            // Scale AAC bitrate safely for Bluetooth HFP (16kHz mono) vs USB-C DJI Mic / Built-in (48kHz)
+            let safeAudioBitrate: Int
+            if safeSampleRate <= 16_000 {
+                safeAudioBitrate = 64_000
+            } else if safeSampleRate <= 24_000 {
+                safeAudioBitrate = 96_000
+            } else {
+                safeAudioBitrate = 192_000
+            }
             let audioSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: safeSampleRate,
                 AVNumberOfChannelsKey: safeChannels,
-                AVEncoderBitRateKey: 192_000
+                AVEncoderBitRateKey: safeAudioBitrate
             ]
             let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             aInput.expectsMediaDataInRealTime = true

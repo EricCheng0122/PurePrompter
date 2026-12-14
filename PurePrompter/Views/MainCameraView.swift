@@ -21,6 +21,7 @@ struct MainCameraView: View {
     @State private var showSettingsPanel = false
     @State private var settingsPanelTab: ProPanelTab = .whiteBalance
     @State private var showLastClipPlayer = false
+    @State private var showAudioInputPicker = false
 
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
@@ -279,6 +280,20 @@ struct MainCameraView: View {
         .sheet(isPresented: $showScriptsSheet) {
             ScriptListView(store: scriptStore)
         }
+        .sheet(isPresented: $showAudioInputPicker) {
+            AudioInputPickerSheet(
+                meter: cameraManager.audioMeter,
+                onSelectInput: { uid, label in
+                    cameraManager.selectAudioInput(uid: uid)
+                    showToast("🎙 已切换拾音：\(label)", isError: false)
+                },
+                onRefresh: {
+                    cameraManager.refreshAvailableAudioInputs()
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
         .fullScreenCover(isPresented: $showLastClipPlayer) {
             if let clip = photoManager.lastClip {
                 LastClipPlayerView(
@@ -377,8 +392,13 @@ struct MainCameraView: View {
 
             Spacer(minLength: 4)
 
-            // Right: Isolated Live Mic Indicator + Dynamic Audio Level Bar (zero full-screen redraws!)
-            AudioMeterBadgeView(meter: cameraManager.audioMeter)
+            // Right: Isolated Live Mic Indicator + Dynamic Audio Level Bar (tap to choose USB / Bluetooth / iPhone mic!)
+            AudioMeterBadgeView(meter: cameraManager.audioMeter) {
+                if !isRecordEngaged {
+                    cameraManager.refreshAvailableAudioInputs()
+                    showAudioInputPicker = true
+                }
+            }
         }
     }
 
@@ -938,50 +958,76 @@ struct MainCameraView: View {
 // MARK: - Isolated Audio Meter Capsule (Only this tiny view updates with mic level!)
 struct AudioMeterBadgeView: View {
     @ObservedObject var meter: AudioMeterModel
+    let onTapPicker: () -> Void
     private let segmentCount = 10
 
     private var isExternalWarning: Bool {
         meter.isExternalMic && meter.isExternalMicNoSignal
     }
 
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: isExternalWarning ? "mic.slash.fill" : (meter.isExternalMic ? "mic.badge.plus" : "mic.fill"))
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(isExternalWarning ? .yellow : (meter.isExternalMic ? .green : .white))
-
-            Text(isExternalWarning ? "无波动" : meter.micName)
-                .font(.system(size: 11, weight: isExternalWarning ? .bold : .semibold))
-                .foregroundColor(isExternalWarning ? .white : (meter.isExternalMic ? .green : .white.opacity(0.9)))
-                .lineLimit(1)
-                .frame(maxWidth: 74, alignment: .leading)
-
-            HStack(spacing: 2) {
-                ForEach(0..<segmentCount, id: \.self) { idx in
-                    let active = idx < meter.activeSegments
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(segmentColor(index: idx, active: active))
-                        .frame(width: 3.5, height: 12)
-                }
-            }
+    private var accentColor: Color {
+        if isExternalWarning { return .yellow }
+        switch meter.micKind {
+        case .usbExternal: return .green
+        case .bluetooth: return .cyan
+        case .builtIn: return .white
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(isExternalWarning ? Color.red.opacity(0.88) : Color.black.opacity(0.58))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule().stroke(
-                isExternalWarning ? Color.yellow.opacity(0.95) : (meter.isClipping ? Color.red : (meter.isExternalMic ? Color.green.opacity(0.6) : Color.clear)),
-                lineWidth: isExternalWarning ? 1.5 : 1.2
-            )
-        )
-        .onTapGesture {
+    }
+
+    private var activeIconName: String {
+        if isExternalWarning { return "mic.slash.fill" }
+        switch meter.micKind {
+        case .usbExternal: return "mic.badge.plus"
+        case .bluetooth: return "headphones"
+        case .builtIn: return "mic.fill"
+        }
+    }
+
+    var body: some View {
+        Button {
             if isExternalWarning && meter.isNoSignalAlertDismissed {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     meter.isNoSignalAlertDismissed = false
                 }
             }
+            onTapPicker()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: activeIconName)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(accentColor)
+
+                Text(isExternalWarning ? "无波动" : meter.micName)
+                    .font(.system(size: 11, weight: isExternalWarning ? .bold : .semibold))
+                    .foregroundColor(isExternalWarning ? .white : (meter.isExternalMic ? accentColor : .white.opacity(0.9)))
+                    .lineLimit(1)
+                    .frame(maxWidth: 72, alignment: .leading)
+
+                HStack(spacing: 2) {
+                    ForEach(0..<segmentCount, id: \.self) { idx in
+                        let active = idx < meter.activeSegments
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(segmentColor(index: idx, active: active))
+                            .frame(width: 3.2, height: 12)
+                    }
+                }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(.white.opacity(0.65))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(isExternalWarning ? Color.red.opacity(0.88) : Color.black.opacity(0.58))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(
+                    isExternalWarning ? Color.yellow.opacity(0.95) : (meter.isClipping ? Color.red : (meter.isExternalMic ? accentColor.opacity(0.65) : Color.white.opacity(0.18))),
+                    lineWidth: isExternalWarning ? 1.5 : 1.2
+                )
+            )
         }
+        .buttonStyle(.plain)
     }
 
     private func segmentColor(index: Int, active: Bool) -> Color {
@@ -989,6 +1035,141 @@ struct AudioMeterBadgeView: View {
         if index >= 8 || meter.isClipping { return .red }
         if index >= 6 { return .yellow }
         return .green
+    }
+}
+
+// MARK: - Audio Input Device Picker Sheet (USB DJI Mic / Bluetooth Earbuds / iPhone Built-in)
+struct AudioInputPickerSheet: View {
+    @ObservedObject var meter: AudioMeterModel
+    @Environment(\.dismiss) private var dismiss
+    let onSelectInput: (String?, String) -> Void
+    let onRefresh: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // Live level preview inside picker so user can verify mic pickup immediately
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: meter.micKind == .bluetooth ? "headphones" : (meter.micKind == .usbExternal ? "mic.badge.plus" : "mic.fill"))
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(meter.micKind == .usbExternal ? .green : (meter.micKind == .bluetooth ? .cyan : .white))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("当前拾音：\(meter.micName)")
+                                .font(.system(size: 14, weight: .bold))
+                            Text(meter.activeSegments > 0 ? "检测到正常声音波动" : "暂无明显电平波动，可试说一句检查")
+                                .font(.system(size: 11))
+                                .foregroundColor(meter.activeSegments > 0 ? .green : .secondary)
+                        }
+
+                        Spacer()
+
+                        HStack(spacing: 2.5) {
+                            ForEach(0..<10, id: \.self) { idx in
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(idx < meter.activeSegments ? (idx >= 8 ? Color.red : (idx >= 6 ? Color.yellow : Color.green)) : Color.white.opacity(0.18))
+                                    .frame(width: 4, height: 16)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("拾音模式") {
+                    Button {
+                        onSelectInput(nil, "自动优先（USB 麦 > 蓝牙耳机 > 机内麦）")
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Image(systemName: "wand.and.stars")
+                                .foregroundColor(.yellow)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("自动优先切换")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                Text("插上大疆等 USB 麦自动优先，其次蓝牙耳机，最后机内麦")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if meter.preferredInputUID == nil {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.yellow)
+                            }
+                        }
+                    }
+                }
+
+                Section("当前可用拾音设备（点击手动指定）") {
+                    if meter.availableInputs.isEmpty {
+                        Text("未检测到可用麦克风，请点击右上角「刷新」")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(meter.availableInputs) { option in
+                            let isActiveNow = (meter.activeInputUID == option.uid)
+                            let isManuallyLocked = (meter.preferredInputUID == option.uid)
+                            Button {
+                                onSelectInput(option.uid, option.name)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: option.systemIcon)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(option.kind == .usbExternal ? .green : (option.kind == .bluetooth ? .cyan : .white))
+                                        .frame(width: 24)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(option.name)
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundColor(.primary)
+                                            if isActiveNow {
+                                                Text("使用中")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundColor(.black)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green)
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+                                        Text(option.kindLabel)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.secondary)
+                                    }
+
+                                    Spacer()
+
+                                    if isManuallyLocked || (meter.preferredInputUID == nil && isActiveNow) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(option.kind == .bluetooth ? .cyan : .green)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("选择拾音设备")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("刷新") {
+                        onRefresh()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .bold()
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
