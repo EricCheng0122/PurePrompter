@@ -52,11 +52,11 @@ final class CameraLevelMotionManager: ObservableObject {
     private var emaFlatX: Double = 0.0
     private var emaFlatY: Double = 0.0
 
-    // Hysteresis thresholds
-    private let horizonLockEnterDeg: Double = 0.4
-    private let horizonLockExitDeg: Double = 1.2
-    private let flatLockEnterDeg: Double = 0.5
-    private let flatLockExitDeg: Double = 1.2
+    // Hysteresis thresholds (snappy ±0.8° lock-in, ±1.8° release prevents rapid re-triggering)
+    private let horizonLockEnterDeg: Double = 0.8
+    private let horizonLockExitDeg: Double = 1.8
+    private let flatLockEnterDeg: Double = 0.8
+    private let flatLockExitDeg: Double = 1.8
     private let modeEnterFlatPitchDeg: Double = 75.0
     private let modeExitFlatPitchDeg: Double = 70.0
 
@@ -254,7 +254,7 @@ final class CameraLevelMotionManager: ObservableObject {
                 if self.hapticGenerator == nil {
                     self.hapticGenerator = UIImpactFeedbackGenerator(style: .rigid)
                 }
-                self.hapticGenerator?.impactOccurred(intensity: 0.45)
+                self.hapticGenerator?.impactOccurred(intensity: 0.78)
                 self.hapticGenerator?.prepare()
             }
         }

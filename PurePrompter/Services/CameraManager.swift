@@ -691,6 +691,9 @@ final class CameraManager: NSObject, ObservableObject {
                 mode: .videoRecording,
                 options: [.allowBluetooth, .defaultToSpeaker]
             )
+            // Allow Taptic Engine haptics while capture audio session is active in standby
+            // (recording-time level haptics are strictly blocked by CameraLevelMotionManager)
+            try audioSession.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try audioSession.setActive(true)
         } catch {
             logger.error("Failed configuring AVAudioSession: \(error.localizedDescription)")
