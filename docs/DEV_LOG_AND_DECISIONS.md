@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.2.5）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.3.0）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -33,18 +33,20 @@
 | **v1.2.3** | 12 | **第三批（对焦、提词与调参状态一致性）**：⑪ `focus(at:)` 设点后优先使用 `.continuousAutoFocus` 持续追焦，若设备不支持则退回 `.autoFocus` 并在 3 秒后自动恢复 `.continuousAutoFocus`；⑫ `switchLens` 失败分支恢复当前镜头曝光控制并在主线程回滚 `settings.selectedLens`，保证 UI 高亮、持久化与实际硬件一致；⑬ 启动后 0.5s 和切镜头后 0.3s 的延时 `applyWhiteBalance` / `applyExposure` 增加 `!movieOutput.isRecording` 守卫，防立刻开录开头跳色跳亮度；⑭ `stop()` 在正在录制时改为标记等待 `didFinishRecordingTo` 收尾后再停 session，防截断封包；⑮ 新增 `isStartingRecording` 中间态屏蔽开录异步期连点，`setupRecordingCallbacks` 改为 `[weak cameraManager, weak photoManager]` + `Binding` 消除强引用循环；⑯ `TeleprompterOverlayView` 改为常驻并用 `.opacity` + `.allowsHitTesting` 显隐（隐藏时自动停滚），切后置或开参数面板再回来保留提词滚动进度；⑰ 三处调参一致性修复：白平衡自动录锁移入 `lockExposureAndWBDuringRecording` 开关内；「锁定当前」色温回写设置时通过同步标志 + 硬件快照双重防回环跳色；50Hz 下调 EV 走专用 `applyExposureBiasLive` 不重启 `autoISOTimer` 或清零 `filteredErrorEV` 保持跟手，且 `antiFlicker50Hz && lockISO` 时面板禁用 EV 滑块。 |
 | **v1.2.4** | CI自增 | **第四批（数据安全、后台解码与 CI 优化）**：⑱ `ScriptStore` 读取 JSON 损坏时先重命名备份为 `pure_prompter_scripts.json.bak` 再初始化为空，`save()` 改用 `do/catch` + `Logger` 记录错误并通过状态条/Toast 提示用户保存失败；⑲ `PhotoLibraryManager.deleteLastClip()` 改返回 `ClipDeleteResult` 枚举，区分已删除、取消与 `.limited` 有限访问无权读取/删除，受限时弹窗引导前往系统设置改为「完全访问」；⑳ `generateThumbnail(for:)` 改用 `Task.detached(priority: .userInitiated)` + `await generator.image(at: .zero)` 移出主线程解码 4K 首帧，停录零卡顿；㉑ `startRecording` 前检查可用磁盘空间（低于 1GB 警告，低于 500MB 拦截），同时配置 `movieOutput.minFreeDiskSpaceLimit = 500MB` 保底；㉒ 清理未使用的 `CameraSettings.countdownSeconds` 与 `CameraManager.isStarting`，诊断卡片镜头名称改为按 `settings.selectedLens` 动态显示，参数面板框高三档按钮补上黄色选中态高亮并将默认 `prompterHeight` 从 `230` 对齐为标准档 `240`；㉓ `.github/workflows/build-ipa.yml` 顶层增加 `concurrency` 并发取消，并在 `xcodebuild` 注入 `CURRENT_PROJECT_VERSION=${{ github.run_number }}` 实现云端构建号自动递增。 |
 | **v1.2.5** | CI自增 | **外接麦（大疆接收器）无电平波动强提醒**：① 在 `CameraManager` 的 `sessionQueue` 电平采集中新增外接麦波动检测（结合 dBFS 电平与 16 帧滑动窗口波动幅度，精准区分真实环境底噪与仅连接收器的纯静默/死线，严守铁律 #1 与 #7 零主界面重绘）；② 新增独立局部订阅视图 `ExternalMicNoSignalBannerView`（顶部红黄脉冲强提醒横幅 + 警告震动 + 支持临时忽略与有声自动解除）及右上角 `AudioMeterBadgeView` 红标「无波动」联动；③ `checkAudioReadyForRecording` 升级为 `AudioReadinessStatus` 枚举，开录前若外接麦无波动则弹窗强拦截提示「外接麦没有声音波动！」（提供「先去检查 / 仍然录制」）；④ 在 `CameraSettings` 与 `CameraSettingsSheet`「光与画质」页新增「外接麦无波动强提醒」持久化开关（默认开启）。 |
+| **v1.3.0** | CI自增 | **离线中文语音跟随 + 多麦拾音自由切换（经独立 Beta 真机 3 轮验证后合并正式版）**：① 底层录影从 `AVCaptureMovieFileOutput` 升级为 `AVCaptureVideoDataOutput` + `AVCaptureAudioDataOutput` + `AVAssetWriter`（仍保 4K 60fps SDR HEVC 直出与 10 秒分片保片），音频流直通电平计算、录影写入与语音识别，零通道冲突；② 新增 `VoiceFollowEngine`：基于苹果端侧离线 `SFSpeechRecognizer`，结合当前脚本词库偏置（`contextualStrings`）、拼音平翘舌/前后鼻音模糊滑动窗口匹配、60Hz 弹性平滑追随、手指拖滑重定位与 48 秒无缝续接（首次点击「语音跟读」才请求语音识别权限，严守 TCC 串行铁律）；③ 定位并解决热插拔外接麦与蓝牙耳机共存问题：显式配置 `AVAudioSession`（`.playAndRecord` + `.allowBluetooth` + `.defaultToSpeaker`）并设 `usesApplicationAudioSession = true` + `automaticallyConfiguresApplicationAudioSession = false`，新增右上角「选择拾音设备」二级面板支持大疆 USB-C 麦 / 华为 FreeClip 2 等蓝牙耳机 / iPhone 机内麦自动优先与手动一键切换，并按采样率自适应 AAC 码率（16kHz 蓝牙 HFP → 64kbps，48kHz 大疆麦 → 192kbps）。 |
 
 ---
 
 ## 三、后续开发必须牢记的 7 条真机铁律（防踩坑）
 
-1. **禁止同时添加 `AVCaptureMovieFileOutput` 和 `AVCaptureAudioDataOutput`**：单用 `AVCaptureMovieFileOutput` 即可完成 4K 录影 + 音频直录 + `audioChannels.first?.averagePowerLevel` 实时电平监测。
-2. **禁止并发请求多个系统权限（防 TCC 死锁）**：必须严格按 **「相机 → 麦克风 → 相册（仅 `status == .notDetermined` 时在相机与麦克风流程全部完成并短暂间隔后触发）」** 的串行顺序请求，绝不可在 `onAppear` 中同时并发发起多个权限请求。
+1. **禁止同时添加 `AVCaptureMovieFileOutput` 和 `AVCaptureAudioDataOutput`**：v1.3.0 起已全面升级为 `AVCaptureVideoDataOutput` + `AVCaptureAudioDataOutput` + `AVAssetWriter` 纯数据流管线（同时支撑 4K 60fps SDR 录影、PCM 实时电平、大疆麦无波动检测与离线语音跟随），切勿再混挂 `AVCaptureMovieFileOutput`。
+2. **禁止并发请求多个系统权限（防 TCC 死锁）**：必须严格按 **「相机 → 麦克风 → 相册（仅 `status == .notDetermined` 时串行触发）」** 顺序请求，**语音识别权限仅在用户主动点击「语音跟读」时按需请求**，绝不可在 `onAppear` 中并发发起多个权限请求。
 3. **禁止写死 `videoRotationAngle = 90`**：必须通过 `AVCaptureDevice.RotationCoordinator` 动态读取 `videoRotationAngleForHorizonLevelPreview` 与 `videoRotationAngleForHorizonLevelCapture`，否则 iPhone 17 Pro Max 前置 18MP 方形传感器会横转 90°。
 4. **拖动色温/亮度滑块时禁止调用 `session.beginConfiguration()`**：必须走 `applyWhiteBalanceLive` / `applyExposureLive` 直接 `device.lockForConfiguration()`，否则实时预览会卡顿黑闪。
 5. **白平衡增益必须严格 Clamp 到 `[1.0, maxWhiteBalanceGain - 0.01]`**：否则极端色温下 `setWhiteBalanceModeLocked` 会抛出 `NSInvalidArgumentException` 闪退。
 6. **后置摄像头强制关闭镜像**：`RotationCoordinator` 设置预览镜像时必须按 `device.position == .front` 判断；`configureMovieConnection` 同理，后置成片永远 `isVideoMirrored = false`。
-7. **高频 UI 状态（电平条 / 计时）必须与 `CameraManager` 主对象隔离**：音频电平已独立拆入 `AudioMeterModel` 仅由右上角胶囊局部订阅，严禁再把 10Hz+ 高频 `@Published` 放回主 `CameraManager`，避免录制 4K 60fps 时触发整个拍摄页面反复 diff 重绘。
+7. **高频 UI 状态（电平条 / 语音跟读 / 计时）必须与 `CameraManager` 主对象隔离**：音频电平隔离在 `AudioMeterModel`，语音跟读状态隔离在 `VoiceFollowState`，严禁把 10Hz+ 高频 `@Published` 放回主 `CameraManager` 或让 `MainCameraView` 直接订阅，避免录制 4K 60fps 时触发整个拍摄页面反复 diff 重绘。
+8. **外接 USB-C 麦与蓝牙耳机 HFP 音频会话铁律**：使用 `AVCaptureAudioDataOutput` 时必须设置 `session.usesApplicationAudioSession = true` 与 `session.automaticallyConfiguresApplicationAudioSession = false`，显式配置 `.playAndRecord` + `[.allowBluetooth, .defaultToSpeaker]` 才能在 `availableInputs` 中同时枚举 USB-C 大疆麦与蓝牙耳机并稳定生效 `setPreferredInput`；同时 `AVAssetWriter` 的 AAC 码率必须按采样率自适应（16kHz 蓝牙 HFP 用 64kbps，48kHz 大疆麦用 192kbps），否则 16kHz 蓝牙录影会初始化失败。
 
 ---
 
