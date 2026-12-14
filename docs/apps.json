@@ -1,0 +1,52 @@
+{
+  "name": "原感提词 PurePrompter 官方源",
+  "identifier": "com.pureprompter.source",
+  "subtitle": "iPhone 17 Pro Max 原生 4K 60fps 高码率提词相机",
+  "description": "原感提词（PurePrompter）官方 SideStore / AltStore 订阅源。每次发版后直接在手机端一键覆盖更新与续签。",
+  "iconURL": "https://raw.githubusercontent.com/EricCheng0122/PurePrompter/main/PurePrompter/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+  "website": "https://github.com/EricCheng0122/PurePrompter",
+  "tintColor": "#FFD60A",
+  "apps": [
+    {
+      "name": "原感提词",
+      "bundleIdentifier": "com.pureprompter.camera",
+      "developerName": "EricCheng0122",
+      "subtitle": "原生 4K60 高码率 SDR 提词相机 · 离线语音跟读 · 双轴水平仪",
+      "localizedDescription": "专为信息流口播与产品实拍打造的原生高清提词相机：4K 60fps 88Mbps / 1080P 60fps 35Mbps 纯 IPPP 高码率直出、离线中文语音跟读、大疆麦无波动强提醒、USB/蓝牙多麦自由切换、专业双轴电子水平仪。",
+      "iconURL": "https://raw.githubusercontent.com/EricCheng0122/PurePrompter/main/PurePrompter/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+      "tintColor": "#FFD60A",
+      "category": "photo-video",
+      "versions": [
+        {
+          "version": "1.5.1",
+          "buildVersion": "26",
+          "date": "2026-12-14T19:25:00+08:00",
+          "localizedDescription": "1. 修复电子水平仪在录音会话下无震动问题（解锁 iOS 待机触觉反馈，录影仍 100% 禁震）；\n2. 水平仪震动强度与 ±0.8° 磁吸手感优化；\n3. 包含 v1.5.0 双轴电子水平仪、顶部直达胶囊与独立偏好设置页。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v1.5.1/PurePrompter.ipa",
+          "size": 714836,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.4.2",
+          "buildVersion": "24",
+          "date": "2026-12-14T17:47:00+08:00",
+          "localizedDescription": "4K 60fps 88Mbps / 1080P 60fps 35Mbps 纯 IPPP 高码率 HEVC、最宽前置视角、严格音画同步与秒开录。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v1.4.2/PurePrompter.ipa",
+          "size": 672116,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "原感提词需要访问摄像头，以原生 4K 60fps SDR 画质录制口播视频。",
+          "NSMicrophoneUsageDescription": "原感提词需要访问麦克风（含大疆麦与蓝牙耳机）进行录制与实时音量电平监测。",
+          "NSPhotoLibraryAddUsageDescription": "原感提词需要将录制的原画视频直接保存到系统相册。",
+          "NSPhotoLibraryUsageDescription": "原感提词需要访问系统相册，以支持录完即存、快捷回看及一键删除刚拍废片。",
+          "NSSpeechRecognitionUsageDescription": "原感提词需要离线语音识别权限，用于在口播时自动跟随演员说的台词滚动提词器。"
+        }
+      }
+    }
+  ],
+  "news": []
+}

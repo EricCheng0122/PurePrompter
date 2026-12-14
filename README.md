@@ -13,7 +13,7 @@
 请继续迭代我的 iOS 项目「原感提词（PurePrompter）」，GitHub 仓库地址：https://github.com/EricCheng0122/PurePrompter
 1. 如果当前工作区还没有仓库代码，请先帮我 git clone 到当前目录；
 2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 7 条真机排坑铁律；
-3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub main 触发云端编译 → 等编译通过后下载最新 PurePrompter.ipa 到本地 builds/ 目录供我安装测试 → 同步发布对应版本 GitHub Release 并将 PurePrompter.ipa 上传到 Assets。
+3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub main 触发云端编译 → 等编译通过后下载最新 PurePrompter.ipa 到本地 builds/ 目录供我安装测试 → 同步发布对应版本 GitHub Release（将 PurePrompter.ipa 上传到 Assets）并更新 docs/apps.json（SideStore 订阅源）。
 
 本次需要迭代的新需求如下：
 ```
@@ -86,9 +86,14 @@ PurePrompter/
 
 ## 安装到 iPhone（无需 Mac）
 
-1. 直接在 [GitHub Releases](https://github.com/EricCheng0122/PurePrompter/releases) 下载最新的 **`PurePrompter.ipa`**（或在推送代码后从 **Actions → PurePrompter-iOS-IPA** 下载最新构建）；
-2. 在 Windows 上打开 [Sideloadly](https://sideloadly.io/)（支持 USB 有线或同 Wi-Fi 无线），选入 `PurePrompter.ipa` 点 **Start** 安装；
-3. 首次安装后在 iPhone 打开 **设置 → 通用 → VPN 与设备管理（信任）** → **隐私与安全性 → 开发者模式（打开并重启）** 即可使用。
+- **方式一（推荐 · 手机端一键更新，配置一次后不再需要电脑）**：在 iPhone 上安装 [SideStore](https://sidestore.io/)，在 Sources 中添加本仓库订阅源即可随时一键覆盖更新与续签：
+  ```text
+  https://raw.githubusercontent.com/EricCheng0122/PurePrompter/main/docs/apps.json
+  ```
+- **方式二（Windows Sideloadly 有线/无线安装）**：
+  1. 直接在 [GitHub Releases](https://github.com/EricCheng0122/PurePrompter/releases) 下载最新的 **`PurePrompter.ipa`**（或在推送代码后从 **Actions → PurePrompter-iOS-IPA** 下载最新构建）；
+  2. 在 Windows 上打开 [Sideloadly](https://sideloadly.io/)（支持 USB 有线或同 Wi-Fi 无线），选入 `PurePrompter.ipa` 点 **Start** 安装；
+  3. 首次安装后在 iPhone 打开 **设置 → 通用 → VPN 与设备管理（信任）** → **隐私与安全性 → 开发者模式（打开并重启）** 即可使用。
 
 ---
 
