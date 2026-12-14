@@ -4,7 +4,7 @@
 
 > 换电脑继续开发或查看完整历史决策，请直接阅读：
 > - 产品背景与完整需求：[docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md)
-> - v1.0.0 → v1.4.0 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
+> - v1.0.0 → v1.4.1 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
 ### 换电脑 / 新对话继续开发：一键接力提示词（点右上角直接复制）
@@ -20,7 +20,7 @@
 
 ---
 
-## 核心特性（v1.4.0）
+## 核心特性（v1.4.1）
 
 1. **前后置高码率原生 4K / 1080P 60fps SDR 直出（零美颜、零 B 帧闪烁）**
    - 直接调用苹果底层硬件编码管线（HEVC Main Profile，关闭 B 帧重排输出纯 `IPPP...`，GOP = 帧率，锁定 `420v` 8-bit Video Range + Rec.709 色彩属性），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰），支持 **4K 60fps（88 Mbps）/ 4K 50fps（73 Mbps）/ 4K 30fps（44 Mbps）/ 1080P 60fps（35 Mbps 高码率）**，为后期调色裁剪留足空间。
@@ -94,6 +94,7 @@ PurePrompter/
 
 | 版本 | 核心更新内容 |
 | :--- | :--- |
+| **v1.4.1** | **紧急修复点击录制延迟 5 秒问题**：彻底移除开录前保留 4K 视频帧缓冲导致的 `CVPixelBufferPool` 枯竭阻塞，改为零视频帧滞留同步起录（`alwaysDiscardsLateVideoFrames = true` + 仅保留 4 包极小 PCM 音频 + 80ms 兜底）、待机期零 `writerQueue` 派发、连接属性按需差量写入并补充 `sourceFormatHint`，恢复秒开录手感同时保持严格音画同步与 88 Mbps 高码率。 |
 | **v1.4.0** | **高码率母带级编码 + 48kHz 立体声与严格音画同步 + 1080P 60fps**：① 4K 60fps 提至 **88 Mbps** HEVC（纯 `IPPP...` 关闭 B 帧消除清晰度闪烁、GOP=fps、锁定 `420v` + Rec.709）；② 新增 **1080P 60fps（35 Mbps 高码率）** 档位降低发热同时保留大后期空间；③ 内置麦升级 48kHz 立体声并随前后镜头自动指向，开录等待首帧音视频双到达取 `max(vPTS, aPTS)` 严格对齐 `0.000s` 并对齐结尾；④ 格式筛选优先最宽 `videoFieldOfView`，新增「前置视频防抖」开关默认关闭消除 10% 裁切。 |
 | **v1.3.1** | 优化「语音跟读」防提前翻行：滚动锚点滞后当前识别字 3 字并收紧跨行前瞻窗口（+28 字且大跨度需多字高置信命中），搭配更柔和的平滑阻尼，彻底解决顶部第一行还没念完就提前滚走的问题。 |
 | **v1.3.0** | 底层录影升级为 `AVAssetWriter` + `AVCaptureAudioDataOutput`（仍保原生 4K 60fps SDR HEVC 直出 + 10 秒分片）；新增**离线中文「语音跟读」提词跟随**（脚本词库偏置 + 拼音模糊滑动窗口匹配 + 手动拖滑重定位 + 48 秒无缝续接）；新增**右上角「选择拾音设备」二级面板**，支持大疆 USB-C 麦 / 蓝牙耳机麦（如华为 FreeClip 2）/ iPhone 机内麦热插拔自动优先与手动一键切换，并适配 16kHz 蓝牙 HFP 录影码率。 |

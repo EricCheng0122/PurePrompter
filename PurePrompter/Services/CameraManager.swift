@@ -93,7 +93,6 @@ final class CameraManager: NSObject, ObservableObject {
     private var isFinishingWriter: Bool = false
     private var expectAudioTrackForSync: Bool = true
     private var writerArmedAt: CFAbsoluteTime = 0
-    private var pendingSyncVideoBuffers: [CMSampleBuffer] = []
     private var pendingSyncAudioBuffers: [CMSampleBuffer] = []
     private var sessionStartPTS: CMTime = .invalid
     private var lastVideoEndPTS: CMTime = .invalid
@@ -102,9 +101,12 @@ final class CameraManager: NSObject, ObservableObject {
     // Mirrors recording state on sessionQueue so sessionQueue guards never block on writerQueue
     private var isRecordingOnSessionQueue: Bool = false
 
-    // Audio metering throttle (strictly accessed on audioDataQueue)
+    // Audio metering & lightweight standby guard (strictly accessed on audioDataQueue)
     private var lastMeterUpdateTime: CFAbsoluteTime = 0
     private var isRecordingForMeterThrottle: Bool = false
+    private var shouldForwardAudioToWriterOnAudioQueue: Bool = false
+    private var cachedAudioSampleRateOnAudioQueue: Double = 48_000
+    private var cachedAudioChannelsOnAudioQueue: Int = 2
 
     // MARK: - Published Live State (Low-frequency only!)
     @Published var isSessionRunning = false
@@ -1046,7 +1048,8 @@ final class CameraManager: NSObject, ObservableObject {
         videoDataOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         ]
-        videoDataOutput.alwaysDiscardsLateVideoFrames = false
+        // Keep alwaysDiscardsLateVideoFrames = true so hardware CVPixelBufferPool NEVER stalls on writer startup
+        videoDataOutput.alwaysDiscardsLateVideoFrames = true
         videoDataOutput.setSampleBufferDelegate(self, queue: writerQueue)
         if session.canAddOutput(videoDataOutput) {
             session.addOutput(videoDataOutput)
@@ -1402,21 +1405,26 @@ final class CameraManager: NSObject, ObservableObject {
     private func configureVideoDataConnection(isFrontCamera: Bool, mirrorRecordedVideo: Bool, frontStabilization: Bool) {
         guard let videoConnection = videoDataOutput.connection(with: .video) else { return }
 
-        if videoConnection.isVideoRotationAngleSupported(currentCaptureRotationAngle) {
+        if videoConnection.videoRotationAngle != currentCaptureRotationAngle,
+           videoConnection.isVideoRotationAngleSupported(currentCaptureRotationAngle) {
             videoConnection.videoRotationAngle = currentCaptureRotationAngle
         }
 
+        let desiredMirror = isFrontCamera ? mirrorRecordedVideo : false
         if videoConnection.isVideoMirroringSupported {
-            videoConnection.automaticallyAdjustsVideoMirroring = false
-            videoConnection.isVideoMirrored = isFrontCamera ? mirrorRecordedVideo : false
+            if videoConnection.automaticallyAdjustsVideoMirroring {
+                videoConnection.automaticallyAdjustsVideoMirroring = false
+            }
+            if videoConnection.isVideoMirrored != desiredMirror {
+                videoConnection.isVideoMirrored = desiredMirror
+            }
         }
 
         if videoConnection.isVideoStabilizationSupported {
             // Front camera defaults to .off (widest zero-crop FOV matching iOS Camera); rear keeps .standard EIS
-            if isFrontCamera {
-                videoConnection.preferredVideoStabilizationMode = frontStabilization ? .standard : .off
-            } else {
-                videoConnection.preferredVideoStabilizationMode = .standard
+            let desiredStab: AVCaptureVideoStabilizationMode = isFrontCamera ? (frontStabilization ? .standard : .off) : .standard
+            if videoConnection.preferredVideoStabilizationMode != desiredStab {
+                videoConnection.preferredVideoStabilizationMode = desiredStab
             }
         }
     }
@@ -1776,25 +1784,30 @@ final class CameraManager: NSObject, ObservableObject {
             let audioConn = self.audioDataOutput.connection(with: .audio)
             let expectAudio = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
             self.audioDataQueue.async { [weak self] in
-                self?.isRecordingForMeterThrottle = true
-            }
-            self.writerQueue.async { [weak self] in
                 guard let self else { return }
-                self.currentOutputURL = outputURL
-                self.pendingWriterFPS = fps
-                self.expectAudioTrackForSync = expectAudio
-                self.writerArmedAt = CFAbsoluteTimeGetCurrent()
-                self.pendingSyncVideoBuffers.removeAll(keepingCapacity: true)
-                self.pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
-                self.sessionStartPTS = .invalid
-                self.lastVideoEndPTS = .invalid
-                self.lastAudioEndPTS = .invalid
-                self.assetWriter = nil
-                self.videoWriterInput = nil
-                self.audioWriterInput = nil
-                self.hasStartedWriterSession = false
-                self.isFinishingWriter = false
-                self.isWriterActive = true
+                self.isRecordingForMeterThrottle = true
+                self.shouldForwardAudioToWriterOnAudioQueue = true
+                let cachedSR = self.cachedAudioSampleRateOnAudioQueue
+                let cachedCh = self.cachedAudioChannelsOnAudioQueue
+                self.writerQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.pendingAudioSampleRate = cachedSR
+                    self.pendingAudioChannels = cachedCh
+                    self.currentOutputURL = outputURL
+                    self.pendingWriterFPS = fps
+                    self.expectAudioTrackForSync = expectAudio
+                    self.writerArmedAt = CFAbsoluteTimeGetCurrent()
+                    self.pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
+                    self.sessionStartPTS = .invalid
+                    self.lastVideoEndPTS = .invalid
+                    self.lastAudioEndPTS = .invalid
+                    self.assetWriter = nil
+                    self.videoWriterInput = nil
+                    self.audioWriterInput = nil
+                    self.hasStartedWriterSession = false
+                    self.isFinishingWriter = false
+                    self.isWriterActive = true
+                }
             }
         }
     }
@@ -1865,7 +1878,6 @@ final class CameraManager: NSObject, ObservableObject {
         hasStartedWriterSession = false
         isWriterActive = false
         isFinishingWriter = false
-        pendingSyncVideoBuffers.removeAll(keepingCapacity: true)
         pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
         sessionStartPTS = .invalid
         lastVideoEndPTS = .invalid
@@ -1893,6 +1905,7 @@ final class CameraManager: NSObject, ObservableObject {
     private func finalizeRecordingLifecycle(outputURL: URL?, isPlayable: Bool, wasInterrupted: Bool, errorDescription: String?) {
         audioDataQueue.async { [weak self] in
             self?.isRecordingForMeterThrottle = false
+            self?.shouldForwardAudioToWriterOnAudioQueue = false
         }
 
         DispatchQueue.main.async {
@@ -2143,7 +2156,7 @@ final class CameraManager: NSObject, ObservableObject {
                 ]
             ]
 
-            let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+            let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings, sourceFormatHint: formatDesc)
             vInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(vInput) else {
                 logger.error("AVAssetWriter cannot add HEVC video input")
@@ -2193,27 +2206,27 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Waits for both first video frame and first audio buffer (with 300ms fallback timeout for silent mode),
-    /// then starts AVAssetWriter at max(firstVideoPTS, firstAudioPTS) so A/V start_time aligns strictly to 0.000s.
-    private func tryStartSynchronizedWriterSessionOnWriterQueue() {
+    /// Zero-video-buffer-retain A/V sync startup: starts AVAssetWriter immediately on the first arriving
+    /// video frame once audio is present (max 80ms fallback wait) using max(videoPTS, firstAudioPTS).
+    private func startSynchronizedWriterOnFirstVideoFrame(_ videoSampleBuffer: CMSampleBuffer) {
         guard isWriterActive && !hasStartedWriterSession && !isFinishingWriter else { return }
-        guard let firstVideo = pendingSyncVideoBuffers.first else { return }
 
-        let waitedTooLong = (CFAbsoluteTimeGetCurrent() - writerArmedAt) >= 0.30
-        if expectAudioTrackForSync && pendingSyncAudioBuffers.isEmpty && !waitedTooLong {
+        let waitedEnough = (CFAbsoluteTimeGetCurrent() - writerArmedAt) >= 0.08
+        if expectAudioTrackForSync && pendingSyncAudioBuffers.isEmpty && !waitedEnough {
+            // Do NOT retain videoSampleBuffer (avoids CVPixelBufferPool starvation!); wait for next 16ms frame
             return
         }
 
-        let firstVideoPTS = CMSampleBufferGetPresentationTimeStamp(firstVideo)
+        let videoPTS = CMSampleBufferGetPresentationTimeStamp(videoSampleBuffer)
         let startPTS: CMTime
         if let firstAudio = pendingSyncAudioBuffers.first {
             let firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(firstAudio)
-            startPTS = CMTimeMaximum(firstVideoPTS, firstAudioPTS)
+            startPTS = CMTimeMaximum(videoPTS, firstAudioPTS)
         } else {
-            startPTS = firstVideoPTS
+            startPTS = videoPTS
         }
 
-        guard setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: firstVideo, startPTS: startPTS) else {
+        guard setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: videoSampleBuffer, startPTS: startPTS) else {
             isWriterActive = false
             let urlToClean = currentOutputURL
             cleanupWriterStateOnWriterQueue()
@@ -2224,22 +2237,16 @@ final class CameraManager: NSObject, ObservableObject {
 
         handleRecordingDidStartOnMain()
 
-        // Flush buffered video frames at or after startPTS
-        let bufferedVideos = pendingSyncVideoBuffers
-        pendingSyncVideoBuffers.removeAll(keepingCapacity: true)
-        for vBuf in bufferedVideos {
-            let pts = CMSampleBufferGetPresentationTimeStamp(vBuf)
-            guard CMTimeCompare(pts, startPTS) >= 0 else { continue }
-            if let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
-                if vInput.append(vBuf) {
-                    let dur = CMSampleBufferGetDuration(vBuf)
-                    let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
-                    lastVideoEndPTS = endPTS
-                }
+        // Append current video frame if at or after startPTS
+        if CMTimeCompare(videoPTS, startPTS) >= 0,
+           let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
+            if vInput.append(videoSampleBuffer) {
+                let dur = CMSampleBufferGetDuration(videoSampleBuffer)
+                lastVideoEndPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(videoPTS, dur) : videoPTS
             }
         }
 
-        // Flush buffered audio frames at or after startPTS
+        // Flush tiny buffered PCM audio packets at or after startPTS
         let bufferedAudios = pendingSyncAudioBuffers
         pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
         for aBuf in bufferedAudios {
@@ -2248,8 +2255,7 @@ final class CameraManager: NSObject, ObservableObject {
             if let aInput = audioWriterInput, aInput.isReadyForMoreMediaData {
                 if aInput.append(aBuf) {
                     let dur = CMSampleBufferGetDuration(aBuf)
-                    let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
-                    lastAudioEndPTS = endPTS
+                    lastAudioEndPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
                 }
             }
         }
@@ -2270,11 +2276,7 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
             guard isWriterActive && !isFinishingWriter else { return }
 
             if !hasStartedWriterSession {
-                pendingSyncVideoBuffers.append(sampleBuffer)
-                if pendingSyncVideoBuffers.count > 18 {
-                    pendingSyncVideoBuffers.removeFirst(pendingSyncVideoBuffers.count - 18)
-                }
-                tryStartSynchronizedWriterSessionOnWriterQueue()
+                startSynchronizedWriterOnFirstVideoFrame(sampleBuffer)
                 return
             }
 
@@ -2295,36 +2297,33 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
             // 2. Feed audio directly to offline Voice-Follow speech recognizer (zero AVAudioEngine conflict!)
             onAudioSampleBufferForSpeech?(sampleBuffer)
 
-            // 3. Cache source audio format & forward buffer to AVAssetWriter on writerQueue when recording
+            // 3. Cache source audio format on audioDataQueue (zero writerQueue dispatch in standby!)
             if let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
                let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
-                let sr = asbd.mSampleRate
-                let ch = Int(asbd.mChannelsPerFrame)
-                writerQueue.async { [weak self] in
-                    guard let self else { return }
-                    if !self.hasStartedWriterSession {
-                        if sr > 8000 { self.pendingAudioSampleRate = sr }
-                        if ch >= 1 { self.pendingAudioChannels = min(ch, 2) }
-                    }
-                    guard self.isWriterActive && !self.isFinishingWriter else { return }
+                if asbd.mSampleRate > 8000 { cachedAudioSampleRateOnAudioQueue = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame >= 1 { cachedAudioChannelsOnAudioQueue = min(Int(asbd.mChannelsPerFrame), 2) }
+            }
 
-                    if !self.hasStartedWriterSession {
-                        self.pendingSyncAudioBuffers.append(sampleBuffer)
-                        if self.pendingSyncAudioBuffers.count > 24 {
-                            self.pendingSyncAudioBuffers.removeFirst(self.pendingSyncAudioBuffers.count - 24)
-                        }
-                        self.tryStartSynchronizedWriterSessionOnWriterQueue()
-                        return
-                    }
+            // 4. Only forward audio to writerQueue when recording is armed/active
+            guard shouldForwardAudioToWriterOnAudioQueue else { return }
+            writerQueue.async { [weak self] in
+                guard let self, self.isWriterActive && !self.isFinishingWriter else { return }
 
-                    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                    guard !self.sessionStartPTS.isValid || CMTimeCompare(pts, self.sessionStartPTS) >= 0 else { return }
-                    if let aInput = self.audioWriterInput, aInput.isReadyForMoreMediaData {
-                        if aInput.append(sampleBuffer) {
-                            let dur = CMSampleBufferGetDuration(sampleBuffer)
-                            let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
-                            self.lastAudioEndPTS = endPTS
-                        }
+                if !self.hasStartedWriterSession {
+                    self.pendingSyncAudioBuffers.append(sampleBuffer)
+                    if self.pendingSyncAudioBuffers.count > 4 {
+                        self.pendingSyncAudioBuffers.removeFirst(self.pendingSyncAudioBuffers.count - 4)
+                    }
+                    return
+                }
+
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                guard !self.sessionStartPTS.isValid || CMTimeCompare(pts, self.sessionStartPTS) >= 0 else { return }
+                if let aInput = self.audioWriterInput, aInput.isReadyForMoreMediaData {
+                    if aInput.append(sampleBuffer) {
+                        let dur = CMSampleBufferGetDuration(sampleBuffer)
+                        let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                        self.lastAudioEndPTS = endPTS
                     }
                 }
             }
