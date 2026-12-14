@@ -30,6 +30,8 @@ struct MainCameraView: View {
     @State private var showPhotosDeniedAlert: Bool = false
     @State private var showLimitedPhotosDeleteAlert: Bool = false
     @State private var showNoAudioWarningAlert: Bool = false
+    @State private var showExternalMicNoSignalAlert: Bool = false
+    @State private var externalMicNoSignalName: String = "外接麦克风"
 
     private var isPrompterVisible: Bool {
         settings.selectedLens.isFront && (!showSettingsPanel || settingsPanelTab == .prompter)
@@ -59,6 +61,9 @@ struct MainCameraView: View {
                 topStatusBar
                     .padding(.top, 4)
                     .padding(.horizontal, 12)
+
+                // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
+                ExternalMicNoSignalBannerView(meter: cameraManager.audioMeter)
 
                 // Middle preview area: keeps TeleprompterOverlayView mounted across lens switches & settings drawer
                 // so scroll progress is preserved (hidden via opacity + allowsHitTesting and paused automatically).
@@ -292,6 +297,17 @@ struct MainCameraView: View {
             }
         } message: {
             Text("未检测到可用的麦克风音频输入（可能未开启麦克风权限）。建议前往「设置 → 原感提词」开启麦克风后再拍，避免录出无声素材。")
+        }
+        .alert("外接麦没有声音波动！", isPresented: $showExternalMicNoSignalAlert) {
+            Button("先去检查", role: .cancel) {
+                isPrompterScrolling = false
+            }
+            Button("仍然录制") {
+                cameraManager.audioMeter.isNoSignalAlertDismissed = true
+                beginRecordingTake()
+            }
+        } message: {
+            Text("检测到已连接「\(externalMicNoSignalName)」，但电平持续无波动。请检查演员是否已佩戴麦克风、发射器是否开机或误触静音，避免录出无声素材。")
         }
     }
 
@@ -681,18 +697,27 @@ struct MainCameraView: View {
         // Enter intermediate starting state immediately so rapid taps cannot race before didStartRecordingTo
         cameraManager.isStartingRecording = true
 
-        // Validate microphone permission & active audio connection before starting recording
-        cameraManager.checkAudioReadyForRecording { isAudioReady in
+        // Validate microphone permission, active audio connection & external mic signal before starting recording
+        cameraManager.checkAudioReadyForRecording { status in
             guard !cameraManager.isRecording && cameraManager.isSessionRunning else {
                 cameraManager.isStartingRecording = false
                 return
             }
-            if isAudioReady {
+            switch status {
+            case .ready:
+                cameraManager.audioMeter.isNoSignalAlertDismissed = false
                 beginRecordingTake()
-            } else {
+            case .noAudioInput:
                 cameraManager.isStartingRecording = false
                 isPrompterScrolling = false
                 showNoAudioWarningAlert = true
+            case .externalMicNoSignal(let micName):
+                cameraManager.isStartingRecording = false
+                isPrompterScrolling = false
+                externalMicNoSignalName = micName
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.warning)
+                showExternalMicNoSignalAlert = true
             }
         }
     }
@@ -877,15 +902,19 @@ struct AudioMeterBadgeView: View {
     @ObservedObject var meter: AudioMeterModel
     private let segmentCount = 10
 
+    private var isExternalWarning: Bool {
+        meter.isExternalMic && meter.isExternalMicNoSignal
+    }
+
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: meter.isExternalMic ? "mic.badge.plus" : "mic.fill")
+            Image(systemName: isExternalWarning ? "mic.slash.fill" : (meter.isExternalMic ? "mic.badge.plus" : "mic.fill"))
                 .font(.system(size: 12, weight: .bold))
-                .foregroundColor(meter.isExternalMic ? .green : .white)
+                .foregroundColor(isExternalWarning ? .yellow : (meter.isExternalMic ? .green : .white))
 
-            Text(meter.micName)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(meter.isExternalMic ? .green : .white.opacity(0.9))
+            Text(isExternalWarning ? "无波动" : meter.micName)
+                .font(.system(size: 11, weight: isExternalWarning ? .bold : .semibold))
+                .foregroundColor(isExternalWarning ? .white : (meter.isExternalMic ? .green : .white.opacity(0.9)))
                 .lineLimit(1)
                 .frame(maxWidth: 74, alignment: .leading)
 
@@ -900,14 +929,21 @@ struct AudioMeterBadgeView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.58))
+        .background(isExternalWarning ? Color.red.opacity(0.88) : Color.black.opacity(0.58))
         .clipShape(Capsule())
         .overlay(
             Capsule().stroke(
-                meter.isClipping ? Color.red : (meter.isExternalMic ? Color.green.opacity(0.6) : Color.clear),
-                lineWidth: 1.2
+                isExternalWarning ? Color.yellow.opacity(0.95) : (meter.isClipping ? Color.red : (meter.isExternalMic ? Color.green.opacity(0.6) : Color.clear)),
+                lineWidth: isExternalWarning ? 1.5 : 1.2
             )
         )
+        .onTapGesture {
+            if isExternalWarning && meter.isNoSignalAlertDismissed {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    meter.isNoSignalAlertDismissed = false
+                }
+            }
+        }
     }
 
     private func segmentColor(index: Int, active: Bool) -> Color {
@@ -915,5 +951,73 @@ struct AudioMeterBadgeView: View {
         if index >= 8 || meter.isClipping { return .red }
         if index >= 6 { return .yellow }
         return .green
+    }
+}
+
+// MARK: - Isolated Strong Alert Banner for External Mic No-Signal (Zero MainCameraView redraws!)
+struct ExternalMicNoSignalBannerView: View {
+    @ObservedObject var meter: AudioMeterModel
+    @State private var isPulsing = false
+
+    private var shouldShow: Bool {
+        meter.isExternalMic && meter.isExternalMicNoSignal && !meter.isNoSignalAlertDismissed
+    }
+
+    var body: some View {
+        if shouldShow {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(.yellow)
+                    .scaleEffect(isPulsing ? 1.12 : 0.96)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("外接麦无声音波动！")
+                        .font(.system(size: 14, weight: .heavy))
+                        .foregroundColor(.white)
+                    Text("已连「\(meter.micName)」，请检查演员是否带麦、发射器是否开机或静音")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.92))
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        meter.isNoSignalAlertDismissed = true
+                    }
+                } label: {
+                    Text("忽略")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(Color.black.opacity(0.32))
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.red.opacity(isPulsing ? 0.94 : 0.80))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.yellow.opacity(isPulsing ? 0.95 : 0.45), lineWidth: 1.8)
+            )
+            .shadow(color: Color.red.opacity(0.45), radius: 8, y: 3)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .onAppear {
+                isPulsing = false
+                withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+                    isPulsing = true
+                }
+            }
+            .onDisappear {
+                isPulsing = false
+            }
+        }
     }
 }

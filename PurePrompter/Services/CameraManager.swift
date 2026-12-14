@@ -10,6 +10,16 @@ final class AudioMeterModel: ObservableObject {
     @Published var isClipping: Bool = false
     @Published var micName: String = "iPhone 麦克风"
     @Published var isExternalMic: Bool = false
+    /// True when an external mic receiver (e.g. DJI Mic RX) is connected but audio level has no fluctuation
+    @Published var isExternalMicNoSignal: Bool = false
+    /// Temporarily hides the large top warning banner until signal recovers, mic reconnects, or a new take begins
+    @Published var isNoSignalAlertDismissed: Bool = false
+}
+
+enum AudioReadinessStatus {
+    case ready
+    case noAudioInput
+    case externalMicNoSignal(micName: String)
 }
 
 final class CameraManager: NSObject, ObservableObject {
@@ -75,6 +85,15 @@ final class CameraManager: NSObject, ObservableObject {
     // Recording auto-lock restoration flags
     private var didAutoLockWBForRecording: Bool = false
     private var didAutoLockExposureForRecording: Bool = false
+
+    // External mic (e.g. DJI Mic receiver-only) silence / no-fluctuation detection (strictly on sessionQueue!)
+    private var isExternalMicOnSessionQueue: Bool = false
+    private var externalMicNameOnSessionQueue: String = ""
+    private var externalMicConnectedAt: Date?
+    private var lastExternalMicSignalTime: Date?
+    private var hasDetectedExternalMicSignalSinceConnect: Bool = false
+    private var recentExternalMicAvgDB: [Float] = []
+    private var isExternalMicNoSignalOnSessionQueue: Bool = false
 
     override init() {
         super.init()
@@ -420,6 +439,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             let running = self.session.isRunning
             if running {
+                self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
                 if !self.movieOutput.isRecording, let latest = self.currentSettings {
                     self.applyWhiteBalance(settings: latest)
                     self.applyExposure(settings: latest)
@@ -450,6 +470,7 @@ final class CameraManager: NSObject, ObservableObject {
     private func pauseSessionAndTimersOnSessionQueue() {
         stopAutoISOLoop()
         stopMeteringTimerOnSessionQueue()
+        resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
         if session.isRunning {
             session.stopRunning()
         }
@@ -457,6 +478,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.isSessionRunning = false
             self.audioMeter.activeSegments = 0
             self.audioMeter.isClipping = false
+            self.audioMeter.isExternalMicNoSignal = false
         }
     }
 
@@ -478,11 +500,11 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Checks on sessionQueue whether microphone permission & active audio connection are ready before starting recording.
-    func checkAudioReadyForRecording(completion: @escaping (Bool) -> Void) {
+    /// Checks on sessionQueue whether microphone permission, active audio connection, and external mic signal are ready before starting recording.
+    func checkAudioReadyForRecording(completion: @escaping (AudioReadinessStatus) -> Void) {
         sessionQueue.async { [weak self] in
             guard let self else {
-                DispatchQueue.main.async { completion(false) }
+                DispatchQueue.main.async { completion(.noAudioInput) }
                 return
             }
             self.ensureAudioInputAttachedIfAuthorized()
@@ -490,9 +512,67 @@ final class CameraManager: NSObject, ObservableObject {
             let micAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             let audioConn = self.movieOutput.connection(with: .audio)
             let isAudioActive = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
-            let isReady = micAuthorized && isAudioActive
+            guard micAuthorized && isAudioActive else {
+                DispatchQueue.main.async {
+                    completion(.noAudioInput)
+                }
+                return
+            }
+
+            let alertEnabled = self.currentSettings?.externalMicNoSignalAlert ?? true
+            if alertEnabled && self.isExternalMicOnSessionQueue {
+                let now = Date()
+                let connectedElapsed = self.externalMicConnectedAt.map { now.timeIntervalSince($0) } ?? 0
+                let neverHadSignalAfterGrace = !self.hasDetectedExternalMicSignalSinceConnect && connectedElapsed >= 1.0
+                if self.isExternalMicNoSignalOnSessionQueue || neverHadSignalAfterGrace {
+                    let micName = self.externalMicNameOnSessionQueue.isEmpty ? "外接麦克风" : self.externalMicNameOnSessionQueue
+                    DispatchQueue.main.async {
+                        completion(.externalMicNoSignal(micName: micName))
+                    }
+                    return
+                }
+            }
+
             DispatchQueue.main.async {
-                completion(isReady)
+                completion(.ready)
+            }
+        }
+    }
+
+    /// Updates external mic no-signal alert preference live from settings panel.
+    func updateExternalMicAlertSetting(_ settings: CameraSettings) {
+        self.currentSettings = settings
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if !settings.externalMicNoSignalAlert {
+                self.isExternalMicNoSignalOnSessionQueue = false
+                self.recentExternalMicAvgDB.removeAll(keepingCapacity: true)
+                DispatchQueue.main.async {
+                    self.audioMeter.isExternalMicNoSignal = false
+                    self.audioMeter.isNoSignalAlertDismissed = false
+                }
+            } else {
+                self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
+            }
+        }
+    }
+
+    private func resetExternalMicSilenceWindowOnSessionQueue(clearHistory: Bool) {
+        isExternalMicNoSignalOnSessionQueue = false
+        if clearHistory {
+            recentExternalMicAvgDB.removeAll(keepingCapacity: true)
+        }
+        if isExternalMicOnSessionQueue {
+            externalMicConnectedAt = Date()
+            if !hasDetectedExternalMicSignalSinceConnect {
+                lastExternalMicSignalTime = nil
+            } else {
+                lastExternalMicSignalTime = Date()
+            }
+        }
+        DispatchQueue.main.async {
+            if self.audioMeter.isExternalMicNoSignal {
+                self.audioMeter.isExternalMicNoSignal = false
             }
         }
     }
@@ -547,6 +627,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             let running = self.session.isRunning
             if running {
+                self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
                 if !self.movieOutput.isRecording, let latest = self.currentSettings {
                     self.applyWhiteBalance(settings: latest)
                     self.applyExposure(settings: latest)
@@ -575,26 +656,37 @@ final class CameraManager: NSObject, ObservableObject {
 
     func refreshAudioRouteInfo() {
         let route = AVAudioSession.sharedInstance().currentRoute
-        if let input = route.inputs.first {
-            let name = input.portName
-            let isExternal = (input.portType != .builtInMic)
-            DispatchQueue.main.async {
-                let displayName = isExternal ? name : "iPhone 麦克风"
-                if self.audioMeter.micName != displayName {
-                    self.audioMeter.micName = displayName
-                }
-                if self.audioMeter.isExternalMic != isExternal {
-                    self.audioMeter.isExternalMic = isExternal
+        let input = route.inputs.first
+        let isExternal = input.map { $0.portType != .builtInMic } ?? false
+        let displayName = (isExternal ? input?.portName : nil) ?? "iPhone 麦克风"
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let routeChanged = (self.isExternalMicOnSessionQueue != isExternal) ||
+                (isExternal && self.externalMicNameOnSessionQueue != displayName)
+
+            self.isExternalMicOnSessionQueue = isExternal
+            self.externalMicNameOnSessionQueue = isExternal ? displayName : ""
+
+            if routeChanged {
+                self.externalMicConnectedAt = isExternal ? Date() : nil
+                self.lastExternalMicSignalTime = nil
+                self.hasDetectedExternalMicSignalSinceConnect = false
+                self.recentExternalMicAvgDB.removeAll(keepingCapacity: true)
+                self.isExternalMicNoSignalOnSessionQueue = false
+                DispatchQueue.main.async {
+                    self.audioMeter.isExternalMicNoSignal = false
+                    self.audioMeter.isNoSignalAlertDismissed = false
                 }
             }
-        } else {
-            DispatchQueue.main.async {
-                if self.audioMeter.micName != "iPhone 麦克风" {
-                    self.audioMeter.micName = "iPhone 麦克风"
-                }
-                if self.audioMeter.isExternalMic != false {
-                    self.audioMeter.isExternalMic = false
-                }
+        }
+
+        DispatchQueue.main.async {
+            if self.audioMeter.micName != displayName {
+                self.audioMeter.micName = displayName
+            }
+            if self.audioMeter.isExternalMic != isExternal {
+                self.audioMeter.isExternalMic = isExternal
             }
         }
     }
@@ -1391,6 +1483,9 @@ final class CameraManager: NSObject, ObservableObject {
             let segments = Int((normAvg * 10.0).rounded())
             let clipping = peakDB > -2.0
 
+            // Evaluate external mic (e.g. DJI Mic receiver-only) silence / no-fluctuation state on sessionQueue
+            self.evaluateExternalMicSignalOnSessionQueue(avgDB: avgDB, peakDB: peakDB, segments: segments)
+
             DispatchQueue.main.async {
                 if self.audioMeter.activeSegments != segments {
                     self.audioMeter.activeSegments = segments
@@ -1402,6 +1497,80 @@ final class CameraManager: NSObject, ObservableObject {
         }
         meteringTimer = timer
         timer.resume()
+    }
+
+    /// Detects when an external mic receiver (e.g. DJI Mic RX) is plugged in but audio level is dead or flatlined
+    /// (transmitter off, muted, left in charging case, or not worn by actor). Must run on sessionQueue.
+    private func evaluateExternalMicSignalOnSessionQueue(avgDB: Float, peakDB: Float, segments: Int) {
+        let alertEnabled = currentSettings?.externalMicNoSignalAlert ?? true
+        guard alertEnabled && isExternalMicOnSessionQueue else {
+            if isExternalMicNoSignalOnSessionQueue {
+                isExternalMicNoSignalOnSessionQueue = false
+                DispatchQueue.main.async {
+                    self.audioMeter.isExternalMicNoSignal = false
+                    self.audioMeter.isNoSignalAlertDismissed = false
+                }
+            }
+            return
+        }
+
+        let now = Date()
+        recentExternalMicAvgDB.append(avgDB)
+        if recentExternalMicAvgDB.count > 16 {
+            recentExternalMicAvgDB.removeFirst(recentExternalMicAvgDB.count - 16)
+        }
+
+        let fluctuationDB: Float
+        if recentExternalMicAvgDB.count >= 4,
+           let minDB = recentExternalMicAvgDB.min(),
+           let maxDB = recentExternalMicAvgDB.max() {
+            fluctuationDB = maxDB - minDB
+        } else {
+            fluctuationDB = 0.0
+        }
+
+        // Clear voice/sound OR subtle real-mic fluctuation (distinguishes live TX room tone from RX-only digital zero / flatline)
+        let hasClearVoice = (segments >= 2) || (peakDB > -42.0)
+        let hasSubtleFluctuation = (segments >= 1 || peakDB > -48.0) && (fluctuationDB >= 1.2)
+        let hasActiveSignal = hasClearVoice || hasSubtleFluctuation
+
+        if hasActiveSignal {
+            lastExternalMicSignalTime = now
+            hasDetectedExternalMicSignalSinceConnect = true
+            if isExternalMicNoSignalOnSessionQueue {
+                isExternalMicNoSignalOnSessionQueue = false
+                DispatchQueue.main.async {
+                    self.audioMeter.isExternalMicNoSignal = false
+                    self.audioMeter.isNoSignalAlertDismissed = false
+                }
+            }
+            return
+        }
+
+        let referenceTime = lastExternalMicSignalTime ?? externalMicConnectedAt ?? now
+        let silentSeconds = now.timeIntervalSince(referenceTime)
+        let threshold: TimeInterval
+        if !hasDetectedExternalMicSignalSinceConnect {
+            // Fast 2.5s alert right after plugging in DJI RX with TX off/unworn
+            threshold = 2.5
+        } else if movieOutput.isRecording {
+            // Mid-take alert if TX gets muted or battery dies
+            threshold = 4.0
+        } else {
+            // Standby pause between takes: 5.0s grace before warning
+            threshold = 5.0
+        }
+
+        if silentSeconds >= threshold && !isExternalMicNoSignalOnSessionQueue {
+            isExternalMicNoSignalOnSessionQueue = true
+            DispatchQueue.main.async {
+                self.audioMeter.isExternalMicNoSignal = true
+                if !self.audioMeter.isNoSignalAlertDismissed {
+                    let generator = UINotificationFeedbackGenerator()
+                    generator.notificationOccurred(.warning)
+                }
+            }
+        }
     }
 
     private func stopMeteringTimerOnSessionQueue() {

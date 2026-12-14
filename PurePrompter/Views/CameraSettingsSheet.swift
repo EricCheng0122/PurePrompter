@@ -119,6 +119,7 @@ struct CameraSettingsSheet: View {
         .onChange(of: settings.exposureBias) { _, _ in cameraManager.applyExposureBiasLive(settings) }
         .onChange(of: settings.frameRate) { _, _ in cameraManager.applySettings(settings) }
         .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
+        .onChange(of: settings.externalMicNoSignalAlert) { _, _ in cameraManager.updateExternalMicAlertSetting(settings) }
     }
 
     // MARK: - Tab 1: Live White Balance / Fixed Kelvin
@@ -348,6 +349,18 @@ struct CameraSettingsSheet: View {
                     Text("录制时自动锁曝光与色温")
                         .font(.system(size: 12, weight: .semibold))
                     Text("防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.yellow)
+
+            // External mic (DJI Mic RX) no-signal strong alert
+            Toggle(isOn: $settings.externalMicNoSignalAlert) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("外接麦无波动强提醒")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("仅连大疆接收器但无电平波动时强提醒（防演员没带麦/麦没开）")
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.6))
                 }

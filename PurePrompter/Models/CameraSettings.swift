@@ -130,6 +130,10 @@ final class CameraSettings: ObservableObject {
     @Published var lockExposureAndWBDuringRecording: Bool {
         didSet { defaults.set(lockExposureAndWBDuringRecording, forKey: Keys.lockExposureAndWBDuringRecording) }
     }
+    /// Strong visual + haptic alert when an external mic receiver (e.g. DJI Mic RX) is connected but audio level has no fluctuation
+    @Published var externalMicNoSignalAlert: Bool {
+        didSet { defaults.set(externalMicNoSignalAlert, forKey: Keys.externalMicNoSignalAlert) }
+    }
     /// Exposure compensation in EV (-2.0 ... +2.0)
     @Published var exposureBias: Float {
         didSet { defaults.set(exposureBias, forKey: Keys.exposureBias) }
@@ -183,6 +187,7 @@ final class CameraSettings: ObservableObject {
         static let antiFlicker50Hz = "pp_antiFlicker50Hz"
         static let lockISO = "pp_lockISO"
         static let lockExposureAndWBDuringRecording = "pp_lockExposureAndWBDuringRecording"
+        static let externalMicNoSignalAlert = "pp_externalMicNoSignalAlert"
         static let exposureBias = "pp_exposureBias"
         static let wbMode = "pp_wbMode"
         static let wbKelvin = "pp_wbKelvin"
@@ -207,6 +212,7 @@ final class CameraSettings: ObservableObject {
         self.antiFlicker50Hz = defaults.object(forKey: Keys.antiFlicker50Hz) as? Bool ?? true
         self.lockISO = defaults.object(forKey: Keys.lockISO) as? Bool ?? false
         self.lockExposureAndWBDuringRecording = defaults.object(forKey: Keys.lockExposureAndWBDuringRecording) as? Bool ?? true
+        self.externalMicNoSignalAlert = defaults.object(forKey: Keys.externalMicNoSignalAlert) as? Bool ?? true
         self.exposureBias = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
 
         let savedWB = defaults.string(forKey: Keys.wbMode) ?? WhiteBalanceModeSetting.auto.rawValue
