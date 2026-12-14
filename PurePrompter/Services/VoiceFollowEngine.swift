@@ -84,6 +84,15 @@ final class VoiceFollowEngine {
         }
     }
 
+    /// Seamlessly restarts the speech recognition task when a USB-C mic (e.g. DJI Mic) hot-plugs or unplugs
+    /// so SFSpeechAudioBufferRecognitionRequest adapts immediately to the new audio stream format.
+    func handleAudioRouteChanged() {
+        speechQueue.async { [weak self] in
+            guard let self, self.isEnabledOnQueue else { return }
+            self.restartRecognitionSessionOnQueue()
+        }
+    }
+
     /// Called when the user manually scrubs the teleprompter so voice follow resumes from the new visible position.
     func syncCursorToUTF16Offset(_ utf16Offset: Int) {
         speechQueue.async { [weak self] in

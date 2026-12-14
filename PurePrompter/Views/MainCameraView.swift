@@ -803,6 +803,9 @@ struct MainCameraView: View {
         cameraManager.onAudioSampleBufferForSpeech = { sampleBuffer in
             engine.appendAudioSampleBuffer(sampleBuffer)
         }
+        cameraManager.onAudioRouteSwitched = {
+            engine.handleAudioRouteChanged()
+        }
         cameraManager.onSessionInterrupted = {
             scrollingBinding.wrappedValue = false
         }

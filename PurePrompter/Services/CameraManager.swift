@@ -87,6 +87,8 @@ final class CameraManager: NSObject, ObservableObject {
     var onCameraAndMicPermissionsReady: (() -> Void)?
     /// Real-time audio CMSampleBuffer hook for offline Voice-Follow speech recognition (called on audioDataQueue)
     var onAudioSampleBufferForSpeech: ((CMSampleBuffer) -> Void)?
+    /// Called when external audio route hot-plugs or unplugs so VoiceFollowEngine can adapt to the new audio stream format
+    var onAudioRouteSwitched: (() -> Void)?
 
     private var currentSettings: CameraSettings?
     private var recordingStartTime: Date?
@@ -117,6 +119,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var hasDetectedExternalMicSignalSinceConnect: Bool = false
     private var recentExternalMicAvgDB: [Float] = []
     private var isExternalMicNoSignalOnSessionQueue: Bool = false
+    private var lastAudioRebindTime: Date = .distantPast
+    private var lastActiveAudioRouteUID: String?
 
     override init() {
         super.init()
@@ -124,6 +128,18 @@ final class CameraManager: NSObject, ObservableObject {
             self,
             selector: #selector(handleAudioRouteChange),
             name: AVAudioSession.routeChangeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleCaptureDeviceHotPlug),
+            name: AVCaptureDevice.wasConnectedNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleCaptureDeviceHotPlug),
+            name: AVCaptureDevice.wasDisconnectedNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -296,6 +312,7 @@ final class CameraManager: NSObject, ObservableObject {
                 // Re-attach microphone input if user enabled audio permission after initial startup
                 self.ensureAudioInputAttachedIfAuthorized()
             }
+            self.selectPreferredExternalMicIfAvailable()
 
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -450,6 +467,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             // Re-attach audio input if user enabled Microphone in iOS Settings while in background
             self.ensureAudioInputAttachedIfAuthorized()
+            self.selectPreferredExternalMicIfAvailable()
 
             let wasRunning = self.session.isRunning
             if !wasRunning {
@@ -595,7 +613,108 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     @objc private func handleAudioRouteChange(_ notification: Notification) {
-        refreshAudioRouteInfo()
+        let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+        let reason = reasonValue.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) ?? .unknown
+
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .unknown:
+            handleExternalAudioHotPlugOnSessionQueue()
+        default:
+            refreshAudioRouteInfo()
+        }
+    }
+
+    @objc private func handleCaptureDeviceHotPlug(_ notification: Notification) {
+        guard let device = notification.object as? AVCaptureDevice, device.hasMediaType(.audio) else { return }
+        handleExternalAudioHotPlugOnSessionQueue()
+    }
+
+    /// Selects external USB-C / wired mic (e.g. DJI Mic RX) as preferred input whenever available,
+    /// or clears preferredInput when unplugged so built-in mic resumes cleanly.
+    private func selectPreferredExternalMicIfAvailable() {
+        let audioSession = AVAudioSession.sharedInstance()
+        let inputs = audioSession.availableInputs ?? []
+        let preferredExternal =
+            inputs.first(where: { $0.portType == .usbAudio }) ??
+            inputs.first(where: { $0.portType == .headsetMic || $0.portType == .lineIn })
+
+        if audioSession.preferredInput?.uid != preferredExternal?.uid {
+            do {
+                try audioSession.setPreferredInput(preferredExternal)
+                logger.info("Updated preferred audio input to: \(preferredExternal?.portName ?? "Built-in Mic")")
+            } catch {
+                logger.error("Failed setting preferred audio input: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Handles hot-plugging or unplugging an external USB-C mic (like DJI Mic RX) after the app is already open.
+    /// Automatically switches AVAudioSession preferred input, re-binds AVCaptureSession audioInput when not recording,
+    /// refreshes HUD badge, and notifies VoiceFollowEngine to adapt to the new audio stream format.
+    private func handleExternalAudioHotPlugOnSessionQueue() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.selectPreferredExternalMicIfAvailable()
+
+            let currentUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+            let now = Date()
+            let shouldRebind = self.isConfigured
+                && !self.isRecordingOnSessionQueue
+                && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                && (self.lastActiveAudioRouteUID != currentUID || now.timeIntervalSince(self.lastAudioRebindTime) > 0.6)
+
+            if shouldRebind {
+                self.lastAudioRebindTime = now
+                self.lastActiveAudioRouteUID = currentUID
+                self.rebindAudioInputOnSessionQueue()
+            }
+
+            self.refreshAudioRouteInfo()
+            DispatchQueue.main.async {
+                self.onAudioRouteSwitched?()
+            }
+
+            // USB-C audio routes on iOS can take 150~300ms to finish settling; do one clean follow-up check
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                self.selectPreferredExternalMicIfAvailable()
+                let settledUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+                if settledUID != self.lastActiveAudioRouteUID,
+                   self.isConfigured,
+                   !self.isRecordingOnSessionQueue,
+                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                    self.lastActiveAudioRouteUID = settledUID
+                    self.rebindAudioInputOnSessionQueue()
+                }
+                self.refreshAudioRouteInfo()
+                DispatchQueue.main.async {
+                    self.onAudioRouteSwitched?()
+                }
+            }
+        }
+    }
+
+    /// Must be called on sessionQueue while NOT recording. Re-binds audio input so AVCaptureAudioDataOutput
+    /// switches cleanly to a hot-plugged USB-C mic (e.g. DJI Mic) or back to the iPhone built-in mic.
+    private func rebindAudioInputOnSessionQueue() {
+        guard let audioDevice = AVCaptureDevice.default(for: .audio) else { return }
+        do {
+            let newAudioInput = try AVCaptureDeviceInput(device: audioDevice)
+            session.beginConfiguration()
+            if let existing = audioInput, session.inputs.contains(existing) {
+                session.removeInput(existing)
+            }
+            if session.canAddInput(newAudioInput) {
+                session.addInput(newAudioInput)
+                self.audioInput = newAudioInput
+                logger.info("Rebound capture audio input after hot-plug: \(audioDevice.localizedName)")
+            } else if let existing = audioInput, session.canAddInput(existing) {
+                session.addInput(existing)
+            }
+            session.commitConfiguration()
+        } catch {
+            logger.error("Failed rebinding audio input on hot-plug: \(error.localizedDescription)")
+        }
     }
 
     @objc private func handleSessionRuntimeError(_ notification: Notification) {
