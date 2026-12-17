@@ -3353,7 +3353,7 @@ final class CameraManager: NSObject, ObservableObject {
         // Strictly remove mutually exclusive keys before setting AVEncoderBitRateKey (prevents NSInvalidArgumentException!)
         recAudio.removeValue(forKey: AVEncoderBitRatePerChannelKey)
         recAudio.removeValue(forKey: AVEncoderBitRateStrategyKey)
-        recAudio.removeValue(forKey: AVEncoderQualityForVBRKey)
+        recAudio.removeValue(forKey: AVEncoderAudioQualityForVBRKey)
         recAudio[AVEncoderBitRateKey] = adaptiveAudioBitrate(sampleRate: sr, channels: ch)
         return recAudio
     }
