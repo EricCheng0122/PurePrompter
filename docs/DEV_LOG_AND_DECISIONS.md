@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v1.5.2）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.0.0）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -7,7 +7,7 @@
 ## 一、前期硬件与环境调研结论
 
 1. **主板接口核实**：微星 `X470 Gaming Plus` 后置共 8 个 Type-A（无原生 Type-C）：2 个 USB 2.0（黑）、4 个 USB 3.1 Gen 1（5Gbps，红，分别贴着 HDMI 与 LAN 网口）、**2 个 USB 3.1 Gen 2（10Gbps，红，夹在 LAN 网口与音频/光纤口之间的独立一对红口）**，可跑满 iPhone 17 Pro Max 的 10Gbps USB 3 速度。
-2. **黑苹果评估**：本机黑苹果为 macOS 14.8.9（Sonoma），且 macOS 26 Tahoe / Xcode 26 是 x86_64 终点；iPhone 17 Pro Max 运行 **iOS 27.2**（需要 Xcode 27 / Apple Silicon 才能本地调试）。因此采用 **Windows 本地开发 + GitHub Actions `macos-26` 云端编译（Deployment Target iOS 17.0）+ Sideloadly 签名安装** 方案，无需购买 Mac。
+2. **黑苹果评估**：本机黑苹果为 macOS 14.8.9（Sonoma），且 macOS 26 Tahoe / Xcode 26 是 x86_64 终点；iPhone 17 Pro Max 运行 **iOS 27.2**（需要更高版本 Xcode / Apple Silicon 才能本地调试）。因此采用 **Windows 本地开发 + GitHub Actions `macos-15`（Xcode 16.4 / iOS SDK 18.5，Deployment Target iOS 17.0）云端编译 + SideStore / Sideloadly 签名安装** 方案，无需购买 Mac。
 3. **本机已配置工具**：
    - `Git` + `GitHub CLI (gh)`（命令行推送需注意 Windows 系统代理，例如 `HTTP_PROXY` / `HTTPS_PROXY`）；
    - Python `pymobiledevice3`（可通过 USB 直连 iPhone 17 Pro Max 拉取 `.ips` 崩溃日志、查安装信息、抓实时 `syslog` / `tccd` 日志）；
@@ -41,25 +41,26 @@
 | **v1.5.0** | CI自增 | **拍摄界面与交互体验全面升级**：① 新增 `CameraLevelMotionManager` + `CameraLevelHUDView` 独立双轴电子水平仪（基于 3D 重力矢量零万向节死锁、120Hz 待机 / 30Hz 录影、EMA alpha=0.20、±0.4° 磁吸 / ±1.2° 迟滞防连震、±18° 智能淡出、>75° 自动切双十字俯仰拍准星、待机 `.rigid(0.45)` 轻震、录制中 100% 禁震并淡化为 0.28 幽灵参考态，与 `MainCameraView` 零重绘隔离）；② 重构 `topStatusBar` 为「画质·快门」与「色温」两个独立可点击直达 Tab 的紧凑胶囊防拥挤，并在录制计时旁展示按当前真实码率估算的预计可录时长；③ 底部 `CameraSettingsSheet` 减负为纯高频实时调参，顶部新增齿轮按钮打开独立 `PreferencesSheet` 集中收纳 6 项低频偏好开关（所有 `UserDefaults` Key 100% 保持兼容）。 |
 | **v1.5.1** | CI自增 | **修复水平仪无震动**：在 `AVAudioSession` 显式开启 `setAllowHapticsAndSystemSoundsDuringRecording(true)` 解锁待机触觉反馈，并将 `.rigid` 强度调至 `0.78`、磁吸容差调至 `±0.8°`（滞回 `±1.8°`），录制中仍 100% 禁震。 |
 | **v1.5.2** | CI自增 | **全代码专项修复（1080P60 -17691 + 语音跟读安全区 + 水平仪避让）**：① 定位 `1080P 60` 报 `-11800/-17691` 为 `recommendedVideoSettingsForAssetWriter` 返回 H.264 字典（含 `AVVideoH264EntropyModeKey`）混入 HEVC 所致，改用 `recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)` + 显式剥离 H.264 字段，并增加自动回退苹果原生 HEVC 保底开录与 `writer.status == .writing` 防崩守卫；② 语音跟读黄色阅读基准线下移至第 2 行（第 1 行常驻保留刚读完台词当安全区），前瞻窗口收紧至 `+18` 字且跨度 >6 字强求 ≥4 字高置信命中，彻底杜绝当前行未读完就消失；③ 前置开提词框时电子水平仪自动下移避让 `语速/字号` 胶囊，切后置回屏幕正中。 |
+| **v2.0.0** | 28 | **架构全面重构 + 片场工作流闭环 + 全部 P0 硬伤根治**：① **Windows 三路批量进稿与备份**：新增 `CFBundleDocumentTypes` + `PurePrompterApp.onOpenURL` + `ScriptImportBus`（兼容微信/企微「用原感提词打开」`{MMDD}提词导入.json`、备份 JSON 与多条 `.txt`）、剪贴板智能拆条、以及纯原生 `Network.framework` 局域网网页传稿/全库 JSON 备份（`LocalTransferServer`）；废除硬编码 4 产品分类，升级动态产品线、拍摄场次、`#01` 顺序拖拽、`isDone` 标记、净字数/时长估算与 `Codable` 容错迁移（`importFromTextInternal(allowJSONRetry:)` 阻断互递归）；② **离线语音跟读 v2 + 视线窄列 + 录制纯净态**：新增纯 Foundation `ScriptTextParser` 单一坐标系消除 UTF-16 漂移，行首角色名与括号动作/景别弱化显示并剔除出语音匹配；`VoiceFollowEngine` 升级词组级多音字注音（修 `红参/阿胶`）、数字双向展开（`99↔九十九`）、`n/l`/`f/h`/`r/l` 模糊音、增量尾窗分词、气口静音 48s 无感续租、NG 原地重念宽窗自动回弹、已读渐暗（45%）与异常退避；新增 55%–100% 视线窄列宽调节、录制纯净态（2pt 红框 Tally + 大号 REC + 1 米外可读 L/R 电平）与 `PrompterRuntimeState` 统一暂停控制；③ **相机/音频/回看 P0 根治与专业增强**：全量监听 `AVAudioSession`/`AVCaptureSession` 中断与运行错误及时安全收尾 Writer，落盘迁至 `Application Support/PendingRecordings/` 启动抢救断片，取消后台 2s 硬截断改为相册真正入库后释放并即删暂存原片；动态 `AudioBufferList` + `Accelerate/vDSP` 正确解析 DJI Mic 非交错双声道输出 L/R 独立电平与 Peak Hold；默认禁蓝牙 HFP 静默抢麦；**录制期 100% 禁震**；回看页（`LastClipPlayerView`）暂停相机降温并**强制切手机扬声器外放**（解决大疆 USB-C 接收器回放静音）+ 高热区逐帧精准拖动进度条 + 「删并重拍/保留再拍/过稿下一条」；新增 4K 25fps（1/50s）、三档码率、后置三档防抖、动态物理长焦倍率、默认锁竖屏方向（动态 `RotationCoordinator` 零硬编码 90°）、50Hz 等比换算 ISO 防爆白、长按 AF/AE 锁 + 上下滑调 EV + 双指捏合变焦、三分网格与抖音/小红书安全区；`CameraHardwareSyncCoordinator` 解耦抽屉副作用，`RecordingStatusModel` 与 `LevelHUDModel`（60Hz 死区去重）彻底消灭主屏 1Hz 与手持 20–60Hz 重绘。 |
 
 ---
 
-## 三、后续开发必须牢记的 7 条真机铁律（防踩坑）
+## 三、后续开发必须牢记的 10 条真机铁律（防踩坑）
 
 1. **禁止同时添加 `AVCaptureMovieFileOutput` 和 `AVCaptureAudioDataOutput`**：v1.3.0 起已全面升级为 `AVCaptureVideoDataOutput` + `AVCaptureAudioDataOutput` + `AVAssetWriter` 纯数据流管线（同时支撑 4K 60fps SDR 录影、PCM 实时电平、大疆麦无波动检测与离线语音跟随），切勿再混挂 `AVCaptureMovieFileOutput`。
 2. **禁止并发请求多个系统权限（防 TCC 死锁）**：必须严格按 **「相机 → 麦克风 → 相册（仅 `status == .notDetermined` 时串行触发）」** 顺序请求，**语音识别权限仅在用户主动点击「语音跟读」时按需请求**，绝不可在 `onAppear` 中并发发起多个权限请求。
-3. **禁止写死 `videoRotationAngle = 90`**：必须通过 `AVCaptureDevice.RotationCoordinator` 动态读取 `videoRotationAngleForHorizonLevelPreview` 与 `videoRotationAngleForHorizonLevelCapture`，否则 iPhone 17 Pro Max 前置 18MP 方形传感器会横转 90°。
-4. **拖动色温/亮度滑块时禁止调用 `session.beginConfiguration()`**：必须走 `applyWhiteBalanceLive` / `applyExposureLive` 直接 `device.lockForConfiguration()`，否则实时预览会卡顿黑闪。
+3. **禁止写死 `videoRotationAngle = 90`**：必须通过 `AVCaptureDevice.RotationCoordinator` 动态读取 `videoRotationAngleForHorizonLevelPreview` 与 `videoRotationAngleForHorizonLevelCapture`（锁竖屏方向时同样动态锁定竖屏基准角），否则 iPhone 17 Pro Max 前置 18MP 方形传感器会横转 90°。
+4. **拖动色温/亮度滑块时禁止调用 `session.beginConfiguration()`**：必须走 `applyWhiteBalanceLive` / `applyExposureLive` / `applyExposureBiasLive` 直接 `device.lockForConfiguration()`，否则实时预览会卡顿黑闪。
 5. **白平衡增益必须严格 Clamp 到 `[1.0, maxWhiteBalanceGain - 0.01]`**：否则极端色温下 `setWhiteBalanceModeLocked` 会抛出 `NSInvalidArgumentException` 闪退。
-6. **后置摄像头强制关闭镜像**：`RotationCoordinator` 设置预览镜像时必须按 `device.position == .front` 判断；`configureMovieConnection` 同理，后置成片永远 `isVideoMirrored = false`。
-7. **高频 UI 状态（电平条 / 语音跟读 / 计时）必须与 `CameraManager` 主对象隔离**：音频电平隔离在 `AudioMeterModel`，语音跟读状态隔离在 `VoiceFollowState`，严禁把 10Hz+ 高频 `@Published` 放回主 `CameraManager` 或让 `MainCameraView` 直接订阅，避免录制 4K 60fps 时触发整个拍摄页面反复 diff 重绘。
-8. **外接 USB-C 麦与蓝牙耳机 HFP 音频会话铁律**：使用 `AVCaptureAudioDataOutput` 时必须设置 `session.usesApplicationAudioSession = true` 与 `session.automaticallyConfiguresApplicationAudioSession = false`，显式配置 `.playAndRecord` + `[.allowBluetooth, .defaultToSpeaker]` 才能在 `availableInputs` 中同时枚举 USB-C 大疆麦与蓝牙耳机并稳定生效 `setPreferredInput`；同时 `AVAssetWriter` 的 AAC 码率必须按采样率自适应（16kHz 蓝牙 HFP 用 64kbps，48kHz 大疆麦用 192kbps），否则 16kHz 蓝牙录影会初始化失败。
+6. **后置摄像头强制关闭镜像**：`RotationCoordinator` 设置预览镜像时必须按 `device.position == .front` 判断；后置成片永远 `isVideoMirrored = false`。
+7. **高频 UI 状态（电平条 / 语音跟读 / 录制计时 / 水平仪）必须与 `CameraManager` 和 `MainCameraView` 彻底隔离**：音频电平隔离在 `AudioMeterModel`，录制计时/余量/电量/温控隔离在 `RecordingStatusModel`，语音跟读隔离在 `VoiceFollowState`，水平仪隔离在 `LevelHUDModel`（`CameraLevelMotionManager` 自身不挂 `@Published`，仅子模型驱动 `CameraLevelHUDView`），严禁把高频 `@Published` 放回主管理器或让 `MainCameraView` 直接订阅。
+8. **外接 USB-C 麦、非交错双声道、回看外放与录制禁震铁律**：使用 `AVCaptureAudioDataOutput` 时必须设置 `session.usesApplicationAudioSession = true` 与 `session.automaticallyConfiguresApplicationAudioSession = false`，显式配置 `.playAndRecord` + `[.allowBluetooth, .defaultToSpeaker]` 并按采样率自适应 AAC 码率；电平解析必须用动态 `AudioBufferList` 支持非交错双声道（如 DJI Mic 双 TX 分轨）；Auto 路由默认不静默抢切蓝牙 HFP；进入回看页必须暂停相机并切扬声器外放解决 USB-C 接收器抢占输出导致静音；待机震动须开 `setAllowHapticsAndSystemSoundsDuringRecording(true)`，但**录制中严禁触发任何震动马达反馈**（防止震动 OIS 镜头并污染收音）。
+9. **严禁开录前滞留硬件 `CVPixelBuffer`**：必须保持 `alwaysDiscardsLateVideoFrames = true` 且待机期间零 `writerQueue` 派发，防止缓冲池枯竭导致起录延迟 5 秒。
+10. **HEVC 编码与安全兜底铁律**：`AVAssetWriter` 视频参数须基于 `recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)` 并显式剥离 `AVVideoH264EntropyModeKey` / `AVVideoProfileLevelKey`；多档兜底写 2 声道 AAC 时必须补齐 `AVChannelLayoutKey`（`kAudioChannelLayoutTag_Stereo` / `Mono`），彻底杜绝 `-11822` / `-17691` 拒编。
 
 ---
 
-## 四、暂缓项与后续演进备忘（供后续迭代参考）
+## 四、后续演进备忘（供后续迭代参考）
 
-1. 跨线程共享状态全面快照重构（`CameraManager.currentSettings` 等值类型化改造）：`SWIFT_VERSION 5.0` 下暂不大改，后续视需要再排期。
-2. 待机降帧省电、录制计时 UI 进一步隔离优化：待真机长时间连续录影实测发热后再评估。
-3. 外接麦热插拔底层音频流是否真实切换：需带大疆 Mic 真机插拔实录对比音质后再决定是否改动 `handleAudioRouteChange`。
-4. 后续体验增强备忘：`LastClipPlayerView` 回看时暂停相机采集并切扬声器外放、iOS 17.2+ `AVCaptureEventInteraction` 蓝牙/音量键快门、脚本产品分类自定义。
+1. 本机 GitHub CLI 补充 `workflow` 权限（`gh auth refresh -s workflow`）后，可将本地已写好的全自动发布版 `.github/workflows/build-ipa.yml`（推 `v*` tag 自动发 Release + 算字节数回写 `docs/apps.json`）提交推送至 `main`。
+2. 持续真机验证：4K 25fps + 1/50s 室内灯光实拍、大疆 Mic 双 TX 分轨 L/R 电平与插接收器回看外放、离线语音跟读 v2 的 NG 原地回弹与长段气口续租稳定性。

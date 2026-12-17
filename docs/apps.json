@@ -11,12 +11,21 @@
       "name": "原感提词",
       "bundleIdentifier": "com.pureprompter.camera",
       "developerName": "EricCheng0122",
-      "subtitle": "原生 4K60 高码率 SDR 提词相机 · 离线语音跟读 · 双轴水平仪",
-      "localizedDescription": "专为信息流口播与产品实拍打造的原生高清提词相机：4K 60fps 88Mbps / 1080P 60fps 35Mbps 纯 IPPP 高码率直出、离线中文语音跟读、大疆麦无波动强提醒、USB/蓝牙多麦自由切换、专业双轴电子水平仪。",
+      "subtitle": "原生 4K60 高码率 SDR 提词相机 · 离线语音跟读 v2 · 局域网传稿 · 双声道电平",
+      "localizedDescription": "专为信息流口播与产品实拍打造的原生高清提词相机：支持 4K 25/30/50/60fps 与三档码率纯 IPPP HEVC 直出、Windows 三路批量进稿与局域网网页传稿/备份、防丢跟离线中文语音跟读 v2（NG 回弹 + 已读渐暗）、L/R 双声道大疆麦电平与无波动提醒、长按 AF/AE 锁、抖音/小红书安全区与双轴水平仪。",
       "iconURL": "https://raw.githubusercontent.com/EricCheng0122/PurePrompter/main/PurePrompter/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#FFD60A",
       "category": "photo-video",
       "versions": [
+        {
+          "version": "2.0.0",
+          "buildVersion": "28",
+          "date": "2026-12-17T19:40:00+08:00",
+          "localizedDescription": "v2.0.0 全面跃升版：\n1. 打通 Windows 三路进稿（微信/企微「用原感提词打开」、剪贴板智能拆条、局域网网页拖入传稿与全库备份），支持 shoot-prep 筹备 JSON、动态产品线、#01 顺序拖拽与一键切下一条；\n2. 离线语音跟读 v2：动作括号/角色名自动弱化并剔除匹配、词组多音字（红参/阿胶）、数字双向展开、气口静音续租、NG 原地重念自动回弹、已读渐暗；\n3. 视线窄列调节（55%-100%）+ 录制纯净态（2pt 红框 Tally + 大号 REC + 放大版 L/R 双声道电平）+ 回看自动停相机强制扬声器外放与高热区精准拖动进度条；\n4. 新增 4K 25fps、三档码率、后置三档防抖、长按 AF/AE 锁、上下滑调 EV、捏合变焦、三分网格与抖音/小红书安全区；\n5. 根治全部 P0 稳定性硬伤：来电/中断安全落盘、崩溃断片启动抢救、大疆双 TX 非交错双声道电平修复、默认禁蓝牙 HFP 静默抢麦、录制期 100% 禁震、50Hz 等比换算 ISO 防爆白与全屏零高频重绘。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.0.0/PurePrompter.ipa",
+          "size": 1195405,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.5.1",
           "buildVersion": "26",
@@ -40,6 +49,7 @@
         "entitlements": [],
         "privacy": {
           "NSCameraUsageDescription": "原感提词需要访问摄像头，以原生 4K 60fps SDR 画质录制口播视频。",
+          "NSLocalNetworkUsageDescription": "原感提词需要访问局域网，用于同一 Wi-Fi 下通过电脑浏览器传输提词脚本和备份口播库。",
           "NSMicrophoneUsageDescription": "原感提词需要访问麦克风（含大疆麦与蓝牙耳机）进行录制与实时音量电平监测。",
           "NSPhotoLibraryAddUsageDescription": "原感提词需要将录制的原画视频直接保存到系统相册。",
           "NSPhotoLibraryUsageDescription": "原感提词需要访问系统相册，以支持录完即存、快捷回看及一键删除刚拍废片。",

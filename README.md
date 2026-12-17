@@ -4,7 +4,7 @@
 
 > 换电脑继续开发或查看完整历史决策，请直接阅读：
 > - 产品背景与完整需求：[docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md)
-> - v1.0.0 → v1.5.2 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
+> - v1.0.0 → v2.0.0 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
 ### 换电脑 / 新对话继续开发：一键接力提示词（点右上角直接复制）
@@ -12,7 +12,7 @@
 ```text
 请继续迭代我的 iOS 项目「原感提词（PurePrompter）」，GitHub 仓库地址：https://github.com/EricCheng0122/PurePrompter
 1. 如果当前工作区还没有仓库代码，请先帮我 git clone 到当前目录；
-2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 7 条真机排坑铁律；
+2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 10 条真机排坑铁律；
 3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub main 触发云端编译 → 等编译通过后下载最新 PurePrompter.ipa 到本地 builds/ 目录供我安装测试 → 同步发布对应版本 GitHub Release（将 PurePrompter.ipa 上传到 Assets）并更新 docs/apps.json（SideStore 订阅源）。
 
 本次需要迭代的新需求如下：
@@ -20,32 +20,26 @@
 
 ---
 
-## 核心特性（v1.5.2）
+## 核心特性（v2.0.0）
 
-1. **前后置高码率原生 4K / 1080P 60fps SDR 直出（零美颜、零 B 帧闪烁）**
-   - 直接调用苹果底层硬件编码管线（HEVC Main Profile，关闭 B 帧重排输出纯 `IPPP...`，GOP = 帧率，锁定 `420v` 8-bit Video Range + Rec.709 色彩属性），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰），支持 **4K 60fps（88 Mbps）/ 4K 50fps（73 Mbps）/ 4K 30fps（44 Mbps）/ 1080P 60fps（35 Mbps 高码率）**，为后期调色裁剪留足空间。
-   - **原生最宽视角 FOV**：格式筛选优先最宽 `videoFieldOfView`，前置防抖默认关闭还原零裁切最宽自拍视角（可在「参数 → 光与画质」按需开启标准防抖）。
-   - **原生独立多镜头切换**：底部悬浮胶囊 `[ 前置 | 0.5x · 1x · 2x · 4x ]` 直调对应物理镜头（前置 18MP / 后置 0.5x 超广角 / 1x 48MP 主摄 / 2x 无损中焦 / 4x 独立长焦），自动记忆默认镜头，切换失败自动回滚并恢复曝光控制。
-   - 前置预览镜像、成片默认自动翻正（手拿产品包装文字为正向，可在设置切换）；后置预览与成片始终正向无镜像。
-   - **点按持续追焦**：点按人脸/产品优先进入 `.continuousAutoFocus` 持续追焦（不支持点位连续对焦的机型 3 秒后自动恢复），避免移动或举产品虚焦。
-2. **录制自动锁色防呼吸 + 专业悬浮实时调参栏**
-   - **录制期自动锁定白平衡与曝光**：遵循「录制时自动锁曝光与色温」开关，开录瞬间锁死当下白平衡与 ISO（顶部提示 `录锁`），杜绝举产品瓶身或走动时偏色与曝光呼吸；停录自动恢复待机平滑测光。
-   - **固定色温**：支持「自动 / 一键锁当前色温（硬件精准增益防回环跳色）/ 手动 K 值（3000K~7500K + 快捷预设 + 色调微调）」。
-   - **50Hz 室内灯光防闪烁**：锁定 **1/100s**（30fps 下为 1/50s）抗频闪快门 + 抗呼吸 EMA 滞回平滑自动 ISO（50Hz 下拖动 EV 滑块平滑跟手不重启回路；锁 ISO 时自动禁用 EV 滑块防误触）。
-   - 调节画面参数时自动隐藏提词框，留出 65%+ 完整人像实时预览，关闭面板后原提词滚动位置完好保留。
-3. **多麦拾音自由切换 + 大疆麦无波动强提醒 + 独立低开销电平条**
-   - **右上角二级「选择拾音设备」面板**：显式接管 `AVAudioSession`（支持 `.allowBluetooth`），点击右上角电平胶囊即可在 **USB-C 大疆麦（绿标）**、**蓝牙耳机麦（如华为 FreeClip 2，青标）**、**iPhone 机内麦** 之间一键手动切换或设为「自动优先切换（USB 麦 > 蓝牙耳机 > 机内麦）」，面板内自带实时试音电平条；录影按采样率自适应 AAC 码率（兼容 16kHz 蓝牙 HFP 与 48kHz 大疆麦）。
-   - **大疆麦仅连接收器 / 无电平波动强提醒**：检测到外接麦已连接但电平持续无有效波动（发射器未开机、留在充电仓、误触静音或演员未佩戴）时，实时触发**顶部红色脉冲强提醒横幅 + 震动反馈 + 右上角红标「无波动」**，并在点按录制键时弹出强拦截确认窗（防误录整段无声素材，可在「参数 → 光与画质」开关）。
-   - **防录无声素材**：开录前自动校验麦克风权限与活跃音频链路，异常时弹窗明确警告「当前没有声音，录出来是无声视频」；后补授权麦克风回 App 自动补挂音频输入。
-4. **离线中文语音跟随 + 精细匀速双模式提词器**
-   - **离线中文「语音跟读」**：底层升级为 `AVCaptureVideoDataOutput` + `AVCaptureAudioDataOutput` + `AVAssetWriter` 原生管线（仍保 4K 60fps SDR HEVC 直出 + 10 秒分片保片），直接把大疆麦/蓝牙麦清晰干声同步喂给苹果端侧离线语音识别；配合**脚本专有词库偏置（`contextualStrings`）**、**拼音平翘舌/前后鼻音模糊滑动窗口匹配**与 **48 秒无缝续接**，跟随演员语速丝滑滚动，支持随时手动拖滑重定位或一键切回「匀速」滚动。
-   - 提词框紧贴顶部前置镜头下方减少眼神飘移；切后置或调参隐藏时自动暂停滚动并保留当前滚动位置；`CADisplayLink` 限帧 60Hz 降耗并在卸载时安全销毁防泄漏。
-   - 提词框下方对称双胶囊：**`语速 − 3.5x +`**（±0.1 档）与 **`字号 − 28 +`**（±2pt），录制中也可实时调节；手指直接在文字区上下拖滑定位。
-   - 无 3-2-1 倒计时，点红键立刻切中间态防连点开录，默认保持当前提词位置不回顶（适配分段拍短句跳切）。
-   - 内置按产品分类的「口播脚本」，支持剪贴板一键粘贴新建、首段前 3 秒钩子暖黄色高亮；JSON 损坏自动备份为 `.bak` 保护数据，写入失败可见提示。
-5. **生产级防丢片保障 + 拍完直存相册与清爽回看**
-   - **多重保片**：10 秒分片 MP4 写入防异常退出丢片、来电/切后台中断完整成片照常自动入相册、切后台录制先收尾保存再停会话、回前台/中断结束完整恢复预览与色温曝光、开录前校验磁盘空间（<1GB 预警 / <500MB 拦截 + 500MB 保底阈值）。
-   - 停录异步后台解码 4K 缩略图不卡顿，保存失败保留临时文件支持原地「重试保存」（清理保护 24 小时内临时素材）；大号「已存相册 · 回看」页采用三段式排版，播放进度条与底部操作按钮完全分离不遮挡；「删刚拍废片」精准识别相册「有限访问」受限态并引导开启完全访问。
+1. **前后置多帧率多码率原生 4K / 1080P SDR 直出（零美颜、零 B 帧闪烁）**
+   - 直接调用苹果底层硬件编码管线（HEVC Main Profile，关闭 B 帧重排输出纯 `IPPP...`，GOP = 帧率，锁定 `420v` 8-bit Video Range + Rec.709 色彩属性），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰）；支持 **4K 60 / 50 / 30 / 25fps 与 1080P 60fps**（其中 4K 25fps + 1/50s 原生契合国内 50Hz 灯光），并提供 **标准（45M）/ 高清（65M）/ 电影（88M）** 三档码率自由切换。
+   - **原生最宽视角 FOV + 后置三档防抖 + 竖屏方向锁**：前置防抖默认关闭还原零裁切最宽视角，后置支持「关闭 / 标准 / 增强」三档防抖；默认基于 `RotationCoordinator` 锁定竖屏基准角防架机微倾误录成横屏。
+   - **原生独立多镜头与专业手势控光**：底部悬浮胶囊动态识别真实物理长焦倍率（如 `0.5x · 1x · 2x · 4x/5x`），支持**单击持续追焦、长按锁定 AF/AE、对焦框上下滑平滑调 EV 与后置双指捏合变焦**（仅硬件支持时显示对焦反馈）；新增三分网格与抖音/小红书安全区参考框（纯预览层，绝不录进成片）。
+2. **录制自动锁色防呼吸 + 50Hz 无闪白防闪烁 + 待机风险前置**
+   - **录制期自动锁定白平衡与曝光**：开录瞬间锁死当下白平衡与 ISO（顶部提示 `录锁`），杜绝举产品瓶身或走动时偏色与曝光呼吸；停录自动恢复待机平滑测光。
+   - **50Hz 室内灯光防闪烁**：切入 1/100s（25/30fps 下 1/50s）时按快门比值等比换算初始 ISO 消除瞬时爆白，ISO 触底触发过曝提示；待机顶栏常驻剩余可录分钟、电量、热节流预警、EV 偏移与 AE/AF 锁状态。
+   - **录制纯净态（1 米外可读）**：开录自动收起提词框下方杂项控制条，亮起 2pt 呼吸红框（Tally Border）+ 大号 REC 计时 + 放大版 L/R 双声道电平条；双轴电子水平仪与全部高频遥测状态彻底隔离，零全屏重绘。
+3. **L/R 双声道大疆麦电平 + 蓝牙防抢麦 + 录制期 100% 禁震**
+   - 动态解析单声道/交错与非交错双声道（完美适配 **DJI Mic 双 TX 分轨**），提供 L/R 独立电平与 Peak Hold 监测；Auto 路由默认 `USB 外接麦 > 机内麦`，默认禁止蓝牙 HFP 静默抢麦（避免无意降成 16kHz 电话音质，仍支持手动切换蓝牙耳机麦）。
+   - 外接麦仅连接收器 / 无电平波动时继续提供顶部脉冲提醒与开录前强拦截；**录制中严禁触发任何震动马达反馈**，彻底保护 OIS 镜头与收音纯净度。
+4. **Windows 三路批量进稿 + 离线中文语音跟读 v2 + 视线窄列提词**
+   - **三路无摩擦批量进稿 & 全库备份**：支持微信/企微/文件 App「用原感提词打开」`{MMDD}提词导入.json` / 备份 JSON / `.txt`，剪贴板一键智能拆条，以及 App 内一键启动纯原生 **局域网网页传稿 & 一键导出备份 JSON**（防 SideStore 重装丢稿）。
+   - **片场顺拍队列**：动态产品线分类（废除硬编码）、拍摄日期场次、`#01` 顺序编号、拖拽调序、已拍 OK 标记、净字数与预计口播时长估算，主屏一键切「上一条 / 下一条」。
+   - **防丢跟离线语音跟读 v2**：行首角色名（`演员：`）与括号动作/景别提示自动弱化为青灰小字并剔除出语音匹配与字数统计；升级词组级多音字注音（修 `红参/阿胶`）、数字双向展开（`99↔九十九`）、`n/l`/`f/h`/`r/l` 模糊音、增量尾窗分词、气口静音 48s 无感续租、**NG 原地重念宽窗自动回弹**与**已读渐暗（45%）**；新增 **55%–100% 视线窄列调节**紧贴前摄，统一底部暂停/继续控制权，严格保持零倒计时与分段不回顶习惯。
+5. **生产级防丢片抢救 + 回看强制扬声器外放与逐帧拖动**
+   - **多重保片与崩溃抢救**：录制落盘迁至 `Application Support/PendingRecordings/`，系统来电/中断立即安全收尾 Writer，写入失败保留已落盘 10 秒分段，启动自动扫描并一键抢救断片入相册；录制中每 5 秒巡检余量防写满，入相册真正完成后才释放后台任务并即删暂存原片（告别双倍 4K 占用）。
+   - **高效率现场回看**：进入回看页自动暂停相机降温并**强制切换手机扬声器外放**（彻底解决插大疆 USB-C 接收器回放静音）；配备高热区自定义逐帧精准拖动进度条与「删并重拍 / 保留再拍一条 / 过稿→下一条」三键闭环，取消删除绝不误退。
 
 ---
 
@@ -54,29 +48,35 @@
 ```text
 PurePrompter/
 ├── project.yml                           # XcodeGen 工程配置（iOS 17.0+, Swift 5）
-├── .github/workflows/build-ipa.yml       # GitHub Actions macos-26 云端自动打 .ipa
+├── .github/workflows/build-ipa.yml       # GitHub Actions macos-15 云端自动打 .ipa
 ├── docs/
 │   ├── PROJECT_CONTEXT.md                # 业务背景与完整需求规格
-│   ├── DEV_LOG_AND_DECISIONS.md          # v1.0.0 → v1.2.4 迭代记录与 7 条真机铁律
-│   └── CONTINUE_IN_ANTIGRAVITY.md        # 换电脑 Antigravity 一键接力指南
+│   ├── DEV_LOG_AND_DECISIONS.md          # v1.0.0 → v2.0.0 迭代记录与 10 条真机铁律
+│   ├── CONTINUE_IN_ANTIGRAVITY.md        # 换电脑 Antigravity 一键接力指南
+│   └── apps.json                         # SideStore / AltStore 一键更新订阅源
 └── PurePrompter/
-    ├── App/PurePrompterApp.swift
+    ├── App/PurePrompterApp.swift         # App 入口与 onOpenURL 外部文件导入
     ├── Models/
-    │   ├── CameraSettings.swift          # 镜头、帧率、50Hz 防闪烁、色温、提词配置持久化
-    │   └── ScriptItem.swift              # 脚本模型、首段钩子拆分与 JSON 本地存储
+    │   ├── CameraSettings.swift          # 镜头、25-60fps、三档码率、防抖、安全区、窄列提词配置与线程安全快照
+    │   ├── LiveHUDModels.swift           # 隔离态 AudioMeterModel / RecordingStatusModel / PrompterRuntimeState / PendingRecoveryClip
+    │   └── ScriptItem.swift              # 容错 Codable 脚本模型、批量导入导出与 ScriptImportBus
     ├── Services/
-    │   ├── CameraManager.swift           # 原生 AVAssetWriter 4K/1080P SDR 多镜头、RotationCoordinator、色温/快门/多麦切换与电平引擎
-    │   ├── CameraLevelMotionManager.swift # CoreMotion 双轴电子水平仪（120Hz 待机 / 30Hz 录影幽灵态、EMA 滤波、迟滞防抖与待机轻震）
-    │   ├── VoiceFollowEngine.swift       # 离线中文语音跟随（脚本词库偏置 + 拼音模糊滑动窗口匹配 + 48秒无缝续接）
-    │   └── PhotoLibraryManager.swift     # 直存系统相册、缩略图、一键删废片
+    │   ├── CameraManager.swift           # 原生 AVAssetWriter 4K/1080P SDR、L/R 双声道 vDSP 电平、中断保片与回看外放路由
+    │   ├── CameraHardwareSyncCoordinator.swift # Combine 去抖集中硬件参数同步（解耦抽屉副作用）
+    │   ├── CameraLevelMotionManager.swift # CoreMotion 双轴水平仪与隔离态 LevelHUDModel（60Hz 死区去重）
+    │   ├── ScriptTextParser.swift        # 纯 Foundation 台词清洗与单一 UTF-16 坐标系解析器
+    │   ├── VoiceFollowEngine.swift       # 离线中文语音跟随 v2（多音字/数字展开/气口续租/NG 回弹/已读渐暗）
+    │   ├── LocalTransferServer.swift     # 原生 Network.framework 局域网网页传稿与全库备份服务
+    │   └── PhotoLibraryManager.swift     # 直存系统相册、即删暂存原片与一键删废片
     ├── Views/
-    │   ├── MainCameraView.swift          # 主拍摄界面、可点击直达顶部胶囊、镜头胶囊、电平 HUD、底部控制栏
-    │   ├── CameraLevelHUDView.swift      # 独立 Canvas 双轴电子水平仪（平拍双轴 + 俯仰拍双十字准星 + 录影静默幽灵态）
-    │   ├── CameraPreviewView.swift       # AVCaptureVideoPreviewLayer 预览与点按对焦
-    │   ├── TeleprompterOverlayView.swift # CADisplayLink 丝滑滚动、全区拖滑、语音跟读、语速/字号双胶囊
-    │   ├── CameraSettingsSheet.swift     # 底部半透明实时悬浮调参面板 + 独立偏好设置 Sheet
-    │   ├── ScriptListView.swift          # 分类脚本本与一键粘贴剪贴板
-    │   └── LastClipPlayerView.swift      # 刚拍成片回看与删除页
+    │   ├── MainCameraView.swift          # 录制纯净态主界面、待机遥测、断片抢救与隔离态子视图
+    │   ├── CompositionOverlayView.swift  # 三分网格 + 抖音/小红书安全区参考框（纯预览层）
+    │   ├── CameraLevelHUDView.swift      # 独立 Canvas 双轴电子水平仪（仅订阅 LevelHUDModel）
+    │   ├── CameraPreviewView.swift       # 预览、真实反馈点按对焦、长按 AF/AE 锁、上下滑 EV 与捏合变焦
+    │   ├── TeleprompterOverlayView.swift # 视线窄列、CADisplayLink 丝滑滚动、动作弱化与已读渐暗
+    │   ├── CameraSettingsSheet.swift     # 底部半透明实时调参抽屉（含构图 Tab）+ 独立偏好设置 Sheet
+    │   ├── ScriptListView.swift          # 拍摄场次队列、拖拽调序、三路批量导入与局域网传稿入口
+    │   └── LastClipPlayerView.swift      # 停相机强制扬声器外放回看页 + 高热区逐帧精准进度条
     └── Resources/
         ├── Info.plist
         └── Assets.xcassets/
@@ -101,6 +101,7 @@ PurePrompter/
 
 | 版本 | 核心更新内容 |
 | :--- | :--- |
+| **v2.0.0** | **全面重构跃升版（Build 28）**：① **Windows 三路批量进稿与备份**：支持微信/企微/文件「用原感提词打开」筹备 JSON/TXT、剪贴板智能拆条、局域网网页拖入传稿与全库备份；废除硬编码产品线，支持 `#01` 顺序队列、拖拽调序、已拍标记与一键切下一条；② **语音跟读 v2 + 视线窄列 + 录制纯净态**：动作括号与角色名弱化显示并剔除出语音匹配/字数统计，升级多音字/数字展开/气口静音续租/NG 原地回弹/已读渐暗，新增 55%–100% 视线窄列宽调节与 2pt Tally 红框录制纯净态；③ **专业控光收音与全部 P0 稳定修复**：L/R 双声道 DJI Mic 电平表、默认禁蓝牙 HFP 静默抢麦、录制期 100% 禁震、回看停相机强制扬声器外放 + 高热区逐帧精准进度条、长按 AF/AE 锁 + 上下滑 EV + 捏合变焦、4K 25fps + 三档码率 + 后置三档防抖 + 三分网格与抖音/小红书安全区、系统中断保片与崩溃断片启动抢救、全屏零高频重绘。 |
 | **v1.5.2** | **全代码专项体检修复**：① 彻底修复 `1080P 60` 报 `-11800/-17691`（改用 `recommendedVideoSettings(forVideoCodecType: .hevc, ...)` 并剥离 H.264 专用字段，增加自动原生 HEVC 保底降级与 `writer.status` 异常防崩保护）；② 语音跟读黄色阅读基准线下移至第 2 行（第 1 行常驻保留刚读完的台词做 1 行安全区）+ 收紧防重复词误跳窗口（`+18` 字、大跨度需 ≥4 字高置信命中），彻底杜绝当前行未读完就消失；③ 前置开启提词框时电子水平仪自动下移避让 `语速/字号` 胶囊，切后置自动回屏幕正中。 |
 | **v1.5.1** | **修复电子水平仪（及待机震动）无震动问题**：`AVAudioSession` 在 `.playAndRecord` 录音会话激活时默认静音全部 Taptic Engine 触觉反馈，现显式开启 `setAllowHapticsAndSystemSoundsDuringRecording(true)` 解锁待机震动；同时将水平仪 `.rigid` 震动强度调至 `0.78`、磁吸容差放宽至 `±0.8°`（滞回 `±1.8°`）更跟手，录制中仍 100% 禁震。 |
 | **v1.5.0** | **专业双轴电子水平仪 + 顶部直达胶囊 + 参数抽屉分层减负**：① 新增基于 `CoreMotion` 与独立 `Canvas` 的专业双轴电子水平仪（重力矢量无万向节死锁、EMA 低通滤波、±0.4° 磁吸归零 / ±1.2° 滞回防连震、±18° 斜构图自动淡出、>75° 自动切换俯仰拍双十字准星、待机 `.rigid` 机械卡扣轻震、录制中完全静默并淡化为 0.28 幽灵参考态且降频省电，严守零主界面重绘铁律）；② 顶部状态栏拆分为「画质·快门」与「色温」两个独立胶囊，点击直达对应参数 Tab 防拥挤截断，录制计时胶囊旁新增基于真实码率的预计可录时长；③ 底部悬浮抽屉精简为纯高频实时调参，6 项低频偏好开关统一收进抽屉右上角齿轮入口的独立「偏好设置」Sheet。 |
@@ -118,4 +119,4 @@ PurePrompter/
 | **v1.1.0** | 新增原生后置多镜头切换（`前置 | 0.5x · 1x · 2x · 4x`）并自动记忆默认镜头，切后置自动收起提词框。 |
 | **v1.0.0 ~ v1.0.6** | 首版 4K 60fps SDR 原生采集、50Hz 防闪烁、固定色温、大疆麦电平条、iOS 17+ `RotationCoordinator` 竖屏适配、语速/字号对称双胶囊与底部悬浮实时调参栏。 |
 
-> 完整排坑记录与 7 条真机铁律见 [docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)。
+> 完整排坑记录与 10 条真机铁律见 [docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)。
