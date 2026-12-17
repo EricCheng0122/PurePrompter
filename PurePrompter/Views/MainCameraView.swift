@@ -61,11 +61,14 @@ struct MainCameraView: View {
             .ignoresSafeArea()
 
             // 1.5 Isolated Pro Dual-Axis Electronic Spirit Level HUD (120fps Canvas, zero MainCameraView redraws!)
+            // Shifts cleanly below teleprompter controls in front mode; returns to exact screen center in rear mode.
             CameraLevelHUDView(
                 motion: levelMotionManager,
                 isRecording: isRecordEngaged,
                 isEnabled: settings.showSpiritLevel && cameraManager.isSessionRunning
             )
+            .offset(y: isPrompterVisible ? min(175, CGFloat(settings.prompterHeight) * 0.45 + 48) : 0)
+            .animation(.easeInOut(duration: 0.22), value: isPrompterVisible)
             .ignoresSafeArea()
 
             // 2. Main Overlay Stack

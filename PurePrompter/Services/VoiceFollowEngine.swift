@@ -285,8 +285,8 @@ final class VoiceFollowEngine {
         let tail = Array(heardTokens.suffix(tailLen))
 
         let searchStart = max(0, currentTokenIndex - 3)
-        // Limit forward search to ~28 chars (~1.5-2 lines) to prevent accidental jumps on repeated words below
-        let searchEnd = min(scriptTokens.count - 1, currentTokenIndex + 28)
+        // Tight +18 char lookahead (~1.2 lines) prevents repeated words 2 lines below (e.g. "给孩子") from hijacking cursor
+        let searchEnd = min(scriptTokens.count - 1, currentTokenIndex + 18)
         guard searchStart <= searchEnd else { return }
 
         var bestEndIndex: Int?
@@ -302,18 +302,18 @@ final class VoiceFollowEngine {
             )
             guard matchResult.matchedCount >= 2 else { continue }
             let delta = candidateEnd - currentTokenIndex
-            // Require a stronger multi-word match when jumping >8 chars ahead (prevents premature next-line scroll)
-            if delta > 8 && matchResult.matchedCount < 3 { continue }
+            // Require a strong 4-char match for any forward jump >6 chars (blocks repeated 2-3 char phrases!)
+            if delta > 6 && matchResult.matchedCount < 4 { continue }
             let ratio = matchResult.weightedHits / Double(tail.count)
-            let minRequiredRatio = delta > 8 ? 0.60 : (tail.count <= 3 ? 0.62 : 0.48)
-            guard ratio >= minRequiredRatio || matchResult.matchedCount >= 4 else { continue }
+            let minRequiredRatio = delta > 6 ? 0.68 : (tail.count <= 3 ? 0.62 : 0.50)
+            guard ratio >= minRequiredRatio || (delta <= 6 && matchResult.matchedCount >= 4) else { continue }
 
-            // Gentle distance bias prefers natural forward progression over distant repeated words
+            // Stronger forward distance bias prefers continuous reading over jumping ahead
             let distancePenalty: Double
             if delta < 0 {
-                distancePenalty = Double(-delta) * 0.14
+                distancePenalty = Double(-delta) * 0.16
             } else {
-                distancePenalty = Double(delta) * 0.025
+                distancePenalty = Double(delta) * 0.035
             }
 
             let totalScore = matchResult.weightedHits - distancePenalty
@@ -329,9 +329,9 @@ final class VoiceFollowEngine {
         if matchedIdx >= currentTokenIndex || (currentTokenIndex - matchedIdx <= 2 && heardTokens.count > lastMatchedHeardCount) {
             currentTokenIndex = matchedIdx
             lastMatchedHeardCount = heardTokens.count
-            // Trail the scroll anchor 3 tokens behind the latest spoken character so the current top line
-            // NEVER scrolls off-screen before the actor finishes reading its final words!
-            let anchorIdx = max(0, matchedIdx - 3)
+            // Trail anchor 2 tokens behind latest spoken word; combined with Line-2 yellow guide band,
+            // Line 1 always stays visible as a full-line safety buffer above the active reading line!
+            let anchorIdx = max(0, matchedIdx - 2)
             let targetOffset = scriptTokens[anchorIdx].utf16Offset
             DispatchQueue.main.async {
                 if self.state.matchedUTF16Offset != targetOffset {

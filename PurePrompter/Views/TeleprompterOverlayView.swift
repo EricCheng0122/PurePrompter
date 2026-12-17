@@ -67,6 +67,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
 
         coordinator.scrollSpeed = scrollSpeed
         coordinator.fontSize = fontSize
+        coordinator.lineSpacing = lineSpacing
         coordinator.onManualScrollToUTF16Offset = onManualScrollToUTF16Offset
 
         if isVoiceFollowing && coordinator.lastVoiceMatchVersion != voiceMatchTokenVersion {
@@ -152,6 +153,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
 
         var scrollSpeed: Double = 3.5
         var fontSize: Double = 28.0
+        var lineSpacing: Double = 10.0
         var lastStyleKey: String = ""
         var lastScriptID: UUID?
         var lastResetToken: Int = 0
@@ -176,6 +178,10 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             }
         }
 
+        private var approxLineHeight: CGFloat {
+            CGFloat(fontSize) * 1.28 + CGFloat(lineSpacing)
+        }
+
         func updateVoiceTargetY(forUTF16Offset utf16Offset: Int, in tv: UITextView) {
             let totalUTF16 = tv.attributedText?.length ?? 0
             guard totalUTF16 > 0 else { return }
@@ -184,8 +190,8 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let caretRect = tv.caretRect(for: pos)
             guard caretRect.origin.y.isFinite else { return }
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
-            // Align spoken line right inside the top reading guide band (~18pt inset)
-            let desiredY = min(max(caretRect.origin.y - 18.0, 0), maxOffsetY)
+            // Keep 1 full line of "just-read" safety buffer visible at Line 1 by aligning spoken line to Line 2!
+            let desiredY = min(max(caretRect.origin.y - 18.0 - approxLineHeight, 0), maxOffsetY)
             voiceTargetOffsetY = desiredY
         }
 
@@ -268,7 +274,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
 
         private func syncVoiceCursorToVisibleTop() {
             guard isVoiceFollowing, let tv = textView else { return }
-            let guidePoint = CGPoint(x: 24, y: max(0, tv.contentOffset.y + 24))
+            let guidePoint = CGPoint(x: 24, y: max(0, tv.contentOffset.y + 24 + approxLineHeight))
             if let pos = tv.closestPosition(to: guidePoint) {
                 let offset = tv.offset(from: tv.beginningOfDocument, to: pos)
                 voiceTargetOffsetY = tv.contentOffset.y
@@ -303,18 +309,19 @@ struct TeleprompterOverlayView: View {
                             .stroke(Color.white.opacity(0.16), lineWidth: 1)
                     )
 
-                // Top reading guide band right near the front lens
+                // Line-2 reading guide band (keeps Line 1 visible above as a full-line "just-read" safety buffer!)
+                let approxLineH = CGFloat(settings.fontSize) * 1.28 + CGFloat(settings.lineSpacing)
                 HStack(spacing: 6) {
                     Image(systemName: "arrowtriangle.right.fill")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.yellow)
                     Rectangle()
                         .fill(Color.yellow.opacity(0.14))
-                        .frame(height: max(34, CGFloat(settings.fontSize) * 1.45))
+                        .frame(height: max(34, CGFloat(settings.fontSize) * 1.38))
                         .cornerRadius(6)
                 }
                 .padding(.horizontal, 6)
-                .padding(.top, 14)
+                .padding(.top, 14 + approxLineH)
                 .allowsHitTesting(false)
 
                 // Smooth scrollable text area (full-area finger drag supported!)

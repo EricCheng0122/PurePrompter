@@ -1753,8 +1753,9 @@ final class CameraManager: NSObject, ObservableObject {
             let fps = settings.frameRate.actualFPS
             let audioConn = self.audioDataOutput.connection(with: .audio)
             let expectAudio = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
-            // Capture Apple's hardware-validated base settings on sessionQueue so AVAssetWriter never hits -11822
-            let recVideoSettings = self.videoDataOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
+            // Capture Apple's pure HEVC hardware-validated settings on sessionQueue so 1080p60 never gets H.264 keys (-17691)
+            let recVideoSettings = self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)
+                ?? self.videoDataOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
             let recAudioSettings = expectAudio ? self.audioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) : nil
             self.audioDataQueue.async { [weak self] in
                 guard let self else { return }
@@ -1812,16 +1813,17 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            // Trim track tails strictly to common end time so A/V durations align cleanly
-            if self.lastVideoEndPTS.isValid && self.lastAudioEndPTS.isValid {
-                let commonEnd = CMTimeMinimum(self.lastVideoEndPTS, self.lastAudioEndPTS)
-                if self.sessionStartPTS.isValid && CMTimeCompare(commonEnd, self.sessionStartPTS) > 0 {
-                    writer.endSession(atSourceTime: commonEnd)
+            // Only call endSession & markAsFinished when writer is actively .writing (prevents NSInternalInconsistencyException)
+            if writer.status == .writing {
+                if self.lastVideoEndPTS.isValid && self.lastAudioEndPTS.isValid {
+                    let commonEnd = CMTimeMinimum(self.lastVideoEndPTS, self.lastAudioEndPTS)
+                    if self.sessionStartPTS.isValid && CMTimeCompare(commonEnd, self.sessionStartPTS) > 0 {
+                        writer.endSession(atSourceTime: commonEnd)
+                    }
                 }
+                self.videoWriterInput?.markAsFinished()
+                self.audioWriterInput?.markAsFinished()
             }
-
-            self.videoWriterInput?.markAsFinished()
-            self.audioWriterInput?.markAsFinished()
 
             writer.finishWriting { [weak self] in
                 guard let self else { return }
@@ -2113,9 +2115,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Initializes AVAssetWriter using Apple's recommended hardware-validated base settings,
-    /// overriding only bitrate (88 Mbps @ 4K60 / 35 Mbps @ 1080p60), AllowFrameReordering = false (IPPP),
-    /// and 1s keyframe interval so VideoToolbox NEVER fails with -11822 Cannot Encode Media.
+    /// Initializes AVAssetWriter using Apple's pure HEVC recommended settings, overriding high bitrate
+    /// (88 Mbps @ 4K60 / 35 Mbps @ 1080p60), IPPP (no B-frames), and 1s GOP. Automatically falls back
+    /// to unmodified Apple HEVC recommended settings if hardware ever rejects custom overrides.
     private func setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: CMSampleBuffer, startPTS: CMTime) -> Bool {
         guard let outputURL = currentOutputURL,
               let formatDesc = CMSampleBufferGetFormatDescription(firstVideoSampleBuffer) else {
@@ -2126,36 +2128,61 @@ final class CameraManager: NSObject, ObservableObject {
         let height = Int(dims.height)
         guard width > 0 && height > 0 else { return false }
 
+        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, useCustomBitrateOverrides: true) {
+            return true
+        }
+
+        // Automatic safe fallback to Apple's unmodified HEVC recommended settings so a shoot is never blocked
+        logger.warning("Custom HEVC writer settings failed; retrying with unmodified Apple HEVC recommended settings")
+        try? FileManager.default.removeItem(at: outputURL)
+        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, useCustomBitrateOverrides: false) {
+            DispatchQueue.main.async {
+                self.onLowDiskSpaceWarning?("⚠️ 已自动切回原生 HEVC 保底参数继续录制")
+            }
+            return true
+        }
+        return false
+    }
+
+    private func tryStartWriterOnWriterQueue(
+        outputURL: URL,
+        width: Int,
+        height: Int,
+        startPTS: CMTime,
+        useCustomBitrateOverrides: Bool
+    ) -> Bool {
         do {
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
             // Write fragmented headers every 10s so unexpected termination preserves recorded footage
             writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
 
-            // High-bitrate HEVC scaling:
-            // - 4K 60fps: 88 Mbps (aligned with iPhone 17 Pro Max native camera)
-            // - 1080p 60fps: 35 Mbps (mastering-grade high headroom for post-production)
-            // - Other 4K/HD frame rates: proportional to pixel throughput from 88 Mbps @ 4K60
-            let is4K = max(width, height) >= 3840
-            let bitrate: Int
-            if !is4K && max(width, height) >= 1920 && pendingWriterFPS >= 50 {
-                bitrate = 35_000_000
-            } else {
-                let throughputRatio = (Double(width) * Double(height) * Double(pendingWriterFPS)) / (3840.0 * 2160.0 * 60.0)
-                bitrate = max(16_000_000, Int((88_000_000.0 * throughputRatio).rounded()))
-            }
-
             var videoSettings: [String: Any] = pendingRecommendedVideoSettings ?? [:]
             videoSettings[AVVideoCodecKey] = AVVideoCodecType.hevc
             videoSettings[AVVideoWidthKey] = width
             videoSettings[AVVideoHeightKey] = height
+
             var compression = (videoSettings[AVVideoCompressionPropertiesKey] as? [String: Any]) ?? [:]
-            compression[AVVideoAverageBitRateKey] = bitrate
-            compression[AVVideoExpectedSourceFrameRateKey] = pendingWriterFPS
-            compression[AVVideoMaxKeyFrameIntervalKey] = max(1, pendingWriterFPS)
-            compression[AVVideoAllowFrameReorderingKey] = false
-            // Never force H.264-only AVVideoProfileLevelKey on HEVC
+            // Strictly strip H.264-only keys that trigger VideoToolbox -17691 SessionMalfunction on HEVC
+            compression.removeValue(forKey: AVVideoH264EntropyModeKey)
             compression.removeValue(forKey: AVVideoProfileLevelKey)
-            videoSettings[AVVideoCompressionPropertiesKey] = compression
+
+            if useCustomBitrateOverrides {
+                let is4K = max(width, height) >= 3840
+                let bitrate: Int
+                if !is4K && max(width, height) >= 1920 && pendingWriterFPS >= 50 {
+                    bitrate = 35_000_000
+                } else {
+                    let throughputRatio = (Double(width) * Double(height) * Double(pendingWriterFPS)) / (3840.0 * 2160.0 * 60.0)
+                    bitrate = max(16_000_000, Int((88_000_000.0 * throughputRatio).rounded()))
+                }
+                compression[AVVideoAverageBitRateKey] = bitrate
+                compression[AVVideoExpectedSourceFrameRateKey] = pendingWriterFPS
+                compression[AVVideoMaxKeyFrameIntervalKey] = max(1, pendingWriterFPS)
+                compression[AVVideoAllowFrameReorderingKey] = false
+            }
+            if !compression.isEmpty {
+                videoSettings[AVVideoCompressionPropertiesKey] = compression
+            }
 
             let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             vInput.expectsMediaDataInRealTime = true
@@ -2165,6 +2192,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
             writer.add(vInput)
 
+            var createdAudioInput: AVAssetWriterInput?
             if expectAudioTrackForSync {
                 let audioSettings: [String: Any]
                 if var recAudio = pendingRecommendedAudioSettings {
@@ -2188,12 +2216,12 @@ final class CameraManager: NSObject, ObservableObject {
                 aInput.expectsMediaDataInRealTime = true
                 if writer.canAdd(aInput) {
                     writer.add(aInput)
-                    self.audioWriterInput = aInput
+                    createdAudioInput = aInput
                 }
             }
 
             guard writer.startWriting() else {
-                logger.error("AVAssetWriter failed to start writing: \(writer.error?.localizedDescription ?? "unknown")")
+                logger.error("AVAssetWriter failed to start writing (custom=\(useCustomBitrateOverrides)): \(writer.error?.localizedDescription ?? "unknown")")
                 return false
             }
 
@@ -2201,11 +2229,12 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.assetWriter = writer
             self.videoWriterInput = vInput
+            self.audioWriterInput = createdAudioInput
             self.sessionStartPTS = startPTS
             self.hasStartedWriterSession = true
             return true
         } catch {
-            logger.error("Failed creating AVAssetWriter: \(error.localizedDescription)")
+            logger.error("Failed creating AVAssetWriter (custom=\(useCustomBitrateOverrides)): \(error.localizedDescription)")
             return false
         }
     }
@@ -2291,6 +2320,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                     let dur = CMSampleBufferGetDuration(sampleBuffer)
                     let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
                     lastVideoEndPTS = endPTS
+                } else if assetWriter?.status == .failed {
+                    finishWriterRecording(wasInterrupted: false)
                 }
             }
         } else if output === audioDataOutput {
@@ -2328,6 +2359,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                         let dur = CMSampleBufferGetDuration(sampleBuffer)
                         let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
                         self.lastAudioEndPTS = endPTS
+                    } else if self.assetWriter?.status == .failed {
+                        self.finishWriterRecording(wasInterrupted: false)
                     }
                 }
             }

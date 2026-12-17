@@ -4,7 +4,7 @@
 
 > 换电脑继续开发或查看完整历史决策，请直接阅读：
 > - 产品背景与完整需求：[docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md)
-> - v1.0.0 → v1.5.1 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
+> - v1.0.0 → v1.5.2 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
 ### 换电脑 / 新对话继续开发：一键接力提示词（点右上角直接复制）
@@ -20,7 +20,7 @@
 
 ---
 
-## 核心特性（v1.5.1）
+## 核心特性（v1.5.2）
 
 1. **前后置高码率原生 4K / 1080P 60fps SDR 直出（零美颜、零 B 帧闪烁）**
    - 直接调用苹果底层硬件编码管线（HEVC Main Profile，关闭 B 帧重排输出纯 `IPPP...`，GOP = 帧率，锁定 `420v` 8-bit Video Range + Rec.709 色彩属性），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰），支持 **4K 60fps（88 Mbps）/ 4K 50fps（73 Mbps）/ 4K 30fps（44 Mbps）/ 1080P 60fps（35 Mbps 高码率）**，为后期调色裁剪留足空间。
@@ -101,6 +101,7 @@ PurePrompter/
 
 | 版本 | 核心更新内容 |
 | :--- | :--- |
+| **v1.5.2** | **全代码专项体检修复**：① 彻底修复 `1080P 60` 报 `-11800/-17691`（改用 `recommendedVideoSettings(forVideoCodecType: .hevc, ...)` 并剥离 H.264 专用字段，增加自动原生 HEVC 保底降级与 `writer.status` 异常防崩保护）；② 语音跟读黄色阅读基准线下移至第 2 行（第 1 行常驻保留刚读完的台词做 1 行安全区）+ 收紧防重复词误跳窗口（`+18` 字、大跨度需 ≥4 字高置信命中），彻底杜绝当前行未读完就消失；③ 前置开启提词框时电子水平仪自动下移避让 `语速/字号` 胶囊，切后置自动回屏幕正中。 |
 | **v1.5.1** | **修复电子水平仪（及待机震动）无震动问题**：`AVAudioSession` 在 `.playAndRecord` 录音会话激活时默认静音全部 Taptic Engine 触觉反馈，现显式开启 `setAllowHapticsAndSystemSoundsDuringRecording(true)` 解锁待机震动；同时将水平仪 `.rigid` 震动强度调至 `0.78`、磁吸容差放宽至 `±0.8°`（滞回 `±1.8°`）更跟手，录制中仍 100% 禁震。 |
 | **v1.5.0** | **专业双轴电子水平仪 + 顶部直达胶囊 + 参数抽屉分层减负**：① 新增基于 `CoreMotion` 与独立 `Canvas` 的专业双轴电子水平仪（重力矢量无万向节死锁、EMA 低通滤波、±0.4° 磁吸归零 / ±1.2° 滞回防连震、±18° 斜构图自动淡出、>75° 自动切换俯仰拍双十字准星、待机 `.rigid` 机械卡扣轻震、录制中完全静默并淡化为 0.28 幽灵参考态且降频省电，严守零主界面重绘铁律）；② 顶部状态栏拆分为「画质·快门」与「色温」两个独立胶囊，点击直达对应参数 Tab 防拥挤截断，录制计时胶囊旁新增基于真实码率的预计可录时长；③ 底部悬浮抽屉精简为纯高频实时调参，6 项低频偏好开关统一收进抽屉右上角齿轮入口的独立「偏好设置」Sheet。 |
 | **v1.4.2** | **修复 `-11822 无法编码媒体` 并恢复原版稳健音频会话**：改用苹果官方 `recommendedVideoSettingsForAssetWriter` / `recommendedAudioSettingsForAssetWriter` 作为硬件安全基底（移除引发拒编的 `AVVideoProfileLevelKey` 与 `sourceFormatHint`），仅精准覆盖高码率（4K60 88 Mbps / 1080P60 35 Mbps）、关闭 B 帧重排（纯 `IPPP...`）与 1 秒 GOP；音频会话回退至稳健原版配置，保持秒开录与严格音画同步。 |
