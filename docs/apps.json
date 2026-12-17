@@ -11,8 +11,8 @@
       "name": "原感提词",
       "bundleIdentifier": "com.pureprompter.camera",
       "developerName": "EricCheng0122",
-      "subtitle": "原生 4K60 高码率 SDR 提词相机 · 离线语音跟读 v2 · 局域网传稿 · 双声道电平",
-      "localizedDescription": "专为信息流口播与产品实拍打造的原生高清提词相机：支持 4K 25/30/50/60fps 与三档码率纯 IPPP HEVC 直出、Windows 三路批量进稿与局域网网页传稿/备份、防丢跟离线中文语音跟读 v2（NG 回弹 + 已读渐暗）、L/R 双声道大疆麦电平与无波动提醒、长按 AF/AE 锁、抖音/小红书安全区与双轴水平仪。",
+      "subtitle": "原生 4K60 高码率 SDR 提词相机 · 离线语音跟读 v2 · JSON 批量导入 · 双声道电平",
+      "localizedDescription": "专为信息流口播与产品实拍打造的原生高清提词相机：支持 4K 25/30/50/60fps 与 1080P60 纯 IPPP HEVC 直出、直接导入筹备 JSON/TXT 与剪贴板批量拆条、防丢跟离线中文语音跟读 v2（NG 回弹 + 已读渐暗）、L/R 双声道大疆麦电平、长按 AF/AE 锁、抖音/小红书安全区与双轴水平仪。",
       "iconURL": "https://raw.githubusercontent.com/EricCheng0122/PurePrompter/main/PurePrompter/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#FFD60A",
       "category": "photo-video",
@@ -49,7 +49,6 @@
         "entitlements": [],
         "privacy": {
           "NSCameraUsageDescription": "原感提词需要访问摄像头，以原生 4K 60fps SDR 画质录制口播视频。",
-          "NSLocalNetworkUsageDescription": "原感提词需要访问局域网，用于同一 Wi-Fi 下通过电脑浏览器传输提词脚本和备份口播库。",
           "NSMicrophoneUsageDescription": "原感提词需要访问麦克风（含大疆麦与蓝牙耳机）进行录制与实时音量电平监测。",
           "NSPhotoLibraryAddUsageDescription": "原感提词需要将录制的原画视频直接保存到系统相册。",
           "NSPhotoLibraryUsageDescription": "原感提词需要访问系统相册，以支持录完即存、快捷回看及一键删除刚拍废片。",

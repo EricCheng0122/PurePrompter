@@ -72,6 +72,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var pendingTargetBitrateBps: Int = 65_000_000
     private var pendingRecommendedHEVCSettings: [String: Any]?
     private var pendingRecommendedH264Settings: [String: Any]?
+    private var pendingRecommendedDefaultVideoSettings: [String: Any]?
     private var pendingRecommendedAudioSettings: [String: Any]?
     private var pendingAudioSampleRate: Double = 48_000
     private var pendingAudioChannels: Int = 1
@@ -82,6 +83,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var sessionStartPTS: CMTime = .invalid
     private var lastVideoEndPTS: CMTime = .invalid
     private var lastAudioEndPTS: CMTime = .invalid
+    private var lastWriterFailureReason: String?
     private var writerFirstFrameTimeoutWorkItem: DispatchWorkItem?
 
     // SessionQueue state
@@ -89,6 +91,13 @@ final class CameraManager: NSObject, ObservableObject {
     private var isInPlaybackModeOnSessionQueue: Bool = false
     private var activeConfiguredFPS: Int = 60
     private var isUserAEAFLockedOnSessionQueue: Bool = false
+    private var appliedFrameRateOnSessionQueue: VideoFrameRate?
+    private var appliedLensOnSessionQueue: CameraLensOption?
+    private var appliedMirrorOnSessionQueue: Bool?
+    private var appliedFrontStabOnSessionQueue: Bool?
+    private var appliedRearStabOnSessionQueue: RearStabilizationMode?
+    private var appliedLockPortraitOnSessionQueue: Bool?
+    private var appliedAllowBTAutoOnSessionQueue: Bool?
 
     // Audio metering & peak-hold state (strictly accessed on audioDataQueue)
     private var lastMeterUpdateTime: CFAbsoluteTime = 0
@@ -252,13 +261,21 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - PendingRecordings Staging & Crash Fragment Recovery
     private static func pendingRecordingsDirectoryURL() -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = appSupport.appendingPathComponent("PendingRecordings", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let dir = appSupport.appendingPathComponent("PendingRecordings", isDirectory: true)
+            if FileManager.default.fileExists(atPath: dir.path) {
+                return dir
+            }
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: dir.path) {
+                    return dir
+                }
+            } catch {
+                // Fall back cleanly to temporaryDirectory if Application Support cannot be created
+            }
         }
-        return dir
+        return FileManager.default.temporaryDirectory
     }
 
     func scanPendingRecoveryClips() {
@@ -1521,6 +1538,13 @@ final class CameraManager: NSObject, ObservableObject {
 
         session.commitConfiguration()
         isConfigured = true
+        appliedFrameRateOnSessionQueue = snapshot.frameRate
+        appliedLensOnSessionQueue = targetLens
+        appliedMirrorOnSessionQueue = snapshot.mirrorRecordedVideo
+        appliedFrontStabOnSessionQueue = snapshot.frontVideoStabilization
+        appliedRearStabOnSessionQueue = snapshot.rearStabilization
+        appliedLockPortraitOnSessionQueue = snapshot.lockPortraitOrientation
+        appliedAllowBTAutoOnSessionQueue = snapshot.allowBluetoothHFPAuto
         updateCachedCapabilitiesOnSessionQueue(for: device)
 
         DispatchQueue.main.async { [weak self] in
@@ -1609,6 +1633,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             if isSamePhysicalDevice {
                 self.applyZoomFactor(lens.targetZoomFactor, to: targetDevice)
+                self.appliedLensOnSessionQueue = lens
                 self.updateCachedCapabilitiesOnSessionQueue(for: targetDevice)
                 if self.session.isRunning {
                     self.applyExposure(snapshot: snap)
@@ -1619,6 +1644,7 @@ final class CameraManager: NSObject, ObservableObject {
             do {
                 let newInput = try AVCaptureDeviceInput(device: targetDevice)
 
+                self.portraitCaptureBaselineAngle = nil
                 self.session.beginConfiguration()
                 let previousInput = self.videoInput
                 if let oldInput = previousInput {
@@ -1646,6 +1672,12 @@ final class CameraManager: NSObject, ObservableObject {
                 )
                 self.configureVideoDataConnection(device: targetDevice, snapshot: snap)
                 self.session.commitConfiguration()
+                self.appliedFrameRateOnSessionQueue = snap.frameRate
+                self.appliedLensOnSessionQueue = lens
+                self.appliedMirrorOnSessionQueue = snap.mirrorRecordedVideo
+                self.appliedFrontStabOnSessionQueue = snap.frontVideoStabilization
+                self.appliedRearStabOnSessionQueue = snap.rearStabilization
+                self.appliedLockPortraitOnSessionQueue = snap.lockPortraitOrientation
                 self.updateCachedCapabilitiesOnSessionQueue(for: targetDevice)
 
                 // Rebuild RotationCoordinator immediately on main thread so capture angle updates before next take
@@ -1932,12 +1964,15 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice, self.isConfigured else { return }
 
-            let formatChanged = (prev.frameRate != snap.frameRate) || (prev.selectedLens != snap.selectedLens)
-            let connectionChanged = (prev.mirrorRecordedVideo != snap.mirrorRecordedVideo)
-                || (prev.frontVideoStabilization != snap.frontVideoStabilization)
-                || (prev.rearStabilization != snap.rearStabilization)
-                || (prev.lockPortraitOrientation != snap.lockPortraitOrientation)
-            let audioPolicyChanged = (prev.allowBluetoothHFPAuto != snap.allowBluetoothHFPAuto)
+            // Diff strictly against actual hardware-applied state on sessionQueue so rapid multi-control updates
+            // or debounce races can NEVER cause frameRate/stabilization changes to be silently skipped!
+            let formatChanged = (self.appliedFrameRateOnSessionQueue != snap.frameRate)
+                || (self.appliedLensOnSessionQueue != snap.selectedLens)
+            let connectionChanged = (self.appliedMirrorOnSessionQueue != snap.mirrorRecordedVideo)
+                || (self.appliedFrontStabOnSessionQueue != snap.frontVideoStabilization)
+                || (self.appliedRearStabOnSessionQueue != snap.rearStabilization)
+                || (self.appliedLockPortraitOnSessionQueue != snap.lockPortraitOrientation)
+            let audioPolicyChanged = (self.appliedAllowBTAutoOnSessionQueue != snap.allowBluetoothHFPAuto)
 
             if !self.isRecordingOnSessionQueue {
                 if formatChanged {
@@ -1949,12 +1984,23 @@ final class CameraManager: NSObject, ObservableObject {
                     )
                     self.configureVideoDataConnection(device: device, snapshot: snap)
                     self.session.commitConfiguration()
+                    self.appliedFrameRateOnSessionQueue = snap.frameRate
+                    self.appliedLensOnSessionQueue = snap.selectedLens
+                    self.appliedMirrorOnSessionQueue = snap.mirrorRecordedVideo
+                    self.appliedFrontStabOnSessionQueue = snap.frontVideoStabilization
+                    self.appliedRearStabOnSessionQueue = snap.rearStabilization
+                    self.appliedLockPortraitOnSessionQueue = snap.lockPortraitOrientation
                     self.updateCachedCapabilitiesOnSessionQueue(for: device)
                 } else if connectionChanged {
                     self.configureVideoDataConnection(device: device, snapshot: snap)
+                    self.appliedMirrorOnSessionQueue = snap.mirrorRecordedVideo
+                    self.appliedFrontStabOnSessionQueue = snap.frontVideoStabilization
+                    self.appliedRearStabOnSessionQueue = snap.rearStabilization
+                    self.appliedLockPortraitOnSessionQueue = snap.lockPortraitOrientation
                 }
 
                 if audioPolicyChanged && !self.isInPlaybackModeOnSessionQueue {
+                    self.appliedAllowBTAutoOnSessionQueue = snap.allowBluetoothHFPAuto
                     self.applyPreferredAudioInputOnSessionQueue()
                     if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
                         self.rebindAudioInputOnSessionQueue()
@@ -1973,7 +2019,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             // Refresh storage estimate whenever bitrate or frameRate changes
-            if prev.bitratePreset != snap.bitratePreset || prev.frameRate != snap.frameRate {
+            if prev.bitratePreset != snap.bitratePreset || prev.frameRate != snap.frameRate || formatChanged {
                 self.runPeriodicTelemetryOnSessionQueue()
             }
         }
@@ -2034,20 +2080,27 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice, self.isConfigured, !self.isRecordingOnSessionQueue else { return }
             self.configureVideoDataConnection(device: device, snapshot: snap)
+            self.appliedMirrorOnSessionQueue = snap.mirrorRecordedVideo
+            self.appliedFrontStabOnSessionQueue = snap.frontVideoStabilization
+            self.appliedRearStabOnSessionQueue = snap.rearStabilization
+            self.appliedLockPortraitOnSessionQueue = snap.lockPortraitOrientation
         }
     }
 
     func applyOrientationLock(_ settings: CameraSettings) {
-        _ = updateSnapshot(from: settings)
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
-            self?.applyCaptureRotationAngleOnSessionQueue()
+            guard let self else { return }
+            self.appliedLockPortraitOnSessionQueue = snap.lockPortraitOrientation
+            self.applyCaptureRotationAngleOnSessionQueue()
         }
     }
 
     func applyAudioRoutePolicy(_ settings: CameraSettings) {
-        _ = updateSnapshot(from: settings)
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
+            self.appliedAllowBTAutoOnSessionQueue = snap.allowBluetoothHFPAuto
             self.applyPreferredAudioInputOnSessionQueue()
             if self.isConfigured && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
                 self.rebindAudioInputOnSessionQueue()
@@ -2135,7 +2188,19 @@ final class CameraManager: NSObject, ObservableObject {
                 try device.lockForConfiguration()
                 device.activeFormat = chosenFormat
 
-                let frameDuration = CMTime(value: 1, timescale: Int32(chosenFPS))
+                let rawDuration = CMTime(value: 1, timescale: Int32(chosenFPS))
+                let frameDuration: CMTime
+                if let matchedRange = chosenFormat.videoSupportedFrameRateRanges.first(where: { $0.minFrameRate <= chosenFPS && chosenFPS <= $0.maxFrameRate }) {
+                    if CMTimeCompare(rawDuration, matchedRange.minFrameDuration) < 0 {
+                        frameDuration = matchedRange.minFrameDuration
+                    } else if CMTimeCompare(rawDuration, matchedRange.maxFrameDuration) > 0 {
+                        frameDuration = matchedRange.maxFrameDuration
+                    } else {
+                        frameDuration = rawDuration
+                    }
+                } else {
+                    frameDuration = rawDuration
+                }
                 device.activeVideoMinFrameDuration = frameDuration
                 device.activeVideoMaxFrameDuration = frameDuration
 
@@ -2579,6 +2644,25 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
 
+            // Ensure hardware format is already aligned with requested frameRate (guards against 35ms debounce race)
+            if self.appliedFrameRateOnSessionQueue != snap.frameRate {
+                self.session.beginConfiguration()
+                self.configureBestSDRFormatInsideConfiguration(
+                    device: device,
+                    targetPreset: snap.frameRate,
+                    zoomFactor: snap.selectedLens.targetZoomFactor
+                )
+                self.configureVideoDataConnection(device: device, snapshot: snap)
+                self.session.commitConfiguration()
+                self.appliedFrameRateOnSessionQueue = snap.frameRate
+                self.appliedLensOnSessionQueue = snap.selectedLens
+                self.appliedMirrorOnSessionQueue = snap.mirrorRecordedVideo
+                self.appliedFrontStabOnSessionQueue = snap.frontVideoStabilization
+                self.appliedRearStabOnSessionQueue = snap.rearStabilization
+                self.appliedLockPortraitOnSessionQueue = snap.lockPortraitOrientation
+                self.updateCachedCapabilitiesOnSessionQueue(for: device)
+            }
+
             // Lock White Balance & Exposure right before first frame is encoded!
             self.lockColorAndExposureForRecordingIfNeeded(snapshot: snap)
             self.configureVideoDataConnection(device: device, snapshot: snap)
@@ -2605,10 +2689,17 @@ final class CameraManager: NSObject, ObservableObject {
             let audioConn = self.audioDataOutput.connection(with: .audio)
             let expectAudio = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
 
-            // Iron Rule #10: capture hardware-validated HEVC + H.264 recommended settings on sessionQueue
-            let recHEVCSettings = self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)
-                ?? self.videoDataOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
-            let recH264Settings = self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .h264, assetWriterOutputFileType: .mov)
+            // Iron Rule #10: STRICTLY check availableVideoCodecTypesForAssetWriter BEFORE querying
+            // recommendedVideoSettings(forVideoCodecType:). At 4K 60fps, .h264 is NOT in availableVideoCodecTypes
+            // and passing an unsupported codec throws an uncaught ObjC NSInvalidArgumentException!
+            let supportedCodecs = self.videoDataOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
+            let recHEVCSettings: [String: Any]? = supportedCodecs.contains(.hevc)
+                ? self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)
+                : nil
+            let recH264Settings: [String: Any]? = supportedCodecs.contains(.h264)
+                ? self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .h264, assetWriterOutputFileType: .mov)
+                : nil
+            let recDefaultVideoSettings = self.videoDataOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
             let recAudioSettings = expectAudio ? self.audioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) : nil
 
             // Synchronously read cached audio format & enable forwarding under audioStateLock (ZERO 2-hop race!)
@@ -2624,6 +2715,7 @@ final class CameraManager: NSObject, ObservableObject {
                 guard let self else { return }
                 self.pendingRecommendedHEVCSettings = recHEVCSettings
                 self.pendingRecommendedH264Settings = recH264Settings
+                self.pendingRecommendedDefaultVideoSettings = recDefaultVideoSettings
                 self.pendingRecommendedAudioSettings = recAudioSettings
                 self.pendingAudioSampleRate = cachedSR
                 self.pendingAudioChannels = cachedCh
@@ -2636,6 +2728,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.sessionStartPTS = .invalid
                 self.lastVideoEndPTS = .invalid
                 self.lastAudioEndPTS = .invalid
+                self.lastWriterFailureReason = nil
                 self.assetWriter = nil
                 self.videoWriterInput = nil
                 self.audioWriterInput = nil
@@ -2760,6 +2853,7 @@ final class CameraManager: NSObject, ObservableObject {
         audioWriterInput = nil
         pendingRecommendedHEVCSettings = nil
         pendingRecommendedH264Settings = nil
+        pendingRecommendedDefaultVideoSettings = nil
         pendingRecommendedAudioSettings = nil
         currentOutputURL = nil
         hasStartedWriterSession = false
@@ -2769,6 +2863,7 @@ final class CameraManager: NSObject, ObservableObject {
         sessionStartPTS = .invalid
         lastVideoEndPTS = .invalid
         lastAudioEndPTS = .invalid
+        lastWriterFailureReason = nil
     }
 
     private func handleRecordingDidStartOnMain() {
@@ -3137,15 +3232,24 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - AVAssetWriter Setup with 3-Tier Rescue Fallback (Iron Rule #10)
-    private enum WriterAttemptTier {
+    // MARK: - AVAssetWriter Setup with 4-Tier Verified First-Frame Rescue Fallback (Iron Rule #10)
+    private enum WriterAttemptTier: String {
         case customHEVC
         case safeAppleHEVC
+        case appleDefault
         case rescueH264
     }
 
+    private func describeWriterError(_ error: Error?) -> String {
+        guard let err = error as NSError? else { return "unknown" }
+        if let underlying = err.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return "\(err.localizedDescription) (code \(err.code)/\(underlying.code))"
+        }
+        return "\(err.localizedDescription) (code \(err.code))"
+    }
+
     private func setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: CMSampleBuffer, startPTS: CMTime) -> Bool {
-        guard let outputURL = currentOutputURL,
+        guard let baseOutputURL = currentOutputURL,
               let formatDesc = CMSampleBufferGetFormatDescription(firstVideoSampleBuffer) else {
             return false
         }
@@ -3154,50 +3258,109 @@ final class CameraManager: NSObject, ObservableObject {
         let height = Int(dims.height)
         guard width > 0 && height > 0 else { return false }
 
-        // Tier 1: Pure HEVC with user bitrate preset, IPPP, 1s GOP
-        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, tier: .customHEVC) {
+        lastWriterFailureReason = nil
+
+        func attemptURL(for tier: WriterAttemptTier) -> URL {
+            if tier == .customHEVC { return baseOutputURL }
+            let baseName = baseOutputURL.deletingPathExtension().lastPathComponent
+            let ext = baseOutputURL.pathExtension
+            return baseOutputURL.deletingLastPathComponent().appendingPathComponent("\(baseName)_\(tier.rawValue).\(ext)")
+        }
+
+        // Tier 1: Pure HEVC with user bitrate preset, IPPP, 1s GOP (verified through actual first-frame VideoToolbox append!)
+        if tryStartWriterOnWriterQueue(
+            outputURL: attemptURL(for: .customHEVC),
+            width: width,
+            height: height,
+            startPTS: startPTS,
+            firstVideoSampleBuffer: firstVideoSampleBuffer,
+            tier: .customHEVC
+        ) {
             return true
         }
 
-        // Tier 2: Unmodified Apple HEVC recommended settings + safe generic AAC audio
-        logger.warning("Tier 1 HEVC writer failed; retrying with Tier 2 unmodified Apple HEVC + safe audio")
-        try? FileManager.default.removeItem(at: outputURL)
-        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, tier: .safeAppleHEVC) {
+        // Tier 2: Unmodified Apple HEVC recommended settings + safe audio (fresh URL avoids cancelWriting file race)
+        logger.warning("Tier 1 custom HEVC failed (\(self.lastWriterFailureReason ?? "unknown")); retrying Tier 2 safe Apple HEVC")
+        try? FileManager.default.removeItem(at: baseOutputURL)
+        let tier2URL = attemptURL(for: .safeAppleHEVC)
+        if tryStartWriterOnWriterQueue(
+            outputURL: tier2URL,
+            width: width,
+            height: height,
+            startPTS: startPTS,
+            firstVideoSampleBuffer: firstVideoSampleBuffer,
+            tier: .safeAppleHEVC
+        ) {
             DispatchQueue.main.async {
                 self.onLowDiskSpaceWarning?("⚠️ 已自动切回原生 HEVC 保底参数继续录制")
             }
             return true
         }
 
-        // Tier 3: Ultimate H.264 rescue fallback + safe generic AAC audio so a shoot is NEVER blocked
-        logger.warning("Tier 2 HEVC writer failed; retrying with Tier 3 H.264 rescue fallback")
-        try? FileManager.default.removeItem(at: outputURL)
-        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, tier: .rescueH264) {
+        // Tier 3: 100% unmodified Apple default recommendedVideoSettingsForAssetWriter + raw recommended audio
+        logger.warning("Tier 2 safe Apple HEVC failed (\(self.lastWriterFailureReason ?? "unknown")); retrying Tier 3 Apple default")
+        try? FileManager.default.removeItem(at: tier2URL)
+        let tier3URL = attemptURL(for: .appleDefault)
+        if tryStartWriterOnWriterQueue(
+            outputURL: tier3URL,
+            width: width,
+            height: height,
+            startPTS: startPTS,
+            firstVideoSampleBuffer: firstVideoSampleBuffer,
+            tier: .appleDefault
+        ) {
+            DispatchQueue.main.async {
+                self.onLowDiskSpaceWarning?("⚠️ 已自动切回系统原生保底参数继续录制")
+            }
+            return true
+        }
+
+        // Tier 4: H.264 rescue fallback (strictly only when supported by hardware for this resolution/FPS)
+        logger.warning("Tier 3 Apple default failed (\(self.lastWriterFailureReason ?? "unknown")); retrying Tier 4 H.264 rescue")
+        try? FileManager.default.removeItem(at: tier3URL)
+        let tier4URL = attemptURL(for: .rescueH264)
+        if tryStartWriterOnWriterQueue(
+            outputURL: tier4URL,
+            width: width,
+            height: height,
+            startPTS: startPTS,
+            firstVideoSampleBuffer: firstVideoSampleBuffer,
+            tier: .rescueH264
+        ) {
             DispatchQueue.main.async {
                 self.onLowDiskSpaceWarning?("⚠️ 已自动切回 H.264 终极保底编码继续录制")
             }
             return true
         }
 
+        try? FileManager.default.removeItem(at: tier4URL)
         return false
     }
 
-    private func buildAudioOutputSettings(useSafeGenericFallback: Bool) -> [String: Any] {
+    private func adaptiveAudioBitrate(sampleRate: Double, channels: Int) -> Int {
+        if sampleRate <= 16_000 { return 64_000 }
+        if sampleRate <= 24_000 { return 96_000 }
+        return channels >= 2 ? 192_000 : 128_000
+    }
+
+    private func buildCustomAudioOutputSettings() -> [String: Any]? {
+        guard var recAudio = pendingRecommendedAudioSettings else { return nil }
         let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
         let safeChannels = min(max(pendingAudioChannels, 1), 2)
+        let sr = (recAudio[AVSampleRateKey] as? NSNumber)?.doubleValue ?? safeSampleRate
+        let ch = (recAudio[AVNumberOfChannelsKey] as? NSNumber)?.intValue ?? safeChannels
 
-        func adaptiveBitrate(sampleRate: Double, channels: Int) -> Int {
-            if sampleRate <= 16_000 { return 64_000 }
-            if sampleRate <= 24_000 { return 96_000 }
-            return channels >= 2 ? 192_000 : 128_000
-        }
+        // Strictly remove mutually exclusive keys before setting AVEncoderBitRateKey (prevents NSInvalidArgumentException!)
+        recAudio.removeValue(forKey: AVEncoderBitRatePerChannelKey)
+        recAudio.removeValue(forKey: AVEncoderBitRateStrategyKey)
+        recAudio.removeValue(forKey: AVEncoderQualityForVBRKey)
+        recAudio[AVEncoderBitRateKey] = adaptiveAudioBitrate(sampleRate: sr, channels: ch)
+        return recAudio
+    }
 
-        if !useSafeGenericFallback, var recAudio = pendingRecommendedAudioSettings {
-            let sr = (recAudio[AVSampleRateKey] as? Double) ?? safeSampleRate
-            let ch = (recAudio[AVNumberOfChannelsKey] as? Int) ?? safeChannels
-            recAudio[AVEncoderBitRateKey] = adaptiveBitrate(sampleRate: sr, channels: ch)
-            return recAudio
-        }
+    private func buildSafeGenericAudioOutputSettings() -> [String: Any] {
+        let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
+        let safeChannels = min(max(pendingAudioChannels, 1), 2)
 
         var channelLayout = AudioChannelLayout()
         channelLayout.mChannelLayoutTag = (safeChannels >= 2)
@@ -3210,7 +3373,7 @@ final class CameraManager: NSObject, ObservableObject {
             AVSampleRateKey: safeSampleRate,
             AVNumberOfChannelsKey: safeChannels,
             AVChannelLayoutKey: channelLayoutData,
-            AVEncoderBitRateKey: adaptiveBitrate(sampleRate: safeSampleRate, channels: safeChannels)
+            AVEncoderBitRateKey: adaptiveAudioBitrate(sampleRate: safeSampleRate, channels: safeChannels)
         ]
     }
 
@@ -3219,6 +3382,7 @@ final class CameraManager: NSObject, ObservableObject {
         width: Int,
         height: Int,
         startPTS: CMTime,
+        firstVideoSampleBuffer: CMSampleBuffer,
         tier: WriterAttemptTier
     ) -> Bool {
         do {
@@ -3229,6 +3393,7 @@ final class CameraManager: NSObject, ObservableObject {
             var videoSettings: [String: Any]
             switch tier {
             case .customHEVC, .safeAppleHEVC:
+                // Never seed HEVC from an H.264 default dictionary; only use pure HEVC recommended settings or clean minimal HEVC.
                 videoSettings = pendingRecommendedHEVCSettings ?? [:]
                 videoSettings[AVVideoCodecKey] = AVVideoCodecType.hevc
                 videoSettings[AVVideoWidthKey] = width
@@ -3249,49 +3414,114 @@ final class CameraManager: NSObject, ObservableObject {
                     videoSettings[AVVideoCompressionPropertiesKey] = compression
                 }
 
+            case .appleDefault:
+                guard var defaultSettings = pendingRecommendedDefaultVideoSettings else {
+                    return false
+                }
+                defaultSettings[AVVideoWidthKey] = width
+                defaultSettings[AVVideoHeightKey] = height
+                videoSettings = defaultSettings
+
             case .rescueH264:
-                videoSettings = pendingRecommendedH264Settings ?? [:]
-                videoSettings[AVVideoCodecKey] = AVVideoCodecType.h264
-                videoSettings[AVVideoWidthKey] = width
-                videoSettings[AVVideoHeightKey] = height
+                if var h264Settings = pendingRecommendedH264Settings {
+                    h264Settings[AVVideoCodecKey] = AVVideoCodecType.h264
+                    h264Settings[AVVideoWidthKey] = width
+                    h264Settings[AVVideoHeightKey] = height
+                    videoSettings = h264Settings
+                } else if max(width, height) <= 1920 {
+                    videoSettings = [
+                        AVVideoCodecKey: AVVideoCodecType.h264,
+                        AVVideoWidthKey: width,
+                        AVVideoHeightKey: height
+                    ]
+                } else {
+                    // Never force H.264 at 4K when hardware did not advertise H.264 support
+                    return false
+                }
+            }
+
+            // Validate settings BEFORE creating AVAssetWriterInput so invalid combinations return false instead of throwing NSException
+            guard writer.canApply(outputSettings: videoSettings, forMediaType: .video) else {
+                lastWriterFailureReason = "video outputSettings rejected by AVAssetWriter (tier=\(tier.rawValue))"
+                logger.error("\(self.lastWriterFailureReason ?? "")")
+                return false
             }
 
             let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             vInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(vInput) else {
-                logger.error("AVAssetWriter cannot add video input for tier \(String(describing: tier))")
+                lastWriterFailureReason = "AVAssetWriter cannot add video input (tier=\(tier.rawValue))"
+                logger.error("\(self.lastWriterFailureReason ?? "")")
                 return false
             }
             writer.add(vInput)
 
             var createdAudioInput: AVAssetWriterInput?
             if expectAudioTrackForSync {
-                let audioSettings = buildAudioOutputSettings(useSafeGenericFallback: tier != .customHEVC)
-                let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-                aInput.expectsMediaDataInRealTime = true
-                if writer.canAdd(aInput) {
-                    writer.add(aInput)
-                    createdAudioInput = aInput
+                var audioCandidates: [[String: Any]] = []
+                if tier == .customHEVC, let customAudio = buildCustomAudioOutputSettings() {
+                    audioCandidates.append(customAudio)
+                }
+                if let rawRecAudio = pendingRecommendedAudioSettings {
+                    audioCandidates.append(rawRecAudio)
+                }
+                audioCandidates.append(buildSafeGenericAudioOutputSettings())
+
+                for candidate in audioCandidates {
+                    guard writer.canApply(outputSettings: candidate, forMediaType: .audio) else {
+                        continue
+                    }
+                    let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: candidate)
+                    aInput.expectsMediaDataInRealTime = true
+                    if writer.canAdd(aInput) {
+                        writer.add(aInput)
+                        createdAudioInput = aInput
+                        break
+                    }
                 }
             }
 
             guard writer.startWriting() else {
-                logger.error("AVAssetWriter failed startWriting (tier=\(String(describing: tier))): \(writer.error?.localizedDescription ?? "unknown")")
+                let errInfo = describeWriterError(writer.error)
+                lastWriterFailureReason = errInfo
+                logger.error("AVAssetWriter failed startWriting (tier=\(tier.rawValue)): \(errInfo)")
                 return false
             }
 
             writer.startSession(atSourceTime: startPTS)
 
+            // Verify VideoToolbox actually accepts the first real frame BEFORE committing to this tier!
+            // VideoToolbox -17691 / -11822 frequently surfaces on the first append(), not startWriting().
+            guard vInput.isReadyForMoreMediaData,
+                  vInput.append(firstVideoSampleBuffer),
+                  writer.status == .writing else {
+                let errInfo = describeWriterError(writer.error)
+                lastWriterFailureReason = errInfo
+                logger.error("AVAssetWriter failed first-frame append (tier=\(tier.rawValue)): \(errInfo)")
+                writer.cancelWriting()
+                return false
+            }
+
+            let videoPTS = CMSampleBufferGetPresentationTimeStamp(firstVideoSampleBuffer)
+            let dur = CMSampleBufferGetDuration(firstVideoSampleBuffer)
+            self.lastVideoEndPTS = (dur.isValid && dur.seconds > 0) ? CMTimeAdd(videoPTS, dur) : videoPTS
+
             self.assetWriter = writer
             self.videoWriterInput = vInput
             self.audioWriterInput = createdAudioInput
+            self.currentOutputURL = outputURL
+            self.stateLock.lock()
+            self.activeRecordingURLOnLock = outputURL
+            self.stateLock.unlock()
             self.sessionStartPTS = startPTS
             self.hasStartedWriterSession = true
             self.writerFirstFrameTimeoutWorkItem?.cancel()
             self.writerFirstFrameTimeoutWorkItem = nil
             return true
         } catch {
-            logger.error("Failed creating AVAssetWriter (tier=\(String(describing: tier))): \(error.localizedDescription)")
+            let errInfo = describeWriterError(error)
+            lastWriterFailureReason = errInfo
+            logger.error("Failed creating AVAssetWriter (tier=\(tier.rawValue)): \(errInfo)")
             return false
         }
     }
@@ -3307,32 +3537,28 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         let videoPTS = CMSampleBufferGetPresentationTimeStamp(videoSampleBuffer)
-        let startPTS: CMTime
         if let firstAudio = pendingSyncAudioBuffers.first {
             let firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(firstAudio)
-            startPTS = CMTimeMaximum(videoPTS, firstAudioPTS)
-        } else {
-            startPTS = videoPTS
+            // If first buffered audio is slightly ahead of this video frame, wait 1 frame (~16ms)
+            // without retaining videoSampleBuffer so startPTS == videoPTS >= firstAudioPTS!
+            if CMTimeCompare(videoPTS, firstAudioPTS) < 0 && !waitedEnough {
+                return
+            }
         }
+        let startPTS = videoPTS
 
         guard setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: videoSampleBuffer, startPTS: startPTS) else {
+            let reason = lastWriterFailureReason
             isWriterActive = false
             let urlToClean = currentOutputURL
             cleanupWriterStateOnWriterQueue()
             if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
-            finalizeRecordingLifecycle(outputURL: nil, isPlayable: false, wasInterrupted: false, errorDescription: "无法初始化高清视频写入器")
+            let detail = reason.map { "无法初始化高清视频写入器（\($0)）" } ?? "无法初始化高清视频写入器"
+            finalizeRecordingLifecycle(outputURL: nil, isPlayable: false, wasInterrupted: false, errorDescription: detail)
             return
         }
 
         handleRecordingDidStartOnMain()
-
-        if CMTimeCompare(videoPTS, startPTS) >= 0,
-           let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
-            if vInput.append(videoSampleBuffer) {
-                let dur = CMSampleBufferGetDuration(videoSampleBuffer)
-                lastVideoEndPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(videoPTS, dur) : videoPTS
-            }
-        }
 
         let bufferedAudios = pendingSyncAudioBuffers
         pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
@@ -3343,6 +3569,9 @@ final class CameraManager: NSObject, ObservableObject {
                 if aInput.append(aBuf) {
                     let dur = CMSampleBufferGetDuration(aBuf)
                     lastAudioEndPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                } else if assetWriter?.status == .failed {
+                    finishWriterRecording(wasInterrupted: true)
+                    return
                 }
             }
         }

@@ -104,9 +104,9 @@ struct MainCameraView: View {
 
                 // 2. Main Interactive Overlay Stack
                 VStack(spacing: 0) {
-                    // Top Status Bar (Standby risk-first bar vs Recording pure 1-meter readable HUD)
+                    // Top Status Bar (Ultra-slim single row so teleprompter sits tightly under the Dynamic Island / front camera)
                     topBarContainer
-                        .padding(.top, 4)
+                        .padding(.top, 1)
                         .padding(.horizontal, 12)
 
                     // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
@@ -160,7 +160,7 @@ struct MainCameraView: View {
                                 }
                             }
                         )
-                        .padding(.top, 6)
+                        .padding(.top, 3)
                         .opacity(isPrompterVisible ? 1 : 0)
                         .allowsHitTesting(isPrompterVisible)
                         .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
@@ -196,6 +196,26 @@ struct MainCameraView: View {
                             .padding(.bottom, 10)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
+
+                    // Bottom-Corner Telemetry Strip (Remaining recording time pinned to bottom-right in standby & recording; zero battery icon; active non-default badges at bottom-left)
+                    BottomCornerTelemetryView(
+                        status: cameraManager.recordingStatus,
+                        isRecording: isRecordEngaged,
+                        showGrid: settings.showGrid,
+                        safetyGuideMode: settings.safetyGuideMode,
+                        onTapUnlockAEAF: {
+                            cameraManager.unlockFocusAndExposure()
+                            showToast("已解除 AE/AF 锁定", isError: false)
+                        },
+                        onTapEV: {
+                            toggleSettingsTab(.exposure)
+                        },
+                        onTapComposition: {
+                            toggleSettingsTab(.composition)
+                        }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
 
                     if showSettingsPanel && !isRecordEngaged {
                         CameraSettingsSheet(
@@ -400,9 +420,9 @@ struct MainCameraView: View {
     // MARK: - Dynamic Spirit Level Avoidance
     private func computedLevelHUDOffsetY(screenHeight: CGFloat, safeTop: CGFloat, safeBottom: CGFloat) -> CGFloat {
         guard isPrompterVisible else { return 0 }
-        let topBarEstimate: CGFloat = isRecordEngaged ? 46 : 74
-        let topOccupiedEnd = safeTop + topBarEstimate + prompterTotalHeight + 14
-        let bottomReserved: CGFloat = safeBottom + (isRecordEngaged ? 116 : (photoManager.lastClip != nil ? 210 : 156))
+        let topBarEstimate: CGFloat = isRecordEngaged ? 34 : 29
+        let topOccupiedEnd = safeTop + topBarEstimate + prompterTotalHeight + 10
+        let bottomReserved: CGFloat = safeBottom + (isRecordEngaged ? 138 : (photoManager.lastClip != nil ? 234 : 180))
         let freeBottom = max(topOccupiedEnd + 64, screenHeight - bottomReserved)
         let targetCenterY = (topOccupiedEnd + freeBottom) * 0.5
         let rawOffset = targetCenterY - (screenHeight * 0.5)
@@ -410,7 +430,7 @@ struct MainCameraView: View {
         return min(max(rawOffset, 40), screenHeight * 0.28)
     }
 
-    // MARK: - Top Bar (Standby Risk-First vs Recording Pure State)
+    // MARK: - Top Bar (Single Slim Row — Keeps Teleprompter Directly Under Front Camera)
     @ViewBuilder
     private var topBarContainer: some View {
         if isRecordEngaged {
@@ -425,108 +445,89 @@ struct MainCameraView: View {
                 )
             }
         } else {
-            VStack(spacing: 6) {
-                // Row 1: Camera Quality + WB + Live L/R Audio Meter
-                HStack(spacing: 6) {
-                    // Pill 1: Resolution / Bitrate / Shutter -> Quality Tab
-                    Button {
-                        toggleSettingsTab(.exposure)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(settings.frameRate.label)
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                            Text("·")
-                                .foregroundColor(.white.opacity(0.4))
-                            Text(settings.bitratePreset.label)
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.white.opacity(0.85))
-                            Text("·")
-                                .foregroundColor(.white.opacity(0.4))
-                            Text(compactShutterText)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.85))
-                        }
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(
+            // Standby Single Compact Row: Camera Quality + WB + Live L/R Audio Meter
+            HStack(spacing: 6) {
+                // Pill 1: Resolution / Bitrate / Shutter -> Quality Tab
+                Button {
+                    toggleSettingsTab(.exposure)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(settings.frameRate.label)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                        Text("·")
+                            .foregroundColor(.white.opacity(0.4))
+                        Text(settings.bitratePreset.label)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(0.85))
+                        Text("·")
+                            .foregroundColor(.white.opacity(0.4))
+                        Text(compactShutterText)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.85))
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        (showSettingsPanel && settingsPanelTab == .exposure)
+                        ? Color.yellow.opacity(0.28)
+                        : Color.black.opacity(0.58)
+                    )
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(
                             (showSettingsPanel && settingsPanelTab == .exposure)
-                            ? Color.yellow.opacity(0.28)
-                            : Color.black.opacity(0.58)
+                            ? Color.yellow.opacity(0.85)
+                            : Color.white.opacity(0.16),
+                            lineWidth: 1
                         )
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule().stroke(
-                                (showSettingsPanel && settingsPanelTab == .exposure)
-                                ? Color.yellow.opacity(0.85)
-                                : Color.white.opacity(0.16),
-                                lineWidth: 1
-                            )
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    // Pill 2: White Balance Kelvin -> WB Tab
-                    Button {
-                        toggleSettingsTab(.whiteBalance)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "thermometer.sun.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.75) : .orange)
-                            Text(cameraManager.activeKelvinLabel)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.9) : .orange)
-                        }
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(
-                            (showSettingsPanel && settingsPanelTab == .whiteBalance)
-                            ? Color.orange.opacity(0.28)
-                            : Color.black.opacity(0.58)
-                        )
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule().stroke(
-                                (showSettingsPanel && settingsPanelTab == .whiteBalance)
-                                ? Color.orange.opacity(0.85)
-                                : Color.white.opacity(0.16),
-                                lineWidth: 1
-                            )
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 4)
-
-                    AudioMeterBadgeView(
-                        meter: cameraManager.audioMeter,
-                        isRecording: false,
-                        onTapPicker: {
-                            cameraManager.refreshAvailableAudioInputs()
-                            showAudioInputPicker = true
-                        }
                     )
                 }
+                .buttonStyle(.plain)
 
-                // Row 2: Isolated Risk-First Telemetry & Active Non-Default Status Badges
-                StandbyTelemetryStripView(
-                    status: cameraManager.recordingStatus,
-                    showGrid: settings.showGrid,
-                    safetyGuideMode: settings.safetyGuideMode,
-                    onTapUnlockAEAF: {
-                        cameraManager.unlockFocusAndExposure()
-                        showToast("已解除 AE/AF 锁定", isError: false)
-                    },
-                    onTapEV: {
-                        toggleSettingsTab(.exposure)
-                    },
-                    onTapComposition: {
-                        toggleSettingsTab(.composition)
+                // Pill 2: White Balance Kelvin -> WB Tab
+                Button {
+                    toggleSettingsTab(.whiteBalance)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "thermometer.sun.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.75) : .orange)
+                        Text(cameraManager.activeKelvinLabel)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.9) : .orange)
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        (showSettingsPanel && settingsPanelTab == .whiteBalance)
+                        ? Color.orange.opacity(0.28)
+                        : Color.black.opacity(0.58)
+                    )
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            (showSettingsPanel && settingsPanelTab == .whiteBalance)
+                            ? Color.orange.opacity(0.85)
+                            : Color.white.opacity(0.16),
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                AudioMeterBadgeView(
+                    meter: cameraManager.audioMeter,
+                    isRecording: false,
+                    onTapPicker: {
+                        cameraManager.refreshAvailableAudioInputs()
+                        showAudioInputPicker = true
                     }
                 )
             }
@@ -1105,24 +1106,38 @@ struct MainCameraView: View {
             )
         }
         cameraManager.onRecordingError = { [weak cameraManager] msg in
-            cameraManager?.isStartingRecording = false
-            runtime.isAutoScrolling = false
-            Self.presentToast(
-                msg,
-                isError: true,
-                toastMessage: toastMessageBinding,
-                toastIsError: toastIsErrorBinding,
-                toastGeneration: toastGenBinding
-            )
+            let work = {
+                cameraManager?.isStartingRecording = false
+                runtime.isAutoScrolling = false
+                Self.presentToast(
+                    msg,
+                    isError: true,
+                    toastMessage: toastMessageBinding,
+                    toastIsError: toastIsErrorBinding,
+                    toastGeneration: toastGenBinding
+                )
+            }
+            if Thread.isMainThread {
+                work()
+            } else {
+                DispatchQueue.main.async(execute: work)
+            }
         }
         cameraManager.onLowDiskSpaceWarning = { msg in
-            Self.presentToast(
-                msg,
-                isError: true,
-                toastMessage: toastMessageBinding,
-                toastIsError: toastIsErrorBinding,
-                toastGeneration: toastGenBinding
-            )
+            let work = {
+                Self.presentToast(
+                    msg,
+                    isError: true,
+                    toastMessage: toastMessageBinding,
+                    toastIsError: toastIsErrorBinding,
+                    toastGeneration: toastGenBinding
+                )
+            }
+            if Thread.isMainThread {
+                work()
+            } else {
+                DispatchQueue.main.async(execute: work)
+            }
         }
         scriptStore.onStorageError = { msg in
             Self.presentToast(
@@ -1342,32 +1357,24 @@ private struct RecordingTimerPillView: View {
     @State private var dotPulse = true
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Circle()
                 .fill(Color.red)
-                .frame(width: 11, height: 11)
+                .frame(width: 10, height: 10)
                 .opacity(dotPulse ? 1.0 : 0.35)
 
             Text(status.formattedDuration)
-                .font(.system(size: 19, weight: .heavy, design: .monospaced))
+                .font(.system(size: 18, weight: .heavy, design: .monospaced))
                 .foregroundColor(.white)
-
-            if status.hasStorageEstimate {
-                Text("·")
-                    .foregroundColor(.white.opacity(0.45))
-                Text(formatRemainingMinutes(status.remainingMinutes))
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundColor(status.isLowStorage ? .orange : .white.opacity(0.85))
-            }
 
             if status.isThermalWarning {
                 Image(systemName: "thermometer.high")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.orange)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5.5)
         .background(Color.black.opacity(0.72))
         .clipShape(Capsule())
         .overlay(Capsule().stroke(Color.red.opacity(0.75), lineWidth: 1.4))
@@ -1381,147 +1388,141 @@ private struct RecordingTimerPillView: View {
             dotPulse = true
         }
     }
-
-    private func formatRemainingMinutes(_ mins: Int) -> String {
-        if mins >= 60 {
-            return "余\(mins / 60)h\(mins % 60)m"
-        }
-        return "余\(mins)分"
-    }
 }
 
-// MARK: - Isolated Standby Telemetry & Non-Default Risk Badges Strip
-private struct StandbyTelemetryStripView: View {
+// MARK: - Isolated Bottom-Corner Telemetry Strip (Remaining Time at Bottom-Right, Active Badges at Bottom-Left, Zero Battery Icon)
+private struct BottomCornerTelemetryView: View {
     @ObservedObject var status: RecordingStatusModel
+    let isRecording: Bool
     let showGrid: Bool
     let safetyGuideMode: SafetyGuideMode
     let onTapUnlockAEAF: () -> Void
     let onTapEV: () -> Void
     let onTapComposition: () -> Void
 
-    var body: some View {
-        HStack(spacing: 5) {
-            // Left: Active Non-Default Status Badges
-            if status.isAEAFLocked {
-                Button(action: onTapUnlockAEAF) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 9, weight: .bold))
-                        Text("AE/AF锁")
-                            .font(.system(size: 10, weight: .heavy))
-                    }
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Color.yellow)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+    private var hasLeftBadges: Bool {
+        if status.isAEAFLocked || status.isThermalWarning {
+            return true
+        }
+        if !isRecording && (abs(status.currentEVOffset) >= 0.05 || safetyGuideMode != .none || showGrid) {
+            return true
+        }
+        return false
+    }
 
-            if abs(status.currentEVOffset) >= 0.05 {
-                Button(action: onTapEV) {
-                    Text(String(format: "EV%+.1f", status.currentEVOffset))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.yellow)
+    var body: some View {
+        if hasLeftBadges || status.hasStorageEstimate {
+            HStack(spacing: 6) {
+                // Bottom-Left: Active Non-Default Status Badges (zero space when inactive)
+                HStack(spacing: 5) {
+                    if status.isAEAFLocked {
+                        if isRecording {
+                            aeafBadgeLabel
+                        } else {
+                            Button(action: onTapUnlockAEAF) {
+                                aeafBadgeLabel
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if !isRecording && abs(status.currentEVOffset) >= 0.05 {
+                        Button(action: onTapEV) {
+                            Text(String(format: "EV%+.1f", status.currentEVOffset))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(.yellow)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(Color.black.opacity(0.54))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color.yellow.opacity(0.6), lineWidth: 0.9))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !isRecording && (safetyGuideMode != .none || showGrid) {
+                        Button(action: onTapComposition) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "grid")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text(safetyGuideMode != .none ? safetyGuideMode.label : "网格")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Color.black.opacity(0.5))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if status.isThermalWarning {
+                        HStack(spacing: 3) {
+                            Image(systemName: "thermometer.high")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(status.thermalState == .critical ? "严重过热" : "机身偏热")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundColor(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3.5)
-                        .background(Color.black.opacity(0.55))
+                        .background(status.thermalState == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.85))
                         .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.yellow.opacity(0.6), lineWidth: 0.9))
-                }
-                .buttonStyle(.plain)
-            }
-
-            if safetyGuideMode != .none || showGrid {
-                Button(action: onTapComposition) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "grid")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(safetyGuideMode != .none ? safetyGuideMode.label : "网格")
-                            .font(.system(size: 10, weight: .semibold))
+                        .allowsHitTesting(false)
                     }
-                    .foregroundColor(.white.opacity(0.9))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Color.black.opacity(0.5))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
-                }
-                .buttonStyle(.plain)
-            }
-
-            Spacer(minLength: 4)
-
-            // Right: Always-Visible Risk Telemetry (Remaining Recording Minutes + Battery + Thermal)
-            HStack(spacing: 6) {
-                if status.isThermalWarning {
-                    HStack(spacing: 3) {
-                        Image(systemName: "thermometer.high")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(status.thermalState == .critical ? "严重过热" : "机身偏热")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(status.thermalState == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.85))
-                    .clipShape(Capsule())
                 }
 
+                Spacer(minLength: 4)
+
+                // Bottom-Right: Always-Visible Remaining Recording Time (both standby and recording!)
                 if status.hasStorageEstimate {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 3.5) {
                         Image(systemName: "internaldrive")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(status.remainingMinutes >= 60
-                             ? "余\(status.remainingMinutes / 60)时\(status.remainingMinutes % 60)分"
-                             : "余约\(status.remainingMinutes)分")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(formatRemainingTime(status.remainingMinutes))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     }
-                    .foregroundColor(status.isLowStorage ? .orange : .white.opacity(0.85))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(status.isLowStorage ? Color.orange.opacity(0.22) : Color.black.opacity(0.48))
+                    .foregroundColor(status.isLowStorage ? .orange : .white.opacity(0.9))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(status.isLowStorage ? Color.orange.opacity(0.24) : Color.black.opacity(0.54))
                     .clipShape(Capsule())
                     .overlay(
                         Capsule().stroke(
-                            status.isLowStorage ? Color.orange.opacity(0.75) : Color.white.opacity(0.14),
-                            lineWidth: 0.8
+                            status.isLowStorage ? Color.orange.opacity(0.75) : Color.white.opacity(0.16),
+                            lineWidth: 0.9
                         )
                     )
-                }
-
-                if status.batteryLevel >= 0 {
-                    let pct = Int((status.batteryLevel * 100.0).rounded())
-                    HStack(spacing: 3) {
-                        Image(systemName: batteryIconName(percent: pct, charging: status.isCharging))
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("\(pct)%")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    }
-                    .foregroundColor(status.isLowBattery ? .white : (status.isCharging ? .green : .white.opacity(0.85)))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(status.isLowBattery ? Color.red.opacity(0.85) : Color.black.opacity(0.48))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(
-                            status.isLowBattery ? Color.red : Color.white.opacity(0.14),
-                            lineWidth: 0.8
-                        )
-                    )
+                    .allowsHitTesting(false)
                 }
             }
         }
     }
 
-    private func batteryIconName(percent: Int, charging: Bool) -> String {
-        if charging { return "battery.100.bolt" }
-        if percent <= 15 { return "battery.0" }
-        if percent <= 35 { return "battery.25" }
-        if percent <= 65 { return "battery.50" }
-        if percent <= 85 { return "battery.75" }
-        return "battery.100"
+    private var aeafBadgeLabel: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 9, weight: .bold))
+            Text("AE/AF锁")
+                .font(.system(size: 10, weight: .heavy))
+        }
+        .foregroundColor(.black)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3.5)
+        .background(Color.yellow)
+        .clipShape(Capsule())
+    }
+
+    private func formatRemainingTime(_ mins: Int) -> String {
+        let clamped = max(0, mins)
+        if clamped >= 60 {
+            let h = clamped / 60
+            let m = clamped % 60
+            return m == 0 ? "剩 \(h)h" : "剩 \(h)h\(m)m"
+        }
+        return "剩 \(clamped)m"
     }
 }
 
@@ -1686,7 +1687,7 @@ struct AudioMeterBadgeView: View {
                 }
             }
             .padding(.horizontal, isRecording ? 11 : 9)
-            .padding(.vertical, isRecording ? 7 : 6)
+            .padding(.vertical, isRecording ? 5.5 : 4.5)
             .background(isExternalWarning ? Color.red.opacity(0.9) : Color.black.opacity(isRecording ? 0.72 : 0.58))
             .clipShape(Capsule())
             .overlay(

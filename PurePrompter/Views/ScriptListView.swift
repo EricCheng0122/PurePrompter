@@ -1,8 +1,6 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import CoreImage
-import CoreImage.CIFilterBuiltins
 
 struct ScriptListView: View {
     @ObservedObject var store: ScriptStore
@@ -20,7 +18,6 @@ struct ScriptListView: View {
     @State private var editingScript: ScriptItem?
     @State private var isCreatingNew: Bool = false
     @State private var showFileImporter: Bool = false
-    @State private var showLocalTransferSheet: Bool = false
 
     @State private var pendingDeleteScript: ScriptItem? = nil
     @State private var pendingDeleteSession: String? = nil
@@ -84,7 +81,7 @@ struct ScriptListView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // 1. Top 4 Quick Entry Actions (File / LAN / Clipboard / New)
+                // 1. Top 3 Quick Entry Actions (File / Clipboard / New)
                 quickActionStrip
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
@@ -206,9 +203,6 @@ struct ScriptListView: View {
             ) { result in
                 handleFileImportResult(result)
             }
-            .sheet(isPresented: $showLocalTransferSheet) {
-                LocalTransferSheet(store: store)
-            }
             .sheet(item: $editingScript) { item in
                 ScriptEditorView(
                     existing: item,
@@ -313,7 +307,7 @@ struct ScriptListView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Top 4 Action Buttons
+    // MARK: - Top 3 Action Buttons
 
     private var quickActionStrip: some View {
         HStack(spacing: 8) {
@@ -324,15 +318,6 @@ struct ScriptListView: View {
                 isPrimary: true
             ) {
                 showFileImporter = true
-            }
-
-            quickActionButton(
-                icon: "wifi",
-                title: "局域网传稿",
-                accent: .cyan,
-                isPrimary: false
-            ) {
-                showLocalTransferSheet = true
             }
 
             quickActionButton(
@@ -612,7 +597,7 @@ struct ScriptListView: View {
             Text(isFiltered ? "当前筛选条件下没有脚本" : "暂无口播脚本")
                 .font(.headline)
                 .foregroundColor(.secondary)
-            Text(isFiltered ? "可清除搜索词或切换场次/产品线" : "支持直接导入 JSON/TXT、局域网电脑拖入或剪贴板批量拆条")
+            Text(isFiltered ? "可清除搜索词或切换场次/产品线" : "支持文件导入 JSON/TXT、微信/文件「用原感提词打开」或剪贴板批量拆条")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -683,150 +668,6 @@ struct ScriptListView: View {
             importFeedbackMessage = imported.summary
             showImportFeedbackAlert = true
         }
-    }
-}
-
-// MARK: - Local Wi-Fi Transfer & Backup Sheet
-
-private struct LocalTransferSheet: View {
-    @ObservedObject var store: ScriptStore
-    @StateObject private var server = LocalTransferServer()
-    @Environment(\.dismiss) private var dismiss
-    @State private var copiedAddress: Bool = false
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    // Status Card
-                    VStack(spacing: 10) {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(server.isRunning && server.serverURLString != nil ? Color.green : Color.orange)
-                                .frame(width: 10, height: 10)
-                            Text(server.isRunning && server.serverURLString != nil ? "局域网服务运行中" : "正在启动局域网服务...")
-                                .font(.system(size: 15, weight: .bold))
-                        }
-
-                        if let urlStr = server.serverURLString {
-                            VStack(spacing: 12) {
-                                Text(urlStr)
-                                    .font(.system(size: 20, weight: .heavy, design: .monospaced))
-                                    .foregroundColor(.yellow)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .frame(maxWidth: .infinity)
-                                    .background(Color.black.opacity(0.45))
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .stroke(Color.yellow.opacity(0.55), lineWidth: 1)
-                                    )
-
-                                if let qrImage = generateQRCode(from: urlStr) {
-                                    Image(uiImage: qrImage)
-                                        .interpolation(.none)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 156, height: 156)
-                                        .padding(10)
-                                        .background(Color.white)
-                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                }
-
-                                Button {
-                                    UIPasteboard.general.string = urlStr
-                                    copiedAddress = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                                        copiedAddress = false
-                                    }
-                                } label: {
-                                    Label(copiedAddress ? "已复制网址" : "复制局域网网址", systemImage: copiedAddress ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 14, weight: .bold))
-                                        .foregroundColor(.black)
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 38)
-                                        .background(Color.yellow)
-                                        .clipShape(Capsule())
-                                }
-                            }
-                        }
-
-                        if let err = server.errorMessage {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                                .multilineTextAlignment(.center)
-                        }
-
-                        if !server.lastEventMessage.isEmpty {
-                            Text(server.lastEventMessage)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.cyan)
-                                .multilineTextAlignment(.center)
-                                .padding(.top, 2)
-                        }
-                    }
-                    .padding(18)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.white.opacity(0.07))
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                    // Usage Guide
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("使用方式（同一 Wi-Fi / 热点下）")
-                            .font(.subheadline.bold())
-                            .foregroundColor(.white)
-                        Text("1. 在 Windows / Mac 浏览器输入上方网址")
-                        Text("2. 直接拖入筹备生成的 {MMDD}提词导入.json 或 {MMDD}题词.txt")
-                        Text("3. 也可在网页中一键「下载全部剧本 JSON 备份」，防止重装丢失")
-                        Text("4. 关闭本页面后局域网服务会自动停止，零后台耗电")
-                    }
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(Color.white.opacity(0.05))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .padding(16)
-            }
-            .navigationTitle("局域网传稿与备份")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("重启服务") {
-                        server.start(port: 8765)
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") {
-                        server.stop()
-                        dismiss()
-                    }
-                    .bold()
-                }
-            }
-            .onAppear {
-                ScriptImportBus.shared.attach(store: store)
-                server.start(port: 8765)
-            }
-            .onDisappear {
-                server.stop()
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-
-    private func generateQRCode(from string: String) -> UIImage? {
-        let context = CIContext()
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(string.utf8)
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
-        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage)
     }
 }
 

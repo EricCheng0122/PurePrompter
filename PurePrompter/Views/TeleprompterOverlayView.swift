@@ -3,7 +3,7 @@ import UIKit
 
 /// Smooth 60Hz CADisplayLink-driven teleprompter text view with:
 /// - Single-source-of-truth `ScriptTextParser` rendering (hook highlight, emphasis, dimmed stage directions)
-/// - First-line alignment directly inside the Line-2 reading guide band
+/// - First-line & active-line alignment pinned tightly inside the top eye-line reading guide band right under the front camera
 /// - Character-anchored scroll preservation on font/spacing/width changes
 /// - Real-time O(delta) read-text dimming (`0..<currentReadUTF16Offset`)
 /// - Full-area finger scrubbing synced back to `VoiceFollowEngine`
@@ -38,7 +38,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         textView.showsVerticalScrollIndicator = true
         textView.indicatorStyle = .white
         textView.alwaysBounceVertical = true
-        textView.textContainerInset = UIEdgeInsets(top: guideTopPadding + 4, left: 14, bottom: 180, right: 14)
+        textView.textContainerInset = UIEdgeInsets(top: guideTopPadding + 2, left: 14, bottom: 180, right: 14)
         textView.textContainer.lineFragmentPadding = 0
         textView.delegate = context.coordinator
 
@@ -51,7 +51,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         coordinator.guideTopPadding = guideTopPadding
         coordinator.guideHeight = guideHeight
 
-        let desiredTopInset = guideTopPadding + 4
+        let desiredTopInset = guideTopPadding + 2
         let desiredBottomInset = max(140, uiView.bounds.height * 0.72)
         let insetsChanged = abs(uiView.textContainerInset.top - desiredTopInset) > 1.0
             || abs(uiView.textContainerInset.bottom - desiredBottomInset) > 10.0
@@ -223,8 +223,8 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         private var isVoiceFollowing = false
 
         var voiceTargetOffsetY: CGFloat?
-        var guideTopPadding: CGFloat = 58
-        var guideHeight: CGFloat = 38
+        var guideTopPadding: CGFloat = 10
+        var guideHeight: CGFloat = 37
         var scrollSpeed: Double = 3.5
         var fontSize: Double = 28.0
         var lineSpacing: Double = 10.0
@@ -273,7 +273,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let caretRect = tv.caretRect(for: pos)
             guard caretRect.origin.y.isFinite else { return }
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
-            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 4), 0), maxOffsetY)
+            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 2), 0), maxOffsetY)
             tv.setContentOffset(CGPoint(x: 0, y: desiredY), animated: false)
         }
 
@@ -285,10 +285,10 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let caretRect = tv.caretRect(for: pos)
             guard caretRect.origin.y.isFinite else { return }
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
-            // Exact alignment: caret Y includes `textContainerInset.top == guideTopPadding + 4`,
-            // so subtracting `(guideTopPadding + 4)` pins the active spoken line directly into the yellow guide band
-            // while keeping the previous line cleanly visible in the Line-1 buffer above!
-            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 4), 0), maxOffsetY)
+            // Exact eye-line alignment: caret Y includes `textContainerInset.top == guideTopPadding + 2`,
+            // so subtracting `(guideTopPadding + 2)` pins the active spoken line directly into the top yellow guide band
+            // right underneath the Dynamic Island / front camera lens.
+            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 2), 0), maxOffsetY)
             voiceTargetOffsetY = desiredY
         }
 
@@ -471,28 +471,18 @@ struct TeleprompterOverlayView: View {
         return max(200, (containerWidth - 20) * ratio)
     }
 
-    private var approxLineHeight: CGFloat {
-        CGFloat(settings.fontSize) * 1.28 + CGFloat(settings.lineSpacing)
-    }
-
+    /// Tight top-line eye-line guide right under the front camera lens (zero wasted top void).
     private var guideTopPadding: CGFloat {
-        14 + approxLineHeight
+        10
     }
 
     private var guideHeight: CGFloat {
-        max(34, CGFloat(settings.fontSize) * 1.38)
+        max(32, CGFloat(settings.fontSize) * 1.32)
     }
 
     var body: some View {
         VStack(spacing: 4) {
-            // 1. Standby Compact Shoot-Queue Bar (hidden automatically during recording for pure frame)
-            if !isRecording {
-                standbyShootQueueBar
-                    .frame(width: activeWindowWidth)
-                    .transition(.opacity)
-            }
-
-            // 2. Centered Eye-Line Narrow-Column Prompt Window (pinned under front camera lens)
+            // 1. Centered Eye-Line Narrow-Column Prompt Window (pinned tightly right below front camera lens!)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(Color.black.opacity(settings.overlayOpacity))
@@ -504,7 +494,7 @@ struct TeleprompterOverlayView: View {
                             )
                     )
 
-                // Line-2 reading guide band (first line starts squarely INSIDE this band!)
+                // Top-line eye-line reading guide band (Line 1 starts squarely INSIDE this band right below the front camera!)
                 HStack(spacing: 5) {
                     Image(systemName: "arrowtriangle.right.fill")
                         .font(.system(size: 11, weight: .bold))
@@ -544,7 +534,7 @@ struct TeleprompterOverlayView: View {
             }
             .frame(width: activeWindowWidth, height: activePrompterHeight)
 
-            // 3. Honest Voice Error/Fallback Pill during recording (only if an actual issue occurs)
+            // 2. Honest Voice Error/Fallback Pill during recording (only if an actual issue occurs)
             if isRecording, let statusMsg = voiceState.statusMessage, !statusMsg.isEmpty {
                 Text(statusMsg)
                     .font(.system(size: 11, weight: .semibold))
@@ -557,7 +547,7 @@ struct TeleprompterOverlayView: View {
                     .allowsHitTesting(false)
             }
 
-            // 4. Standby Resize Handle + Precision Controls (completely hidden in Recording Pure Mode!)
+            // 3. Standby Resize Handle + Shoot-Queue Switcher + Precision Controls (auto-hidden in Recording Pure Mode!)
             if !isRecording {
                 standbyControlsSection
                     .transition(.opacity)
@@ -650,7 +640,7 @@ struct TeleprompterOverlayView: View {
     // MARK: - Standby Controls (Hidden During Recording)
 
     private var standbyControlsSection: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 7) {
             // Wide easy-to-grab resize strip (persists to UserDefaults ONLY on drag end!)
             HStack {
                 Spacer()
@@ -679,6 +669,10 @@ struct TeleprompterOverlayView: View {
                         liveDragHeight = nil
                     }
             )
+
+            // Compact Shoot-Queue Switcher moved BELOW prompt window (standby only, never pushes text away from front camera!)
+            standbyShootQueueBar
+                .frame(maxWidth: max(activeWindowWidth, 300))
 
             // Live voice recognition feedback / honest error pill
             if voiceState.isEnabled {
