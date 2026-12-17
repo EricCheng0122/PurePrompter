@@ -6,6 +6,29 @@
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
 	<string>原感提词</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>提词脚本 JSON</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.json</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>提词脚本文本</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,8 +45,12 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>原感提词需要访问前置摄像头，以原生 4K 60fps SDR 画质录制口播视频。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>原感提词需要访问局域网，用于同一 Wi-Fi 下通过电脑浏览器传输提词脚本和备份口播库。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>原感提词需要访问麦克风（含大疆等 Type-C 外接麦）进行录制与实时音量电平监测。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

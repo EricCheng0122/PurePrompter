@@ -7,29 +7,35 @@ private struct PendingFailedSave: Equatable {
     let errorMessage: String
 }
 
+/// PurePrompter v2.0 Main Camera Workspace.
+/// Strictly isolates all high-frequency states (`recordingStatus`, `audioMeter`, `levelMotionManager.hudState`,
+/// `voiceFollowEngine.state`) into dedicated leaf subviews so `MainCameraView.body` performs ZERO 1Hz redraws during recording (Iron Rule #7).
 struct MainCameraView: View {
     @Environment(\.scenePhase) private var scenePhase
+
     @StateObject private var settings = CameraSettings()
     @StateObject private var scriptStore = ScriptStore()
     @StateObject private var cameraManager = CameraManager()
     @StateObject private var photoManager = PhotoLibraryManager()
-    @State private var voiceFollowEngine = VoiceFollowEngine()
-    @State private var levelMotionManager = CameraLevelMotionManager()
+    @StateObject private var voiceFollowEngine = VoiceFollowEngine()
+    @StateObject private var levelMotionManager = CameraLevelMotionManager()
+    @StateObject private var prompterRuntime = PrompterRuntimeState()
+    @StateObject private var hardwareSync = CameraHardwareSyncCoordinator()
 
-    @State private var isPrompterScrolling = false
-    @State private var prompterResetToken = 0
+    @State private var prompterTotalHeight: CGFloat = 260
     @State private var showScriptsSheet = false
     @State private var showSettingsPanel = false
     @State private var settingsPanelTab: ProPanelTab = .whiteBalance
     @State private var showLastClipPlayer = false
     @State private var showAudioInputPicker = false
-    @State private var estimatedRemainingMinutes: Int? = nil
 
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
+    @State private var toastGeneration: Int = 0
     @State private var lastRecordTapTime: Date = .distantPast
     @State private var pendingFailedSave: PendingFailedSave?
     @State private var isRetryingSave: Bool = false
+    @State private var isRecoveringClipID: UUID? = nil
     @State private var hasTriggeredSequentialPhotosAuth: Bool = false
     @State private var showPhotosDeniedAlert: Bool = false
     @State private var showLimitedPhotosDeleteAlert: Bool = false
@@ -37,6 +43,7 @@ struct MainCameraView: View {
     @State private var showExternalMicNoSignalAlert: Bool = false
     @State private var externalMicNoSignalName: String = "外接麦克风"
 
+    /// Strictly honors user habit: teleprompter is front-camera only (never shown on rear lenses).
     private var isPrompterVisible: Bool {
         settings.selectedLens.isFront && (!showSettingsPanel || settingsPanelTab == .prompter)
     }
@@ -45,232 +52,216 @@ struct MainCameraView: View {
         cameraManager.isRecording || cameraManager.isStartingRecording
     }
 
+    private var currentScriptOrderBadge: String? {
+        guard !scriptStore.scripts.isEmpty,
+              let idx = scriptStore.currentIndex(of: scriptStore.activeScript?.id) else {
+            return nil
+        }
+        return String(format: "#%02d/%d", idx + 1, scriptStore.scripts.count)
+    }
+
+    private var hasNextScriptInQueue: Bool {
+        guard let idx = scriptStore.currentIndex(of: scriptStore.activeScript?.id) else { return false }
+        return idx + 1 < scriptStore.scripts.count
+    }
+
     var body: some View {
-        ZStack {
-            // 1. Full-screen Native 4K Camera Preview
-            CameraPreviewView(
-                session: cameraManager.session,
-                isSessionRunning: cameraManager.isSessionRunning,
-                onPreviewLayerReady: { layer in
-                    cameraManager.attachPreviewLayer(layer)
-                },
-                onTapToFocus: { devicePoint in
-                    cameraManager.focus(at: devicePoint)
-                }
-            )
-            .ignoresSafeArea()
+        GeometryReader { screenProxy in
+            let screenH = screenProxy.size.height
+            let safeTop = screenProxy.safeAreaInsets.top
+            let safeBottom = screenProxy.safeAreaInsets.bottom
 
-            // 1.5 Isolated Pro Dual-Axis Electronic Spirit Level HUD (120fps Canvas, zero MainCameraView redraws!)
-            // Shifts cleanly below teleprompter controls in front mode; returns to exact screen center in rear mode.
-            CameraLevelHUDView(
-                motion: levelMotionManager,
-                isRecording: isRecordEngaged,
-                isEnabled: settings.showSpiritLevel && cameraManager.isSessionRunning
-            )
-            .offset(y: isPrompterVisible ? min(175, CGFloat(settings.prompterHeight) * 0.45 + 48) : 0)
-            .animation(.easeInOut(duration: 0.22), value: isPrompterVisible)
-            .ignoresSafeArea()
+            ZStack {
+                // 1. Full-screen Native 4K Camera Preview with Tap-Focus, Long-Press AE/AF Lock, EV Pan & Pinch Zoom
+                IsolatedPreviewSurfaceView(
+                    cameraManager: cameraManager,
+                    status: cameraManager.recordingStatus,
+                    settings: settings,
+                    isRecording: isRecordEngaged
+                )
+                .ignoresSafeArea()
 
-            // 2. Main Overlay Stack
-            VStack(spacing: 0) {
-                topStatusBar
-                    .padding(.top, 4)
-                    .padding(.horizontal, 12)
+                // 1.25 Pure Preview-Only Composition Aids (Rule-of-Thirds Grid & Douyin/Xiaohongshu Safe Area)
+                CompositionOverlayView(
+                    showGrid: settings.showGrid,
+                    safetyGuideMode: settings.safetyGuideMode
+                )
+                .ignoresSafeArea()
 
-                // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
-                ExternalMicNoSignalBannerView(meter: cameraManager.audioMeter)
+                // 1.5 Isolated Pro Dual-Axis Electronic Spirit Level HUD (dynamically avoids real teleprompter height & bottom dock)
+                CameraLevelHUDView(
+                    motion: levelMotionManager,
+                    isRecording: isRecordEngaged,
+                    isEnabled: settings.showSpiritLevel && cameraManager.isSessionRunning && !showSettingsPanel
+                )
+                .offset(y: computedLevelHUDOffsetY(screenHeight: screenH, safeTop: safeTop, safeBottom: safeBottom))
+                .animation(.easeInOut(duration: 0.2), value: isPrompterVisible)
+                .ignoresSafeArea()
 
-                // Middle preview area: keeps TeleprompterOverlayView mounted across lens switches & settings drawer
-                // so scroll progress is preserved (hidden via opacity + allowsHitTesting and paused automatically).
-                ZStack(alignment: .top) {
-                    // Tapping open preview area closes the floating Pro Settings Drawer cleanly
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showSettingsPanel = false
+                // 1.75 1-Meter Readable 2pt Breathing Red Tally Border during Recording
+                RecordingTallyBorderView(isRecording: isRecordEngaged)
+                    .ignoresSafeArea()
+
+                // 2. Main Interactive Overlay Stack
+                VStack(spacing: 0) {
+                    // Top Status Bar (Standby risk-first bar vs Recording pure 1-meter readable HUD)
+                    topBarContainer
+                        .padding(.top, 4)
+                        .padding(.horizontal, 12)
+
+                    // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
+                    ExternalMicNoSignalBannerView(meter: cameraManager.audioMeter)
+
+                    // Startup Crash/Interruption Recovery Banner (standby only)
+                    if !isRecordEngaged, let firstRecovery = cameraManager.pendingRecoveryClips.first {
+                        pendingRecoveryBanner(
+                            clip: firstRecovery,
+                            totalCount: cameraManager.pendingRecoveryClips.count
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    // Middle Preview & Teleprompter Area
+                    // Keeps TeleprompterOverlayView mounted across lens switches so scroll position is never lost.
+                    ZStack(alignment: .top) {
+                        TeleprompterOverlayView(
+                            script: scriptStore.activeScript,
+                            scriptOrderBadge: currentScriptOrderBadge,
+                            isCurrentScriptDone: scriptStore.activeScript?.isDone ?? false,
+                            settings: settings,
+                            runtimeState: prompterRuntime,
+                            voiceFollowEngine: voiceFollowEngine,
+                            isRecording: isRecordEngaged,
+                            onOpenScriptList: { showScriptsSheet = true },
+                            onPreviousScript: {
+                                if let prev = scriptStore.selectPreviousScript() {
+                                    voiceFollowEngine.loadScript(prev)
+                                }
+                            },
+                            onNextScript: {
+                                if let next = scriptStore.selectNextScript() {
+                                    voiceFollowEngine.loadScript(next)
+                                }
+                            },
+                            onToggleVoiceFollow: {
+                                let nextEnabled = !voiceFollowEngine.state.isEnabled
+                                if nextEnabled {
+                                    prompterRuntime.isAutoScrolling = false
+                                    prompterRuntime.isPausedByUser = false
+                                    voiceFollowEngine.setPaused(false)
+                                }
+                                voiceFollowEngine.setEnabled(nextEnabled, script: scriptStore.activeScript)
+                            },
+                            onTotalHeightChange: { height in
+                                if abs(prompterTotalHeight - height) > 1.0 {
+                                    prompterTotalHeight = height
+                                }
                             }
-                        }
-                        .allowsHitTesting(showSettingsPanel)
-
-                    TeleprompterOverlayView(
-                        settings: settings,
-                        voiceState: voiceFollowEngine.state,
-                        script: scriptStore.activeScript,
-                        isScrolling: $isPrompterScrolling,
-                        resetToken: $prompterResetToken,
-                        isRecording: cameraManager.isRecording,
-                        onOpenScripts: { showScriptsSheet = true },
-                        onToggleVoiceFollow: {
-                            let nextEnabled = !voiceFollowEngine.state.isEnabled
-                            if nextEnabled {
-                                isPrompterScrolling = false
-                            }
-                            voiceFollowEngine.setEnabled(nextEnabled, script: scriptStore.activeScript)
-                        },
-                        onResetVoiceCursor: {
-                            voiceFollowEngine.resetToTop()
-                        },
-                        onManualScrollToUTF16Offset: { offset in
-                            voiceFollowEngine.syncCursorToUTF16Offset(offset)
-                        }
-                    )
-                    .padding(.top, 6)
-                    .opacity(isPrompterVisible ? 1 : 0)
+                        )
+                        .padding(.top, 6)
+                        .opacity(isPrompterVisible ? 1 : 0)
+                        .allowsHitTesting(isPrompterVisible)
+                        .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(isPrompterVisible)
-                    .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Interactive Camera Startup & Diagnostics Card (auto-hides as soon as 4K preview is live)
-                if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
-                    VStack(spacing: 10) {
-                        Text(cameraManager.startupStatusText ?? "\(settings.selectedLens.statusTag)相机待启动")
-                            .font(.subheadline.bold())
-                            .foregroundColor(.yellow)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("相机权限：\(cameraManager.videoAuthSummary)　麦克风：\(cameraManager.audioAuthSummary)")
-                            Text("当前镜头（\(settings.selectedLens.statusTag)）：\(cameraManager.detectedCameraSummary)")
-                        }
-                        .font(.caption.monospaced())
-                        .foregroundColor(.white.opacity(0.85))
-
-                        HStack(spacing: 10) {
-                            Button {
-                                cameraManager.start(with: settings, forcePrompt: true)
-                            } label: {
-                                Text("授权并开启相机")
-                                    .font(.subheadline.bold())
-                                    .foregroundColor(.black)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 44)
-                                    .background(Color.yellow)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                            }
-
-                            Button {
-                                cameraManager.startSessionDirectly(with: settings)
-                            } label: {
-                                Text("直连相机硬件")
-                                    .font(.subheadline.bold())
-                                    .foregroundColor(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 44)
-                                    .background(Color.white.opacity(0.18))
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(Color.black.opacity(0.78))
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
-                }
-
-                // Floating Toast Message (Saved / Deleted / Error)
-                if let toastMessage {
-                    Text(toastMessage)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(toastIsError ? Color.red.opacity(0.9) : Color.black.opacity(0.78))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                // Failed Photo Save Retry Banner (keeps temp file intact until retry succeeds)
-                if !isRecordEngaged, let failed = pendingFailedSave {
-                    failedSaveRetryBar(failed)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                if showSettingsPanel && !isRecordEngaged {
-                    // Floating translucent Pro Control Panel with unobstructed live 4K preview above
-                    CameraSettingsSheet(
-                        settings: settings,
-                        cameraManager: cameraManager,
-                        selectedTab: $settingsPanelTab,
-                        onClose: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showSettingsPanel = false
-                            }
-                        }
-                    )
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else {
-                    // Quick Review & One-Tap Delete Last Take Bar (Big thumb-friendly buttons!)
-                    if !isRecordEngaged, let clip = photoManager.lastClip {
-                        lastClipQuickActionBar(clip: clip)
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 10)
-                    }
-
-                    // Physical Lens Switcher Capsule (Front | 0.5x · 1x · 2x · 4x)
-                    if !isRecordEngaged && cameraManager.isSessionRunning {
-                        lensSwitcherBar
+                    // Interactive Camera Startup & Diagnostics Card (auto-hides once preview is live)
+                    if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
+                        cameraStartupDiagnosticsCard
+                            .padding(.horizontal, 16)
                             .padding(.bottom, 12)
                     }
 
-                    // Bottom Control Dock
-                    bottomControlBar
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 22)
-                }
-            }
-
-            // 3. Camera / Mic Permission Error Overlay
-            if let error = cameraManager.permissionError {
-                VStack(spacing: 16) {
-                    Image(systemName: "camera.fill")
-                        .font(.system(size: 42))
-                        .foregroundColor(.yellow)
-                    Text(error)
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                        .foregroundColor(.white)
-                    Button("前往系统设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
+                    // Floating Toast Message
+                    if let toastMessage {
+                        Text(toastMessage)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(toastIsError ? Color.red.opacity(0.92) : Color.black.opacity(0.8))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                            .padding(.bottom, 10)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.yellow)
-                    .foregroundColor(.black)
+
+                    // Failed Photo Save Retry Banner
+                    if !isRecordEngaged, let failed = pendingFailedSave {
+                        failedSaveRetryBar(failed)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 10)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+
+                    if showSettingsPanel && !isRecordEngaged {
+                        CameraSettingsSheet(
+                            settings: settings,
+                            cameraManager: cameraManager,
+                            selectedTab: $settingsPanelTab,
+                            onClose: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showSettingsPanel = false
+                                }
+                            }
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else {
+                        // Standby Quick Review Pill (no dangerous thumb-zone red delete button!)
+                        if !isRecordEngaged, let clip = photoManager.lastClip {
+                            lastClipReviewPill(clip: clip)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 10)
+                        }
+
+                        // Physical Lens Switcher Capsule (dynamically shows real telephoto zoom factor)
+                        if !isRecordEngaged && cameraManager.isSessionRunning {
+                            LensSwitcherBarView(
+                                availableLenses: cameraManager.availableLenses,
+                                selectedLens: settings.selectedLens,
+                                status: cameraManager.recordingStatus,
+                                onSelectLens: { lens in
+                                    switchToLens(lens)
+                                }
+                            )
+                            .padding(.bottom, 12)
+                        }
+
+                        // Bottom Shutter & Recording Dock
+                        bottomControlBar
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, max(12, safeBottom > 0 ? 14 : 20))
+                    }
                 }
-                .padding(28)
-                .background(Color.black.opacity(0.88))
-                .clipShape(RoundedRectangle(cornerRadius: 18))
-                .padding(24)
+
+                // 3. Camera / Mic Permission Error Overlay
+                if let error = cameraManager.permissionError {
+                    permissionErrorOverlay(error)
+                }
             }
         }
         .preferredColorScheme(.dark)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            ScriptImportBus.shared.attach(store: scriptStore)
+            hardwareSync.bind(settings: settings, cameraManager: cameraManager)
             setupRecordingCallbacks()
             cameraManager.refreshDiagnostics()
+            cameraManager.scanPendingRecoveryClips()
             levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 cameraManager.start(with: settings, forcePrompt: false)
             }
         }
         .onChange(of: isRecordEngaged) { _, engaged in
             levelMotionManager.updateState(isRecording: engaged, enabled: settings.showSpiritLevel)
-            if engaged {
-                estimatedRemainingMinutes = cameraManager.estimatedRemainingRecordingMinutes(for: settings.frameRate)
-            }
-        }
-        .onChange(of: cameraManager.recordingSeconds) { _, secs in
-            if cameraManager.isRecording && secs > 0 && secs % 15 == 0 {
-                estimatedRemainingMinutes = cameraManager.estimatedRemainingRecordingMinutes(for: settings.frameRate)
+            if engaged && showSettingsPanel {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showSettingsPanel = false
+                }
             }
         }
         .onChange(of: settings.showSpiritLevel) { _, enabled in
@@ -278,24 +269,34 @@ struct MainCameraView: View {
         }
         .onChange(of: isPrompterVisible) { _, visible in
             if !visible {
-                isPrompterScrolling = false
+                prompterRuntime.isAutoScrolling = false
                 if voiceFollowEngine.state.isEnabled {
                     voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
                 }
             }
         }
         .onChange(of: scriptStore.activeScript?.id) { _, _ in
-            voiceFollowEngine.updateScript(scriptStore.activeScript)
+            voiceFollowEngine.loadScript(scriptStore.activeScript)
         }
         .onChange(of: scriptStore.activeScript?.content) { _, _ in
-            voiceFollowEngine.updateScript(scriptStore.activeScript)
+            voiceFollowEngine.loadScript(scriptStore.activeScript)
+        }
+        .onReceive(ScriptImportBus.shared.$latestResult.compactMap { $0 }) { result in
+            if let firstID = result.firstImportedID {
+                scriptStore.selectedScriptID = firstID
+                voiceFollowEngine.loadScript(scriptStore.activeScript)
+            }
+            showToast("✓ \(result.summary)", isError: false)
+        }
+        .onReceive(ScriptImportBus.shared.$latestError.compactMap { $0 }) { errMsg in
+            showToast(errMsg, isError: true)
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 cameraManager.handleEnterForeground(with: settings)
                 levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
             } else if newPhase == .background {
-                isPrompterScrolling = false
+                prompterRuntime.pauseAll()
                 voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
                 levelMotionManager.stop()
                 cameraManager.handleEnterBackground()
@@ -303,17 +304,25 @@ struct MainCameraView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            isPrompterScrolling = false
+            prompterRuntime.pauseAll()
             voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
             levelMotionManager.stop()
+            hardwareSync.unbind()
             cameraManager.stop()
         }
         .sheet(isPresented: $showScriptsSheet) {
-            ScriptListView(store: scriptStore)
+            ScriptListView(
+                store: scriptStore,
+                selectedScriptID: $scriptStore.selectedScriptID,
+                onSelect: { selected in
+                    voiceFollowEngine.loadScript(selected)
+                }
+            )
         }
         .sheet(isPresented: $showAudioInputPicker) {
             AudioInputPickerSheet(
                 meter: cameraManager.audioMeter,
+                allowBluetoothAuto: settings.allowBluetoothHFPAuto,
                 onSelectInput: { uid, label in
                     cameraManager.selectAudioInput(uid: uid)
                     showToast("🎙 已切换拾音：\(label)", isError: false)
@@ -329,50 +338,55 @@ struct MainCameraView: View {
             if let clip = photoManager.lastClip {
                 LastClipPlayerView(
                     clip: clip,
-                    fetchAsset: { await photoManager.fetchAVAssetForLastClip() },
-                    onDelete: { await performDeleteLastClip() }
+                    scriptTitle: scriptStore.activeScript?.title,
+                    hasNextScript: hasNextScriptInQueue,
+                    fetchAsset: { await photoManager.fetchLastClipAVAsset() },
+                    onEnterPlayback: {
+                        prompterRuntime.pauseAll()
+                        voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
+                        levelMotionManager.stop()
+                        cameraManager.enterPlaybackMode()
+                    },
+                    onExitPlayback: {
+                        cameraManager.exitPlaybackMode()
+                        levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
+                    },
+                    onDelete: { await performDeleteLastClip() },
+                    onPassAndNextScript: scriptStore.activeScript != nil ? {
+                        handlePassAndAdvanceScript()
+                    } : nil
                 )
             }
         }
         .alert("未开启相册权限", isPresented: $showPhotosDeniedAlert) {
-            Button("去系统设置开启") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
+            Button("去系统设置开启") { openSystemSettings() }
             Button("稍后再说", role: .cancel) {}
         } message: {
             Text("录完视频将无法自动存入系统相册。建议前往「设置 → 原感提词 → 照片」开启完全访问，防止素材无法保存。")
         }
         .alert("相册权限受限，无法删除该视频", isPresented: $showLimitedPhotosDeleteAlert) {
-            Button("去系统设置修改") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
+            Button("去系统设置修改") { openSystemSettings() }
             Button("知道了", role: .cancel) {}
         } message: {
             Text("当前相册为「有限访问」权限，App 无权读取或删除刚刚保存的视频。请前往「设置 → 原感提词 → 照片」将权限改为「完全访问」。")
         }
         .alert("当前没有声音，录出来是无声视频", isPresented: $showNoAudioWarningAlert) {
             Button("去设置开启") {
-                isPrompterScrolling = false
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
+                prompterRuntime.isAutoScrolling = false
+                openSystemSettings()
             }
             Button("仍然录制") {
                 beginRecordingTake()
             }
             Button("取消", role: .cancel) {
-                isPrompterScrolling = false
+                prompterRuntime.isAutoScrolling = false
             }
         } message: {
             Text("未检测到可用的麦克风音频输入（可能未开启麦克风权限）。建议前往「设置 → 原感提词」开启麦克风后再拍，避免录出无声素材。")
         }
         .alert("外接麦没有声音波动！", isPresented: $showExternalMicNoSignalAlert) {
             Button("先去检查", role: .cancel) {
-                isPrompterScrolling = false
+                prompterRuntime.isAutoScrolling = false
             }
             Button("仍然录制") {
                 cameraManager.audioMeter.isNoSignalAlertDismissed = true
@@ -383,101 +397,138 @@ struct MainCameraView: View {
         }
     }
 
-    // MARK: - Top Pro Status (Independent Click-to-Tab Pills + Live Mic Meter)
-    private var topStatusBar: some View {
-        HStack(spacing: 6) {
-            // Pill 1: Resolution / FPS + Shutter -> Direct jump to "光与画质" Tab
-            Button {
-                guard !isRecordEngaged else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    if showSettingsPanel && settingsPanelTab == .exposure {
-                        showSettingsPanel = false
-                    } else {
-                        settingsPanelTab = .exposure
-                        showSettingsPanel = true
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(settings.frameRate.label)
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                    Text("·")
-                        .foregroundColor(.white.opacity(0.45))
-                    Text(compactShutterText)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.85))
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    (showSettingsPanel && settingsPanelTab == .exposure && !isRecordEngaged)
-                    ? Color.yellow.opacity(0.28)
-                    : Color.black.opacity(0.58)
-                )
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().stroke(
-                        (showSettingsPanel && settingsPanelTab == .exposure && !isRecordEngaged)
-                        ? Color.yellow.opacity(0.85)
-                        : Color.white.opacity(0.16),
-                        lineWidth: 1
-                    )
+    // MARK: - Dynamic Spirit Level Avoidance
+    private func computedLevelHUDOffsetY(screenHeight: CGFloat, safeTop: CGFloat, safeBottom: CGFloat) -> CGFloat {
+        guard isPrompterVisible else { return 0 }
+        let topBarEstimate: CGFloat = isRecordEngaged ? 46 : 74
+        let topOccupiedEnd = safeTop + topBarEstimate + prompterTotalHeight + 14
+        let bottomReserved: CGFloat = safeBottom + (isRecordEngaged ? 116 : (photoManager.lastClip != nil ? 210 : 156))
+        let freeBottom = max(topOccupiedEnd + 64, screenHeight - bottomReserved)
+        let targetCenterY = (topOccupiedEnd + freeBottom) * 0.5
+        let rawOffset = targetCenterY - (screenHeight * 0.5)
+        // Clamp so HUD stays gracefully within viewfinder bounds
+        return min(max(rawOffset, 40), screenHeight * 0.28)
+    }
+
+    // MARK: - Top Bar (Standby Risk-First vs Recording Pure State)
+    @ViewBuilder
+    private var topBarContainer: some View {
+        if isRecordEngaged {
+            // Recording Pure State: 1-meter readable large REC timer + enlarged L/R live mic meter
+            HStack(spacing: 10) {
+                RecordingTimerPillView(status: cameraManager.recordingStatus)
+                Spacer(minLength: 6)
+                AudioMeterBadgeView(
+                    meter: cameraManager.audioMeter,
+                    isRecording: true,
+                    onTapPicker: {}
                 )
             }
-            .buttonStyle(.plain)
-
-            // Pill 2: White Balance Kelvin -> Direct jump to "色温" Tab
-            Button {
-                guard !isRecordEngaged else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    if showSettingsPanel && settingsPanelTab == .whiteBalance {
-                        showSettingsPanel = false
-                    } else {
-                        settingsPanelTab = .whiteBalance
-                        showSettingsPanel = true
+        } else {
+            VStack(spacing: 6) {
+                // Row 1: Camera Quality + WB + Live L/R Audio Meter
+                HStack(spacing: 6) {
+                    // Pill 1: Resolution / Bitrate / Shutter -> Quality Tab
+                    Button {
+                        toggleSettingsTab(.exposure)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(settings.frameRate.label)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                            Text("·")
+                                .foregroundColor(.white.opacity(0.4))
+                            Text(settings.bitratePreset.label)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white.opacity(0.85))
+                            Text("·")
+                                .foregroundColor(.white.opacity(0.4))
+                            Text(compactShutterText)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.85))
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(
+                            (showSettingsPanel && settingsPanelTab == .exposure)
+                            ? Color.yellow.opacity(0.28)
+                            : Color.black.opacity(0.58)
+                        )
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(
+                                (showSettingsPanel && settingsPanelTab == .exposure)
+                                ? Color.yellow.opacity(0.85)
+                                : Color.white.opacity(0.16),
+                                lineWidth: 1
+                            )
+                        )
                     }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "thermometer.sun.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.75) : .orange)
-                    Text(cameraManager.activeKelvinLabel)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.9) : .orange)
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    (showSettingsPanel && settingsPanelTab == .whiteBalance && !isRecordEngaged)
-                    ? Color.orange.opacity(0.28)
-                    : Color.black.opacity(0.58)
-                )
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().stroke(
-                        (showSettingsPanel && settingsPanelTab == .whiteBalance && !isRecordEngaged)
-                        ? Color.orange.opacity(0.85)
-                        : Color.white.opacity(0.16),
-                        lineWidth: 1
+                    .buttonStyle(.plain)
+
+                    // Pill 2: White Balance Kelvin -> WB Tab
+                    Button {
+                        toggleSettingsTab(.whiteBalance)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "thermometer.sun.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.75) : .orange)
+                            Text(cameraManager.activeKelvinLabel)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(settings.wbMode == .auto ? .white.opacity(0.9) : .orange)
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            (showSettingsPanel && settingsPanelTab == .whiteBalance)
+                            ? Color.orange.opacity(0.28)
+                            : Color.black.opacity(0.58)
+                        )
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(
+                                (showSettingsPanel && settingsPanelTab == .whiteBalance)
+                                ? Color.orange.opacity(0.85)
+                                : Color.white.opacity(0.16),
+                                lineWidth: 1
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 4)
+
+                    AudioMeterBadgeView(
+                        meter: cameraManager.audioMeter,
+                        isRecording: false,
+                        onTapPicker: {
+                            cameraManager.refreshAvailableAudioInputs()
+                            showAudioInputPicker = true
+                        }
                     )
-                )
-            }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 4)
-
-            // Right: Isolated Live Mic Indicator + Dynamic Audio Level Bar (tap to choose USB / Bluetooth / iPhone mic!)
-            AudioMeterBadgeView(meter: cameraManager.audioMeter) {
-                if !isRecordEngaged {
-                    cameraManager.refreshAvailableAudioInputs()
-                    showAudioInputPicker = true
                 }
+
+                // Row 2: Isolated Risk-First Telemetry & Active Non-Default Status Badges
+                StandbyTelemetryStripView(
+                    status: cameraManager.recordingStatus,
+                    showGrid: settings.showGrid,
+                    safetyGuideMode: settings.safetyGuideMode,
+                    onTapUnlockAEAF: {
+                        cameraManager.unlockFocusAndExposure()
+                        showToast("已解除 AE/AF 锁定", isError: false)
+                    },
+                    onTapEV: {
+                        toggleSettingsTab(.exposure)
+                    },
+                    onTapComposition: {
+                        toggleSettingsTab(.composition)
+                    }
+                )
             }
         }
     }
@@ -486,11 +537,162 @@ struct MainCameraView: View {
         cameraManager.activeShutterLabel == "自动快门" ? "自动" : cameraManager.activeShutterLabel
     }
 
+    private func toggleSettingsTab(_ tab: ProPanelTab) {
+        guard !isRecordEngaged else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if showSettingsPanel && settingsPanelTab == tab {
+                showSettingsPanel = false
+            } else {
+                settingsPanelTab = tab
+                showSettingsPanel = true
+            }
+        }
+    }
+
+    // MARK: - Pending Crash Recovery Banner
+    private func pendingRecoveryBanner(clip: PendingRecoveryClip, totalCount: Int) -> some View {
+        let isBusy = (isRecoveringClipID == clip.id)
+        return HStack(spacing: 8) {
+            Image(systemName: "film.stack.fill")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(.yellow)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(totalCount > 1 ? "发现 \(totalCount) 条中断未入库素材" : "发现 1 条中断未入库素材")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.white)
+                Text("体积约 \(clip.formattedSize)，可一键抢救导入相册")
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.82))
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                guard !isBusy else { return }
+                cameraManager.discardPendingClip(clip)
+                showToast("已清理中断残留片段", isError: false)
+            } label: {
+                Text("忽略")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Color.white.opacity(0.16))
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+
+            Button {
+                guard !isBusy else { return }
+                isRecoveringClipID = clip.id
+                cameraManager.recoverPendingClip(clip, photoLibrary: photoManager) { success in
+                    isRecoveringClipID = nil
+                    if success {
+                        showToast("✓ 断片已抢救导入系统相册", isError: false)
+                    } else {
+                        showToast("导入失败，请检查相册完全访问权限后重试", isError: true)
+                    }
+                }
+            } label: {
+                Text(isBusy ? "导入中..." : "导入相册")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 11)
+                    .frame(height: 30)
+                    .background(Color.yellow)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.28))
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.yellow.opacity(0.65), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Camera Startup Diagnostics Card
+    private var cameraStartupDiagnosticsCard: some View {
+        VStack(spacing: 10) {
+            Text(cameraManager.startupStatusText ?? "\(settings.selectedLens.statusTag(telephotoZoomDisplay: cameraManager.recordingStatus.telephotoZoomDisplay))相机待启动")
+                .font(.subheadline.bold())
+                .foregroundColor(.yellow)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("相机权限：\(cameraManager.videoAuthSummary)　麦克风：\(cameraManager.audioAuthSummary)")
+                Text("当前镜头：\(cameraManager.detectedCameraSummary)")
+            }
+            .font(.caption.monospaced())
+            .foregroundColor(.white.opacity(0.85))
+
+            HStack(spacing: 10) {
+                Button {
+                    cameraManager.start(with: settings, forcePrompt: true)
+                } label: {
+                    Text("授权并开启相机")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color.yellow)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
+                Button {
+                    cameraManager.startSessionDirectly(with: settings)
+                } label: {
+                    Text("直连相机硬件")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color.white.opacity(0.18))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.black.opacity(0.78))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
+    }
+
+    // MARK: - Permission Error Overlay
+    private func permissionErrorOverlay(_ error: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 42))
+                .foregroundColor(.yellow)
+            Text(error)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+                .foregroundColor(.white)
+            Button("前往系统设置") {
+                openSystemSettings()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.yellow)
+            .foregroundColor(.black)
+        }
+        .padding(28)
+        .background(Color.black.opacity(0.88))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .padding(24)
+    }
+
     // MARK: - Failed Save Retry Bar
     private func failedSaveRetryBar(_ failed: PendingFailedSave) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("相册保存失败（素材已临时保留）")
+                Text("相册保存失败（素材已保留）")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(.white)
                 Text(failed.errorMessage)
@@ -502,9 +704,7 @@ struct MainCameraView: View {
             Spacer(minLength: 4)
 
             Button {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
+                openSystemSettings()
             } label: {
                 Text("去设置")
                     .font(.system(size: 12, weight: .semibold))
@@ -537,294 +737,230 @@ struct MainCameraView: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.25), lineWidth: 1))
     }
 
-    // MARK: - Large Thumb-Friendly Last Clip Bar (Review + One-Tap Delete)
-    private func lastClipQuickActionBar(clip: RecordedClipInfo) -> some View {
-        HStack(spacing: 10) {
-            // Review Last Clip Button
-            Button {
-                showLastClipPlayer = true
-            } label: {
-                HStack(spacing: 8) {
-                    if let thumb = clip.thumbnail {
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 34, height: 34)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .shadow(radius: 2)
-                            )
-                    } else {
-                        Image(systemName: "play.circle.fill")
-                            .font(.title3)
-                            .foregroundColor(.white)
-                    }
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("已存相册 · 回看")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.white)
-                        Text(formatDuration(clip.duration))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.75))
-                    }
+    // MARK: - Safe Quick Review Last Clip Pill (All Deletions Happen Safely Inside LastClipPlayerView!)
+    private func lastClipReviewPill(clip: RecordedClipInfo) -> some View {
+        Button {
+            showLastClipPlayer = true
+        } label: {
+            HStack(spacing: 10) {
+                if let thumb = clip.thumbnail {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .shadow(radius: 2)
+                        )
+                } else {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2)
+                        .foregroundColor(.yellow)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 50)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.black.opacity(0.68))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.2), lineWidth: 1))
-            }
 
-            // Big One-Tap Delete Last Take Button
-            Button {
-                Task { await performDeleteLastClip() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "trash.fill")
-                        .font(.system(size: 15, weight: .bold))
-                    Text("删刚拍废片")
-                        .font(.system(size: 14, weight: .bold))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("已存相册 · 点击精准复盘 / 过稿 / 删废片")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text("刚拍时长 \(formatDuration(clip.duration))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.75))
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 16)
-                .frame(height: 50)
-                .background(Color.red.opacity(0.88))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white.opacity(0.7))
             }
+            .padding(.horizontal, 12)
+            .frame(height: 50)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.68))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
+            )
         }
-    }
-
-    // MARK: - Sleek Native Physical Lens Switcher Bar
-    private var lensSwitcherBar: some View {
-        HStack(spacing: 4) {
-            ForEach(cameraManager.availableLenses) { lens in
-                let isSelected = (settings.selectedLens == lens)
-                Button {
-                    guard settings.selectedLens != lens else { return }
-                    let previousLens = settings.selectedLens
-                    triggerHaptic(.light)
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        settings.selectedLens = lens
-                        if !lens.isFront {
-                            isPrompterScrolling = false
-                        }
-                    }
-                    cameraManager.switchLens(to: lens, from: previousLens, settings: settings) { rollbackLens in
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            settings.selectedLens = rollbackLens
-                        }
-                        showToast("镜头切换失败，已保持原镜头", isError: true)
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        if lens.isFront {
-                            Image(systemName: "person.crop.rectangle")
-                                .font(.system(size: 11, weight: .bold))
-                        }
-                        Text(lens.shortLabel)
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                    }
-                    .padding(.horizontal, lens.isFront ? 11 : 10)
-                    .frame(height: 32)
-                    .background(isSelected ? Color.yellow : Color.clear)
-                    .foregroundColor(isSelected ? .black : .white.opacity(0.9))
-                    .clipShape(Capsule())
-                }
-
-                // Subtle divider between Front and Rear optical lenses
-                if lens.isFront && cameraManager.availableLenses.count > 1 {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.25))
-                        .frame(width: 1, height: 16)
-                        .padding(.horizontal, 2)
-                }
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.black.opacity(0.58))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+        .buttonStyle(.plain)
     }
 
     // MARK: - Bottom Main Shutter Dock
     private var bottomControlBar: some View {
-        VStack(spacing: 12) {
-            if cameraManager.isRecording {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 9, height: 9)
-                        Text(formatDuration(TimeInterval(cameraManager.recordingSeconds)))
-                            .font(.system(size: 16, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white)
+        HStack(alignment: .center) {
+            // Left Button
+            if !isRecordEngaged {
+                if settings.selectedLens.isFront {
+                    Button {
+                        showScriptsSheet = true
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "text.book.closed.fill")
+                                .font(.system(size: 22))
+                            Text("脚本")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 68, height: 58)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
-
-                    if let remMin = estimatedRemainingMinutes {
-                        Text("·")
-                            .foregroundColor(.white.opacity(0.45))
-                        Text(remMin >= 60 ? "余 \(remMin / 60)时\(remMin % 60)分" : "余约\(remMin)分")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundColor(remMin < 15 ? .orange : .white.opacity(0.82))
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        switchToLens(.front)
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                                .font(.system(size: 20))
+                            Text("回前置")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 68, height: 58)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.65))
-                .clipShape(Capsule())
+            } else if settings.selectedLens.isFront {
+                // Recording Pure State Left: Manual Reset-to-Top (only resets when actor intentionally taps)
+                Button {
+                    prompterRuntime.triggerResetToTop()
+                    voiceFollowEngine.resetToTop()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.up.to.line")
+                            .font(.system(size: 20, weight: .bold))
+                        Text("词回顶")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(width: 68, height: 58)
+                    .background(Color.black.opacity(0.62))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 68, height: 58)
             }
 
-            HStack(alignment: .center) {
-                // Left Button
-                if !isRecordEngaged {
-                    if settings.selectedLens.isFront {
-                        Button {
-                            showScriptsSheet = true
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: "text.book.closed.fill")
-                                    .font(.system(size: 22))
-                                Text("脚本")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundColor(.white)
-                            .frame(width: 68, height: 58)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                        }
+            Spacer()
+
+            // Center Big Record / Stop Button (Zero countdown — instant response!)
+            Button {
+                handleRecordButtonTap()
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(Color.white, lineWidth: 4.5)
+                        .frame(width: 80, height: 80)
+
+                    if isRecordEngaged {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.red)
+                            .frame(width: 34, height: 34)
+                            .opacity(cameraManager.isStartingRecording ? 0.72 : 1.0)
                     } else {
-                        // In Rear mode, quick 1-tap button back to Front + Teleprompter
-                        Button {
-                            let previousLens = settings.selectedLens
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                settings.selectedLens = .front
-                            }
-                            cameraManager.switchLens(to: .front, from: previousLens, settings: settings) { rollbackLens in
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    settings.selectedLens = rollbackLens
-                                }
-                                showToast("切换前置失败，已保持原镜头", isError: true)
-                            }
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
-                                    .font(.system(size: 20))
-                                Text("回前置")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundColor(.white)
-                            .frame(width: 68, height: 58)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                        }
-                    }
-                } else if settings.selectedLens.isFront {
-                    // During front recording: quick Reset-to-Top button on left
-                    Button {
-                        prompterResetToken += 1
-                        voiceFollowEngine.resetToTop()
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "arrow.up.to.line")
-                                .font(.system(size: 20, weight: .bold))
-                            Text("词回顶")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 58)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
-                } else {
-                    Color.clear.frame(width: 68, height: 58)
-                }
-
-                Spacer()
-
-                // Center Big Record / Stop Button (immediately reflects isStartingRecording to block double-taps)
-                Button {
-                    handleRecordButtonTap()
-                } label: {
-                    ZStack {
                         Circle()
-                            .stroke(Color.white, lineWidth: 4.5)
-                            .frame(width: 80, height: 80)
-
-                        if isRecordEngaged {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.red)
-                                .frame(width: 34, height: 34)
-                                .opacity(cameraManager.isStartingRecording ? 0.72 : 1.0)
-                        } else {
-                            Circle()
-                                .fill(Color.red)
-                                .frame(width: 64, height: 64)
-                        }
+                            .fill(Color.red)
+                            .frame(width: 64, height: 64)
                     }
                 }
-                .disabled(cameraManager.isStartingRecording)
+            }
+            .buttonStyle(.plain)
+            .disabled(cameraManager.isStartingRecording)
 
-                Spacer()
+            Spacer()
 
-                // Right Button
-                if !isRecordEngaged {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showSettingsPanel = true
-                        }
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 22))
-                            Text("参数")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 58)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+            // Right Button
+            if !isRecordEngaged {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showSettingsPanel = true
                     }
-                } else if settings.selectedLens.isFront {
-                    Button {
-                        isPrompterScrolling.toggle()
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: isPrompterScrolling ? "pause.fill" : "play.fill")
-                                .font(.system(size: 20, weight: .bold))
-                            Text(isPrompterScrolling ? "停滚" : "续滚")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(isPrompterScrolling ? .black : .white)
-                        .frame(width: 68, height: 58)
-                        .background(isPrompterScrolling ? Color.yellow : Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 22))
+                        Text("参数")
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                } else {
-                    Color.clear.frame(width: 68, height: 58)
+                    .foregroundColor(.white)
+                    .frame(width: 68, height: 58)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
+                .buttonStyle(.plain)
+            } else if settings.selectedLens.isFront {
+                // Recording Pure State Right: Unified Pause/Resume (controls active Voice Follow OR Auto-Scroll cleanly!)
+                RecordingUnifiedPauseButton(
+                    runtimeState: prompterRuntime,
+                    voiceState: voiceFollowEngine.state,
+                    onTogglePause: {
+                        toggleUnifiedPrompterPause()
+                    }
+                )
+            } else {
+                Color.clear.frame(width: 68, height: 58)
             }
         }
     }
 
     // MARK: - Actions
+    private func switchToLens(_ lens: CameraLensOption) {
+        guard settings.selectedLens != lens else { return }
+        let previousLens = settings.selectedLens
+        if !isRecordEngaged {
+            triggerStandbyHaptic(.light)
+        }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            settings.selectedLens = lens
+            if !lens.isFront {
+                prompterRuntime.isAutoScrolling = false
+            }
+        }
+        cameraManager.switchLens(to: lens, from: previousLens, settings: settings) { rollbackLens in
+            withAnimation(.easeInOut(duration: 0.18)) {
+                settings.selectedLens = rollbackLens
+            }
+            showToast("镜头切换失败，已保持原镜头", isError: true)
+        }
+    }
+
+    private func toggleUnifiedPrompterPause() {
+        if voiceFollowEngine.state.isEnabled {
+            let nextPaused = !voiceFollowEngine.state.isPaused
+            voiceFollowEngine.setPaused(nextPaused)
+            prompterRuntime.isPausedByUser = nextPaused
+            prompterRuntime.isAutoScrolling = false
+        } else {
+            if prompterRuntime.isAutoScrolling {
+                prompterRuntime.pauseAll()
+            } else {
+                prompterRuntime.resumeAutoScroll()
+            }
+        }
+    }
+
     private func handleRecordButtonTap() {
-        // Ignore rapid taps while startRecording is still initializing
         guard !cameraManager.isStartingRecording else { return }
 
-        // 0.35s debounce prevents accidental double-tap creating 0-second broken clips
         let now = Date()
         guard now.timeIntervalSince(lastRecordTapTime) >= 0.35 else { return }
         lastRecordTapTime = now
 
         if cameraManager.isRecording {
-            triggerHaptic(.medium)
-            isPrompterScrolling = false
+            // Iron Rule #8: strictly NO haptic motor burst while recording is stopping/finalizing audio!
+            prompterRuntime.isAutoScrolling = false
+            prompterRuntime.isPausedByUser = false
+            voiceFollowEngine.setPaused(false)
             cameraManager.stopRecording()
             return
         }
@@ -835,10 +971,8 @@ struct MainCameraView: View {
             return
         }
 
-        // Enter intermediate starting state immediately so rapid taps cannot race before didStartRecordingTo
         cameraManager.isStartingRecording = true
 
-        // Validate microphone permission, active audio connection & external mic signal before starting recording
         cameraManager.checkAudioReadyForRecording { status in
             guard !cameraManager.isRecording && cameraManager.isSessionRunning else {
                 cameraManager.isStartingRecording = false
@@ -850,12 +984,13 @@ struct MainCameraView: View {
                 beginRecordingTake()
             case .noAudioInput:
                 cameraManager.isStartingRecording = false
-                isPrompterScrolling = false
+                prompterRuntime.isAutoScrolling = false
                 showNoAudioWarningAlert = true
             case .externalMicNoSignal(let micName):
                 cameraManager.isStartingRecording = false
-                isPrompterScrolling = false
+                prompterRuntime.isAutoScrolling = false
                 externalMicNoSignalName = micName
+                // Standby warning haptic (not recording yet)
                 let generator = UINotificationFeedbackGenerator()
                 generator.notificationOccurred(.warning)
                 showExternalMicNoSignalAlert = true
@@ -869,39 +1004,62 @@ struct MainCameraView: View {
             return
         }
         cameraManager.isStartingRecording = true
-        triggerHaptic(.medium)
+        // Strictly NO countdown — instant take start!
         if settings.selectedLens.isFront {
+            // Respect user's jump-cut habit: only reset to top if explicitly enabled (default false)
             if settings.autoResetOnNewTake {
-                prompterResetToken += 1
+                prompterRuntime.triggerResetToTop()
                 voiceFollowEngine.resetToTop()
             }
-            if !voiceFollowEngine.state.isEnabled {
-                isPrompterScrolling = true
+            prompterRuntime.isPausedByUser = false
+            if voiceFollowEngine.state.isEnabled {
+                voiceFollowEngine.setPaused(false)
+                prompterRuntime.isAutoScrolling = false
+            } else {
+                prompterRuntime.resumeAutoScroll()
             }
         }
         cameraManager.startRecording(settings: settings)
     }
 
-    private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+    private func handlePassAndAdvanceScript() {
+        guard let current = scriptStore.activeScript else { return }
+        scriptStore.setDone(id: current.id, isDone: true)
+        if let next = scriptStore.selectNextScript() {
+            voiceFollowEngine.loadScript(next)
+            showToast("✓ 已过稿，切至下一条：\(next.title)", isError: false)
+        } else {
+            showToast("🎉 当前队列全部口播已过稿！", isError: false)
+        }
+    }
+
+    private func triggerStandbyHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard !isRecordEngaged else { return }
         let generator = UIImpactFeedbackGenerator(style: style)
         generator.impactOccurred()
     }
 
+    private func openSystemSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+
     private func setupRecordingCallbacks() {
-        // Capture Bindings and weak references instead of `self` to avoid strong reference cycles with cameraManager
-        let scrollingBinding = $isPrompterScrolling
+        let runtime = prompterRuntime
+        let engine = voiceFollowEngine
         let hasTriggeredPhotosBinding = $hasTriggeredSequentialPhotosAuth
         let showPhotosDeniedBinding = $showPhotosDeniedAlert
         let retryingSaveBinding = $isRetryingSave
         let failedSaveBinding = $pendingFailedSave
         let toastMessageBinding = $toastMessage
         let toastIsErrorBinding = $toastIsError
+        let toastGenBinding = $toastGeneration
 
         cameraManager.onCameraAndMicPermissionsReady = { [weak photoManager] in
             guard !hasTriggeredPhotosBinding.wrappedValue else { return }
             hasTriggeredPhotosBinding.wrappedValue = true
             Task {
-                // Brief pause after camera/mic TCC completion to guarantee strictly sequential system prompts
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard let photoManager else { return }
                 let status = await photoManager.requestPermissionSequentiallyIfNotDetermined()
@@ -912,8 +1070,9 @@ struct MainCameraView: View {
                 }
             }
         }
-        let engine = voiceFollowEngine
-        engine.updateScript(scriptStore.activeScript)
+
+        engine.loadScript(scriptStore.activeScript)
+
         cameraManager.onAudioSampleBufferForSpeech = { sampleBuffer in
             engine.appendAudioSampleBuffer(sampleBuffer)
         }
@@ -921,12 +1080,18 @@ struct MainCameraView: View {
             engine.handleAudioRouteChanged()
         }
         cameraManager.onSessionInterrupted = {
-            scrollingBinding.wrappedValue = false
+            DispatchQueue.main.async {
+                runtime.pauseAll()
+            }
         }
         cameraManager.onRecordingFinished = { [weak cameraManager, weak photoManager] fileURL, duration, wasInterrupted in
-            guard let photoManager else { return }
+            guard let photoManager else {
+                cameraManager?.notifyBackgroundSaveCompleted()
+                return
+            }
             let resolutionLabel = cameraManager?.activeResolutionLabel ?? "4K SDR"
             Self.saveRecordedClipToPhotos(
+                cameraManager: cameraManager,
                 photoManager: photoManager,
                 fileURL: fileURL,
                 duration: duration,
@@ -935,27 +1100,53 @@ struct MainCameraView: View {
                 isRetryingSave: retryingSaveBinding,
                 pendingFailedSave: failedSaveBinding,
                 toastMessage: toastMessageBinding,
-                toastIsError: toastIsErrorBinding
+                toastIsError: toastIsErrorBinding,
+                toastGeneration: toastGenBinding
             )
         }
         cameraManager.onRecordingError = { [weak cameraManager] msg in
             cameraManager?.isStartingRecording = false
-            scrollingBinding.wrappedValue = false
-            Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+            runtime.isAutoScrolling = false
+            Self.presentToast(
+                msg,
+                isError: true,
+                toastMessage: toastMessageBinding,
+                toastIsError: toastIsErrorBinding,
+                toastGeneration: toastGenBinding
+            )
         }
         cameraManager.onLowDiskSpaceWarning = { msg in
-            Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+            Self.presentToast(
+                msg,
+                isError: true,
+                toastMessage: toastMessageBinding,
+                toastIsError: toastIsErrorBinding,
+                toastGeneration: toastGenBinding
+            )
         }
         scriptStore.onStorageError = { msg in
-            Self.presentToast(msg, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+            Self.presentToast(
+                msg,
+                isError: true,
+                toastMessage: toastMessageBinding,
+                toastIsError: toastIsErrorBinding,
+                toastGeneration: toastGenBinding
+            )
         }
         if let existingScriptErr = scriptStore.storageErrorMessage {
-            Self.presentToast(existingScriptErr, isError: true, toastMessage: toastMessageBinding, toastIsError: toastIsErrorBinding)
+            Self.presentToast(
+                existingScriptErr,
+                isError: true,
+                toastMessage: toastMessageBinding,
+                toastIsError: toastIsErrorBinding,
+                toastGeneration: toastGenBinding
+            )
         }
     }
 
     private func saveRecordedClipToPhotos(fileURL: URL, duration: TimeInterval, wasInterrupted: Bool) {
         Self.saveRecordedClipToPhotos(
+            cameraManager: cameraManager,
             photoManager: photoManager,
             fileURL: fileURL,
             duration: duration,
@@ -964,11 +1155,13 @@ struct MainCameraView: View {
             isRetryingSave: $isRetryingSave,
             pendingFailedSave: $pendingFailedSave,
             toastMessage: $toastMessage,
-            toastIsError: $toastIsError
+            toastIsError: $toastIsError,
+            toastGeneration: $toastGeneration
         )
     }
 
     private static func saveRecordedClipToPhotos(
+        cameraManager: CameraManager?,
         photoManager: PhotoLibraryManager,
         fileURL: URL,
         duration: TimeInterval,
@@ -977,9 +1170,13 @@ struct MainCameraView: View {
         isRetryingSave: Binding<Bool>,
         pendingFailedSave: Binding<PendingFailedSave?>,
         toastMessage: Binding<String?>,
-        toastIsError: Binding<Bool>
+        toastIsError: Binding<Bool>,
+        toastGeneration: Binding<Int>
     ) {
         Task {
+            defer {
+                cameraManager?.notifyBackgroundSaveCompleted()
+            }
             do {
                 _ = try await photoManager.saveVideoToPhotos(fileURL: fileURL, duration: duration)
                 await MainActor.run {
@@ -988,7 +1185,13 @@ struct MainCameraView: View {
                         pendingFailedSave.wrappedValue = nil
                     }
                     let prefix = wasInterrupted ? "✓ 因中断已自动保存至相册" : "✓ 已自动存进系统相册"
-                    Self.presentToast("\(prefix)（\(resolutionLabel)）", isError: false, toastMessage: toastMessage, toastIsError: toastIsError)
+                    Self.presentToast(
+                        "\(prefix)（\(resolutionLabel)）",
+                        isError: false,
+                        toastMessage: toastMessage,
+                        toastIsError: toastIsError,
+                        toastGeneration: toastGeneration
+                    )
                 }
             } catch {
                 await MainActor.run {
@@ -998,45 +1201,64 @@ struct MainCameraView: View {
                         duration: duration,
                         errorMessage: error.localizedDescription
                     )
-                    Self.presentToast(error.localizedDescription, isError: true, toastMessage: toastMessage, toastIsError: toastIsError)
+                    Self.presentToast(
+                        error.localizedDescription,
+                        isError: true,
+                        toastMessage: toastMessage,
+                        toastIsError: toastIsError,
+                        toastGeneration: toastGeneration
+                    )
                 }
             }
         }
     }
 
-    private func performDeleteLastClip() async {
+    /// Returns `true` ONLY when the video was genuinely deleted from Photos.
+    /// Respects user habit: deleting a bad take NEVER auto-resets teleprompter to top.
+    private func performDeleteLastClip() async -> Bool {
         let result = await photoManager.deleteLastClip()
-        await MainActor.run {
+        return await MainActor.run {
             switch result {
             case .deleted:
-                showToast("🗑 已从相册删除废片", isError: false)
+                showToast("🗑 已从相册删除废片，随时重拍", isError: false)
+                return true
             case .cancelledOrFailed:
                 showToast("已取消删除", isError: false)
+                return false
             case .limitedAccessBlocked:
                 showLimitedPhotosDeleteAlert = true
+                return false
             }
         }
     }
 
     private func showToast(_ text: String, isError: Bool) {
-        Self.presentToast(text, isError: isError, toastMessage: $toastMessage, toastIsError: $toastIsError)
+        Self.presentToast(
+            text,
+            isError: isError,
+            toastMessage: $toastMessage,
+            toastIsError: $toastIsError,
+            toastGeneration: $toastGeneration
+        )
     }
 
     private static func presentToast(
         _ text: String,
         isError: Bool,
         toastMessage: Binding<String?>,
-        toastIsError: Binding<Bool>
+        toastIsError: Binding<Bool>,
+        toastGeneration: Binding<Int>
     ) {
+        toastGeneration.wrappedValue += 1
+        let gen = toastGeneration.wrappedValue
         withAnimation {
             toastMessage.wrappedValue = text
             toastIsError.wrappedValue = isError
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
+            guard toastGeneration.wrappedValue == gen else { return }
             withAnimation {
-                if toastMessage.wrappedValue == text {
-                    toastMessage.wrappedValue = nil
-                }
+                toastMessage.wrappedValue = nil
             }
         }
     }
@@ -1049,11 +1271,345 @@ struct MainCameraView: View {
     }
 }
 
-// MARK: - Isolated Audio Meter Capsule (Only this tiny view updates with mic level!)
+// MARK: - Isolated Preview Surface (keeps AE/AF & EV updates out of MainCameraView)
+private struct IsolatedPreviewSurfaceView: View {
+    let cameraManager: CameraManager
+    @ObservedObject var status: RecordingStatusModel
+    @ObservedObject var settings: CameraSettings
+    let isRecording: Bool
+
+    var body: some View {
+        CameraPreviewView(
+            session: cameraManager.session,
+            isSessionRunning: cameraManager.isSessionRunning,
+            isRecording: isRecording,
+            isRearLens: !settings.selectedLens.isFront,
+            isAEAFLocked: status.isAEAFLocked,
+            currentEVBias: settings.exposureBias,
+            lensChangeToken: settings.selectedLens,
+            onPreviewLayerReady: { layer in
+                cameraManager.attachPreviewLayer(layer)
+            },
+            onTapToFocus: { devicePoint in
+                if status.isAEAFLocked {
+                    cameraManager.unlockFocusAndExposure()
+                }
+                return cameraManager.focusAndExpose(at: devicePoint)
+            },
+            onLongPressToLock: { devicePoint in
+                cameraManager.lockFocusAndExposure(at: devicePoint)
+            },
+            onAdjustEV: { ev in
+                settings.exposureBias = ev
+                cameraManager.setEVBias(ev)
+            },
+            onQueryCurrentZoom: {
+                cameraManager.currentZoomFactor()
+            },
+            onPinchZoom: { factor in
+                cameraManager.setPinchZoom(factor: factor)
+            }
+        )
+    }
+}
+
+// MARK: - Isolated 2pt Breathing Red Tally Border (1-Meter Readability)
+private struct RecordingTallyBorderView: View {
+    let isRecording: Bool
+    @State private var isBright = true
+
+    var body: some View {
+        if isRecording {
+            RoundedRectangle(cornerRadius: 0)
+                .strokeBorder(Color.red.opacity(isBright ? 0.92 : 0.45), lineWidth: 2.5)
+                .allowsHitTesting(false)
+                .onAppear {
+                    isBright = true
+                    withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                        isBright = false
+                    }
+                }
+                .onDisappear {
+                    isBright = true
+                }
+        }
+    }
+}
+
+// MARK: - Isolated Recording Timer Pill (Only THIS view redraws at 1Hz!)
+private struct RecordingTimerPillView: View {
+    @ObservedObject var status: RecordingStatusModel
+    @State private var dotPulse = true
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(Color.red)
+                .frame(width: 11, height: 11)
+                .opacity(dotPulse ? 1.0 : 0.35)
+
+            Text(status.formattedDuration)
+                .font(.system(size: 19, weight: .heavy, design: .monospaced))
+                .foregroundColor(.white)
+
+            if status.hasStorageEstimate {
+                Text("·")
+                    .foregroundColor(.white.opacity(0.45))
+                Text(formatRemainingMinutes(status.remainingMinutes))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundColor(status.isLowStorage ? .orange : .white.opacity(0.85))
+            }
+
+            if status.isThermalWarning {
+                Image(systemName: "thermometer.high")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.orange)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.72))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.red.opacity(0.75), lineWidth: 1.4))
+        .onAppear {
+            dotPulse = true
+            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
+                dotPulse = false
+            }
+        }
+        .onDisappear {
+            dotPulse = true
+        }
+    }
+
+    private func formatRemainingMinutes(_ mins: Int) -> String {
+        if mins >= 60 {
+            return "余\(mins / 60)h\(mins % 60)m"
+        }
+        return "余\(mins)分"
+    }
+}
+
+// MARK: - Isolated Standby Telemetry & Non-Default Risk Badges Strip
+private struct StandbyTelemetryStripView: View {
+    @ObservedObject var status: RecordingStatusModel
+    let showGrid: Bool
+    let safetyGuideMode: SafetyGuideMode
+    let onTapUnlockAEAF: () -> Void
+    let onTapEV: () -> Void
+    let onTapComposition: () -> Void
+
+    var body: some View {
+        HStack(spacing: 5) {
+            // Left: Active Non-Default Status Badges
+            if status.isAEAFLocked {
+                Button(action: onTapUnlockAEAF) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("AE/AF锁")
+                            .font(.system(size: 10, weight: .heavy))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Color.yellow)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if abs(status.currentEVOffset) >= 0.05 {
+                Button(action: onTapEV) {
+                    Text(String(format: "EV%+.1f", status.currentEVOffset))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.yellow.opacity(0.6), lineWidth: 0.9))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if safetyGuideMode != .none || showGrid {
+                Button(action: onTapComposition) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "grid")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(safetyGuideMode != .none ? safetyGuideMode.label : "网格")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundColor(.white.opacity(0.9))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Color.black.opacity(0.5))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
+
+            // Right: Always-Visible Risk Telemetry (Remaining Recording Minutes + Battery + Thermal)
+            HStack(spacing: 6) {
+                if status.isThermalWarning {
+                    HStack(spacing: 3) {
+                        Image(systemName: "thermometer.high")
+                            .font(.system(size: 10, weight: .bold))
+                        Text(status.thermalState == .critical ? "严重过热" : "机身偏热")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(status.thermalState == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.85))
+                    .clipShape(Capsule())
+                }
+
+                if status.hasStorageEstimate {
+                    HStack(spacing: 3) {
+                        Image(systemName: "internaldrive")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(status.remainingMinutes >= 60
+                             ? "余\(status.remainingMinutes / 60)时\(status.remainingMinutes % 60)分"
+                             : "余约\(status.remainingMinutes)分")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundColor(status.isLowStorage ? .orange : .white.opacity(0.85))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(status.isLowStorage ? Color.orange.opacity(0.22) : Color.black.opacity(0.48))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            status.isLowStorage ? Color.orange.opacity(0.75) : Color.white.opacity(0.14),
+                            lineWidth: 0.8
+                        )
+                    )
+                }
+
+                if status.batteryLevel >= 0 {
+                    let pct = Int((status.batteryLevel * 100.0).rounded())
+                    HStack(spacing: 3) {
+                        Image(systemName: batteryIconName(percent: pct, charging: status.isCharging))
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("\(pct)%")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundColor(status.isLowBattery ? .white : (status.isCharging ? .green : .white.opacity(0.85)))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(status.isLowBattery ? Color.red.opacity(0.85) : Color.black.opacity(0.48))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            status.isLowBattery ? Color.red : Color.white.opacity(0.14),
+                            lineWidth: 0.8
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private func batteryIconName(percent: Int, charging: Bool) -> String {
+        if charging { return "battery.100.bolt" }
+        if percent <= 15 { return "battery.0" }
+        if percent <= 35 { return "battery.25" }
+        if percent <= 65 { return "battery.50" }
+        if percent <= 85 { return "battery.75" }
+        return "battery.100"
+    }
+}
+
+// MARK: - Isolated Dynamic Physical Lens Switcher Bar
+private struct LensSwitcherBarView: View {
+    let availableLenses: [CameraLensOption]
+    let selectedLens: CameraLensOption
+    @ObservedObject var status: RecordingStatusModel
+    let onSelectLens: (CameraLensOption) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(availableLenses) { lens in
+                let isSelected = (selectedLens == lens)
+                Button {
+                    onSelectLens(lens)
+                } label: {
+                    HStack(spacing: 3) {
+                        if lens.isFront {
+                            Image(systemName: "person.crop.rectangle")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        Text(lens.shortLabel(telephotoZoomDisplay: status.telephotoZoomDisplay))
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                    }
+                    .padding(.horizontal, lens.isFront ? 11 : 10)
+                    .frame(height: 34)
+                    .background(isSelected ? Color.yellow : Color.clear)
+                    .foregroundColor(isSelected ? .black : .white.opacity(0.92))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if lens.isFront && availableLenses.count > 1 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.25))
+                        .frame(width: 1, height: 16)
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.58))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+    }
+}
+
+// MARK: - Isolated Recording Unified Pause/Resume Button (Controls Voice Follow OR Auto-Scroll!)
+private struct RecordingUnifiedPauseButton: View {
+    @ObservedObject var runtimeState: PrompterRuntimeState
+    @ObservedObject var voiceState: VoiceFollowState
+    let onTogglePause: () -> Void
+
+    private var isPausedNow: Bool {
+        if voiceState.isEnabled {
+            return voiceState.isPaused
+        }
+        return !runtimeState.isAutoScrolling
+    }
+
+    var body: some View {
+        Button(action: onTogglePause) {
+            VStack(spacing: 4) {
+                Image(systemName: isPausedNow ? "play.fill" : "pause.fill")
+                    .font(.system(size: 20, weight: .bold))
+                Text(isPausedNow ? "继续" : "暂停")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundColor(isPausedNow ? .black : .white)
+            .frame(width: 68, height: 58)
+            .background(isPausedNow ? Color.yellow : Color.black.opacity(0.62))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(isPausedNow ? Color.yellow : Color.white.opacity(0.18), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Isolated Upgraded L/R Stereo Audio Meter Capsule (1-Meter Readable During Recording!)
 struct AudioMeterBadgeView: View {
     @ObservedObject var meter: AudioMeterModel
+    let isRecording: Bool
     let onTapPicker: () -> Void
-    private let segmentCount = 10
 
     private var isExternalWarning: Bool {
         meter.isExternalMic && meter.isExternalMicNoSignal
@@ -1077,8 +1633,13 @@ struct AudioMeterBadgeView: View {
         }
     }
 
+    private var anyClipping: Bool {
+        meter.isClipping || meter.leftClipping || meter.rightClipping
+    }
+
     var body: some View {
         Button {
+            guard !isRecording else { return }
             if isExternalWarning && meter.isNoSignalAlertDismissed {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     meter.isNoSignalAlertDismissed = false
@@ -1086,55 +1647,119 @@ struct AudioMeterBadgeView: View {
             }
             onTapPicker()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: isRecording ? 7 : 5) {
                 Image(systemName: activeIconName)
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: isRecording ? 14 : 12, weight: .bold))
                     .foregroundColor(accentColor)
 
                 Text(isExternalWarning ? "无波动" : meter.micName)
-                    .font(.system(size: 11, weight: isExternalWarning ? .bold : .semibold))
-                    .foregroundColor(isExternalWarning ? .white : (meter.isExternalMic ? accentColor : .white.opacity(0.9)))
+                    .font(.system(size: isRecording ? 12 : 11, weight: isExternalWarning ? .heavy : .semibold))
+                    .foregroundColor(isExternalWarning ? .white : (meter.isExternalMic ? accentColor : .white.opacity(0.92)))
                     .lineLimit(1)
-                    .frame(maxWidth: 72, alignment: .leading)
+                    .frame(maxWidth: isRecording ? 84 : 64, alignment: .leading)
 
-                HStack(spacing: 2) {
-                    ForEach(0..<segmentCount, id: \.self) { idx in
-                        let active = idx < meter.activeSegments
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(segmentColor(index: idx, active: active))
-                            .frame(width: 3.2, height: 12)
+                // L/R Dual-Channel Level Bars (enlarged & high-contrast during recording for 1-meter visibility)
+                if meter.isStereo {
+                    VStack(spacing: isRecording ? 3 : 2) {
+                        channelBarRow(
+                            label: "L",
+                            level: meter.leftLevel,
+                            peak: meter.leftPeak,
+                            clipping: meter.leftClipping
+                        )
+                        channelBarRow(
+                            label: "R",
+                            level: meter.rightLevel,
+                            peak: meter.rightPeak,
+                            clipping: meter.rightClipping
+                        )
                     }
+                } else {
+                    monoSegmentedBar
                 }
 
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.white.opacity(0.65))
+                // Hide misleading dropdown arrow during recording (pure non-interactive state)
+                if !isRecording {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white.opacity(0.65))
+                }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(isExternalWarning ? Color.red.opacity(0.88) : Color.black.opacity(0.58))
+            .padding(.horizontal, isRecording ? 11 : 9)
+            .padding(.vertical, isRecording ? 7 : 6)
+            .background(isExternalWarning ? Color.red.opacity(0.9) : Color.black.opacity(isRecording ? 0.72 : 0.58))
             .clipShape(Capsule())
             .overlay(
                 Capsule().stroke(
-                    isExternalWarning ? Color.yellow.opacity(0.95) : (meter.isClipping ? Color.red : (meter.isExternalMic ? accentColor.opacity(0.65) : Color.white.opacity(0.18))),
-                    lineWidth: isExternalWarning ? 1.5 : 1.2
+                    isExternalWarning
+                    ? Color.yellow.opacity(0.95)
+                    : (anyClipping ? Color.red : (meter.isExternalMic ? accentColor.opacity(0.7) : Color.white.opacity(0.18))),
+                    lineWidth: (isExternalWarning || anyClipping) ? 1.6 : 1.1
                 )
             )
         }
         .buttonStyle(.plain)
+        .allowsHitTesting(!isRecording)
     }
 
-    private func segmentColor(index: Int, active: Bool) -> Color {
+    private func channelBarRow(label: String, level: Float, peak: Float, clipping: Bool) -> some View {
+        let segCount = isRecording ? 10 : 8
+        let filled = Int((min(max(level, 0), 1) * Float(segCount)).rounded())
+        let peakIdx = min(segCount - 1, max(0, Int((min(max(peak, 0), 1) * Float(segCount)).rounded()) - 1))
+        let showPeak = peak > 0.06
+
+        return HStack(spacing: isRecording ? 2 : 1.5) {
+            Text(label)
+                .font(.system(size: isRecording ? 8 : 7, weight: .heavy, design: .monospaced))
+                .foregroundColor(clipping ? .red : .white.opacity(0.75))
+                .frame(width: 8, alignment: .leading)
+
+            ForEach(0..<segCount, id: \.self) { idx in
+                let isActive = idx < filled
+                let isPeakHold = showPeak && idx == peakIdx
+                RoundedRectangle(cornerRadius: 1.2)
+                    .fill(barColor(index: idx, total: segCount, active: isActive || isPeakHold, clipping: clipping))
+                    .frame(width: isRecording ? 4.4 : 3.2, height: isRecording ? 6.5 : 5.0)
+            }
+        }
+    }
+
+    private var monoSegmentedBar: some View {
+        let segCount = isRecording ? 12 : 10
+        let activeCount: Int
+        if meter.level > 0.001 {
+            activeCount = Int((min(max(meter.level, 0), 1) * Float(segCount)).rounded())
+        } else {
+            activeCount = min(segCount, Int(round(Double(meter.activeSegments) * Double(segCount) / 10.0)))
+        }
+        let peakVal = max(meter.leftPeak, meter.rightPeak)
+        let peakIdx = min(segCount - 1, max(0, Int((min(max(peakVal, 0), 1) * Float(segCount)).rounded()) - 1))
+        let showPeak = peakVal > 0.06
+
+        return HStack(spacing: isRecording ? 2.2 : 1.8) {
+            ForEach(0..<segCount, id: \.self) { idx in
+                let active = idx < activeCount
+                let isPeak = showPeak && idx == peakIdx
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(barColor(index: idx, total: segCount, active: active || isPeak, clipping: anyClipping))
+                    .frame(width: isRecording ? 4.4 : 3.2, height: isRecording ? 16 : 12)
+            }
+        }
+    }
+
+    private func barColor(index: Int, total: Int, active: Bool, clipping: Bool) -> Color {
         guard active else { return Color.white.opacity(0.18) }
-        if index >= 8 || meter.isClipping { return .red }
-        if index >= 6 { return .yellow }
+        let ratio = Double(index + 1) / Double(max(1, total))
+        if ratio >= 0.85 || clipping { return .red }
+        if ratio >= 0.65 { return .yellow }
         return .green
     }
 }
 
-// MARK: - Audio Input Device Picker Sheet (USB DJI Mic / Bluetooth Earbuds / iPhone Built-in)
+// MARK: - Audio Input Device Picker Sheet
 struct AudioInputPickerSheet: View {
     @ObservedObject var meter: AudioMeterModel
+    let allowBluetoothAuto: Bool
     @Environment(\.dismiss) private var dismiss
     let onSelectInput: (String?, String) -> Void
     let onRefresh: () -> Void
@@ -1142,7 +1767,7 @@ struct AudioInputPickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // Live level preview inside picker so user can verify mic pickup immediately
+                // Live L/R level preview inside picker
                 Section {
                     HStack(spacing: 10) {
                         Image(systemName: meter.micKind == .bluetooth ? "headphones" : (meter.micKind == .usbExternal ? "mic.badge.plus" : "mic.fill"))
@@ -1152,18 +1777,27 @@ struct AudioInputPickerSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("当前拾音：\(meter.micName)")
                                 .font(.system(size: 14, weight: .bold))
-                            Text(meter.activeSegments > 0 ? "检测到正常声音波动" : "暂无明显电平波动，可试说一句检查")
+                            Text((meter.activeSegments > 0 || meter.level > 0.02)
+                                 ? (meter.isStereo ? "双声道 L/R 正常波动" : "检测到正常声音波动")
+                                 : "暂无明显电平波动，可试说一句检查")
                                 .font(.system(size: 11))
-                                .foregroundColor(meter.activeSegments > 0 ? .green : .secondary)
+                                .foregroundColor((meter.activeSegments > 0 || meter.level > 0.02) ? .green : .secondary)
                         }
 
                         Spacer()
 
-                        HStack(spacing: 2.5) {
-                            ForEach(0..<10, id: \.self) { idx in
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(idx < meter.activeSegments ? (idx >= 8 ? Color.red : (idx >= 6 ? Color.yellow : Color.green)) : Color.white.opacity(0.18))
-                                    .frame(width: 4, height: 16)
+                        if meter.isStereo {
+                            VStack(spacing: 3) {
+                                miniStereoRow(label: "L", level: meter.leftLevel, clip: meter.leftClipping)
+                                miniStereoRow(label: "R", level: meter.rightLevel, clip: meter.rightClipping)
+                            }
+                        } else {
+                            HStack(spacing: 2.5) {
+                                ForEach(0..<10, id: \.self) { idx in
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(idx < meter.activeSegments ? (idx >= 8 ? Color.red : (idx >= 6 ? Color.yellow : Color.green)) : Color.white.opacity(0.18))
+                                        .frame(width: 4, height: 16)
+                                }
                             }
                         }
                     }
@@ -1172,7 +1806,10 @@ struct AudioInputPickerSheet: View {
 
                 Section("拾音模式") {
                     Button {
-                        onSelectInput(nil, "自动优先（USB 麦 > 蓝牙耳机 > 机内麦）")
+                        let summary = allowBluetoothAuto
+                            ? "自动优先（USB 麦 > 蓝牙 > 机内麦）"
+                            : "自动优先（USB 麦 > 机内麦）"
+                        onSelectInput(nil, summary)
                         dismiss()
                     } label: {
                         HStack {
@@ -1183,7 +1820,9 @@ struct AudioInputPickerSheet: View {
                                 Text("自动优先切换")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundColor(.primary)
-                                Text("插上大疆等 USB 麦自动优先，其次蓝牙耳机，最后机内麦")
+                                Text(allowBluetoothAuto
+                                     ? "插上大疆等 USB 麦优先，其次蓝牙耳机，最后机内麦"
+                                     : "默认防蓝牙抢麦：优先 USB 外接麦，其次机内麦（仍可在下方手动点选蓝牙）")
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                             }
@@ -1251,23 +1890,34 @@ struct AudioInputPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("刷新") {
-                        onRefresh()
-                    }
+                    Button("刷新") { onRefresh() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") {
-                        dismiss()
-                    }
-                    .bold()
+                    Button("完成") { dismiss() }
+                        .bold()
                 }
             }
         }
         .preferredColorScheme(.dark)
     }
+
+    private func miniStereoRow(label: String, level: Float, clip: Bool) -> some View {
+        let filled = Int((min(max(level, 0), 1) * 10.0).rounded())
+        return HStack(spacing: 2) {
+            Text(label)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundColor(clip ? .red : .secondary)
+                .frame(width: 10, alignment: .leading)
+            ForEach(0..<10, id: \.self) { idx in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(idx < filled ? (idx >= 8 || clip ? Color.red : (idx >= 6 ? Color.yellow : Color.green)) : Color.white.opacity(0.18))
+                    .frame(width: 4, height: 7)
+            }
+        }
+    }
 }
 
-// MARK: - Isolated Strong Alert Banner for External Mic No-Signal (Zero MainCameraView redraws!)
+// MARK: - Isolated Strong Alert Banner for External Mic No-Signal
 struct ExternalMicNoSignalBannerView: View {
     @ObservedObject var meter: AudioMeterModel
     @State private var isPulsing = false
@@ -1309,6 +1959,7 @@ struct ExternalMicNoSignalBannerView: View {
                         .background(Color.black.opacity(0.32))
                         .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)

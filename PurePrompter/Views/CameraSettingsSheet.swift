@@ -2,7 +2,8 @@ import SwiftUI
 
 enum ProPanelTab: String, CaseIterable, Identifiable {
     case whiteBalance = "色温"
-    case exposure = "光与画质"
+    case exposure = "画质"
+    case composition = "构图"
     case prompter = "提词"
 
     var id: String { rawValue }
@@ -11,17 +12,21 @@ enum ProPanelTab: String, CaseIterable, Identifiable {
         switch self {
         case .whiteBalance: return "thermometer.sun.fill"
         case .exposure: return "camera.aperture"
+        case .composition: return "grid"
         case .prompter: return "text.alignleft"
         }
     }
 }
 
-/// Compact frosted bottom cinema control drawer so the upper 65%+ camera preview remains completely visible live.
+/// Compact frosted bottom cinema control drawer.
+/// Pure UI view: reads and writes `CameraSettings` only.
+/// All hardware synchronization is handled cleanly by `CameraHardwareSyncCoordinator`.
 struct CameraSettingsSheet: View {
     @ObservedObject var settings: CameraSettings
     @ObservedObject var cameraManager: CameraManager
     @Binding var selectedTab: ProPanelTab
     let onClose: () -> Void
+
     @State private var showPreferencesSheet = false
 
     private let kelvinPresets: [(label: String, sub: String, value: Float)] = [
@@ -32,32 +37,39 @@ struct CameraSettingsSheet: View {
     ]
 
     var body: some View {
-        VStack(spacing: 12) {
-            // Header: Tabs + Close Button
-            HStack(spacing: 8) {
+        VStack(spacing: 11) {
+            // Subtle drag handle to swipe-down close
+            Capsule()
+                .fill(Color.white.opacity(0.32))
+                .frame(width: 36, height: 4)
+                .padding(.top, 2)
+
+            // Header: Tabs + Gear + Done
+            HStack(spacing: 6) {
                 HStack(spacing: 4) {
                     ForEach(ProPanelTab.allCases) { tab in
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                            withAnimation(.easeInOut(duration: 0.16)) {
                                 selectedTab = tab
                             }
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3) {
                                 Image(systemName: tab.icon)
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                 Text(tab.rawValue)
                                     .font(.system(size: 12, weight: .bold))
                             }
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 8)
                             .frame(height: 32)
                             .background(selectedTab == tab ? Color.yellow : Color.white.opacity(0.09))
-                            .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.85))
+                            .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.88))
                             .clipShape(Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 Button {
                     showPreferencesSheet = true
@@ -69,42 +81,46 @@ struct CameraSettingsSheet: View {
                         .background(Color.white.opacity(0.14))
                         .clipShape(Circle())
                 }
+                .buttonStyle(.plain)
 
                 Button(action: onClose) {
                     Text("完成")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.black)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .frame(height: 32)
                         .background(Color.white)
                         .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
 
             Divider()
-                .background(Color.white.opacity(0.15))
+                .background(Color.white.opacity(0.14))
 
-            // Tab Content (Compact, live preview visible above!)
+            // Tab Content
             Group {
                 switch selectedTab {
                 case .whiteBalance:
                     whiteBalanceControls
                 case .exposure:
                     exposureAndQualityControls
+                case .composition:
+                    compositionControls
                 case .prompter:
-                    prompterAndOutputControls
+                    prompterStyleControls
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 22)
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(.ultraThinMaterial)
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(Color.black.opacity(0.62))
+                        .fill(Color.black.opacity(0.66))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -113,35 +129,22 @@ struct CameraSettingsSheet: View {
         )
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
-        // Live zero-stutter hardware callbacks
-        .onChange(of: settings.wbMode) { _, _ in
-            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
-            cameraManager.applyWhiteBalanceLive(settings)
-        }
-        .onChange(of: settings.wbKelvin) { _, _ in
-            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
-            cameraManager.applyWhiteBalanceLive(settings)
-        }
-        .onChange(of: settings.wbTint) { _, _ in
-            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
-            cameraManager.applyWhiteBalanceLive(settings)
-        }
-        .onChange(of: settings.antiFlicker50Hz) { _, _ in cameraManager.applyExposureLive(settings) }
-        .onChange(of: settings.lockISO) { _, _ in cameraManager.applyExposureLive(settings) }
-        .onChange(of: settings.exposureBias) { _, _ in cameraManager.applyExposureBiasLive(settings) }
-        .onChange(of: settings.frameRate) { _, _ in cameraManager.applySettings(settings) }
-        .onChange(of: settings.mirrorRecordedVideo) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
-        .onChange(of: settings.frontVideoStabilization) { _, _ in cameraManager.applyMirrorSettingOnly(settings) }
-        .onChange(of: settings.externalMicNoSignalAlert) { _, _ in cameraManager.updateExternalMicAlertSetting(settings) }
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if value.translation.height > 48 {
+                        onClose()
+                    }
+                }
+        )
         .sheet(isPresented: $showPreferencesSheet) {
             PreferencesSheet(settings: settings)
         }
     }
 
-    // MARK: - Tab 1: Live White Balance / Fixed Kelvin
+    // MARK: - Tab 1: White Balance / Fixed Kelvin
     private var whiteBalanceControls: some View {
-        VStack(spacing: 12) {
-            // Mode row + One-tap Lock Current
+        VStack(spacing: 11) {
             HStack(spacing: 8) {
                 ForEach(WhiteBalanceModeSetting.allCases) { mode in
                     Button {
@@ -165,16 +168,18 @@ struct CameraSettingsSheet: View {
                         .foregroundColor(settings.wbMode == mode ? .black : .white)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
-            // 4 Quick Kelvin Presets
             HStack(spacing: 8) {
                 ForEach(kelvinPresets, id: \.value) { preset in
                     let isSelected = settings.wbMode != .auto && Int(settings.wbKelvin) == Int(preset.value)
                     Button {
                         settings.wbKelvin = preset.value
-                        settings.wbMode = .manualKelvin
+                        if settings.wbMode != .manualKelvin {
+                            settings.wbMode = .manualKelvin
+                        }
                     } label: {
                         VStack(spacing: 1) {
                             Text(preset.label)
@@ -193,11 +198,11 @@ struct CameraSettingsSheet: View {
                                 .stroke(isSelected ? Color.orange : Color.clear, lineWidth: 1.2)
                         )
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
-            // Live Kelvin Slider with subtle warm-cool indicator
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 HStack {
                     Text("色温 K 值（实时预览）")
                         .font(.system(size: 12, weight: .medium))
@@ -212,21 +217,26 @@ struct CameraSettingsSheet: View {
                     Text("暖")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.orange)
-                    Slider(value: $settings.wbKelvin, in: 3000...7500, step: 50)
-                        .tint(.orange)
-                        .onChange(of: settings.wbKelvin) { _, _ in
-                            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
-                            if settings.wbMode == .auto {
-                                settings.wbMode = .manualKelvin
+                    Slider(
+                        value: Binding(
+                            get: { settings.wbKelvin },
+                            set: { newVal in
+                                settings.wbKelvin = newVal
+                                if settings.wbMode == .auto && !cameraManager.isSyncingLockedWhiteBalanceFromHardware {
+                                    settings.wbMode = .manualKelvin
+                                }
                             }
-                        }
+                        ),
+                        in: 3000...7500,
+                        step: 50
+                    )
+                    .tint(.orange)
                     Text("冷")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.cyan)
                 }
             }
 
-            // Live Tint Slider
             VStack(spacing: 4) {
                 HStack {
                     Text("色调微调（绿 ↔ 品红）")
@@ -237,47 +247,90 @@ struct CameraSettingsSheet: View {
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.85))
                 }
-                Slider(value: $settings.wbTint, in: -40...40, step: 1)
-                    .tint(.pink)
-                    .onChange(of: settings.wbTint) { _, _ in
-                        guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
-                        if settings.wbMode == .auto {
-                            settings.wbMode = .manualKelvin
+                Slider(
+                    value: Binding(
+                        get: { settings.wbTint },
+                        set: { newVal in
+                            settings.wbTint = newVal
+                            if settings.wbMode == .auto && !cameraManager.isSyncingLockedWhiteBalanceFromHardware {
+                                settings.wbMode = .manualKelvin
+                            }
                         }
-                    }
+                    ),
+                    in: -40...40,
+                    step: 1
+                )
+                .tint(.pink)
             }
         }
     }
 
-    // MARK: - Tab 2: Live Exposure, 50Hz Anti-Flicker & 4K FPS
+    // MARK: - Tab 2: Exposure, 25/30/50/60fps, Bitrate & Rear Stabilization
     private var exposureAndQualityControls: some View {
-        VStack(spacing: 12) {
-            // Resolution & Frame Rate Selector (High-bitrate IPPP HEVC SDR)
-            HStack(spacing: 6) {
+        VStack(spacing: 10) {
+            // Resolution & Frame Rate (includes 4K 25fps for native 1/50s 50Hz shutter)
+            HStack(spacing: 5) {
                 ForEach(VideoFrameRate.allCases) { fps in
                     Button {
                         settings.frameRate = fps
                     } label: {
                         Text(fps.label)
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 36)
+                            .frame(height: 34)
                             .background(settings.frameRate == fps ? Color.yellow : Color.white.opacity(0.1))
                             .foregroundColor(settings.frameRate == fps ? .black : .white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
-            // 50Hz Anti-Flicker + Lock ISO side-by-side cards
-            HStack(spacing: 10) {
+            // Bitrate Preset Row (with estimated MB/min)
+            HStack(spacing: 6) {
+                Text("码率")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.72))
+                    .frame(width: 28, alignment: .leading)
+
+                ForEach(VideoBitratePreset.allCases) { preset in
+                    let isSelected = settings.bitratePreset == preset
+                    let mbPerMin = Int(preset.estimatedMBPerMinute(for: settings.frameRate).rounded())
+                    Button {
+                        settings.bitratePreset = preset
+                    } label: {
+                        VStack(spacing: 1) {
+                            Text("\(preset.label) \(preset.mbpsLabel(for: settings.frameRate))")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("≈\(mbPerMin)MB/分")
+                                .font(.system(size: 9, design: .monospaced))
+                                .opacity(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(isSelected ? Color.yellow.opacity(0.28) : Color.white.opacity(0.08))
+                        .foregroundColor(isSelected ? .yellow : .white.opacity(0.88))
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9)
+                                .stroke(isSelected ? Color.yellow.opacity(0.8) : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // 50Hz Anti-Flicker + Lock ISO
+            HStack(spacing: 8) {
                 Button {
                     settings.antiFlicker50Hz.toggle()
                 } label: {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text("50Hz 防闪烁")
-                                .font(.system(size: 13, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                             Spacer()
                             Image(systemName: settings.antiFlicker50Hz ? "checkmark.circle.fill" : "circle")
                                 .foregroundColor(settings.antiFlicker50Hz ? .yellow : .white.opacity(0.45))
@@ -285,60 +338,104 @@ struct CameraSettingsSheet: View {
                         Text(settings.antiFlicker50Hz
                              ? "锁定快门 1/\(settings.frameRate.antiFlickerShutterDenominator)s"
                              : "当前：自动快门")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10))
                             .foregroundColor(.white.opacity(0.75))
                     }
-                    .padding(10)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(settings.antiFlicker50Hz ? Color.yellow.opacity(0.2) : Color.white.opacity(0.08))
                     .foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12)
+                        RoundedRectangle(cornerRadius: 11)
                             .stroke(settings.antiFlicker50Hz ? Color.yellow.opacity(0.7) : Color.clear, lineWidth: 1)
                     )
                 }
+                .buttonStyle(.plain)
 
                 Button {
                     if settings.antiFlicker50Hz {
                         settings.lockISO.toggle()
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text("锁 ISO")
-                                .font(.system(size: 13, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                             Spacer()
                             Image(systemName: settings.lockISO ? "lock.fill" : "lock.open")
                                 .foregroundColor(settings.lockISO ? .orange : .white.opacity(0.45))
                         }
                         Text(cameraManager.activeISOLabel)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.white.opacity(0.75))
                     }
-                    .padding(10)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(settings.lockISO ? Color.orange.opacity(0.22) : Color.white.opacity(0.08))
                     .foregroundColor(settings.antiFlicker50Hz ? .white : .white.opacity(0.4))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12)
+                        RoundedRectangle(cornerRadius: 11)
                             .stroke(settings.lockISO ? Color.orange.opacity(0.7) : Color.clear, lineWidth: 1)
                     )
                 }
+                .buttonStyle(.plain)
                 .disabled(!settings.antiFlicker50Hz)
             }
 
-            // Live Exposure Brightness Slider (EV) — disabled when 50Hz + Lock ISO are both active
+            if cameraManager.antiFlickerOverexposureWarning && settings.antiFlicker50Hz {
+                HStack(spacing: 6) {
+                    Image(systemName: "sun.max.trianglebadge.exclamationmark.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(.orange)
+                    Text("光线较强，1/\(settings.frameRate.antiFlickerShutterDenominator)s 下 ISO 已触底，可能偏亮")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.orange)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            // Rear Stabilization Selector (quick access for rear B-roll shooting)
+            HStack(spacing: 6) {
+                Text("后置防抖")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.72))
+                    .frame(width: 50, alignment: .leading)
+
+                ForEach(RearStabilizationMode.allCases) { mode in
+                    let isSelected = settings.rearStabilization == mode
+                    Button {
+                        settings.rearStabilization = mode
+                    } label: {
+                        Text(mode.label)
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                            .background(isSelected ? Color.yellow : Color.white.opacity(0.1))
+                            .foregroundColor(isSelected ? .black : .white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Exposure Bias (EV) Slider
             let isEVSliderDisabled = settings.antiFlicker50Hz && settings.lockISO
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 HStack {
                     Text(isEVSliderDisabled ? "画面亮度（已锁 ISO，暂不可调）" : "画面亮度（曝光补偿 EV）")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.8))
                     Spacer()
                     Text(String(format: "%+.1f EV", settings.exposureBias))
-                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundColor(.yellow)
                     if abs(settings.exposureBias) > 0.01 {
                         Button("归零") {
@@ -347,7 +444,7 @@ struct CameraSettingsSheet: View {
                         .font(.system(size: 11, weight: .bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.15))
+                        .background(Color.white.opacity(0.16))
                         .foregroundColor(.white)
                         .clipShape(Capsule())
                         .disabled(isEVSliderDisabled)
@@ -361,17 +458,97 @@ struct CameraSettingsSheet: View {
         }
     }
 
-    // MARK: - Tab 3: Live Teleprompter Style & Recorded Output Mirror
-    private var prompterAndOutputControls: some View {
+    // MARK: - Tab 3: Composition Guides, Spirit Level & Orientation Lock
+    private var compositionControls: some View {
         VStack(spacing: 11) {
-            // Background Opacity & Line Spacing (live over teleprompter!)
+            // Platform Safety Area Selector (Preview Only)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("平台安全区参考框（仅预览，不录进成片）")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(SafetyGuideMode.allCases) { mode in
+                        let isSelected = settings.safetyGuideMode == mode
+                        Button {
+                            settings.safetyGuideMode = mode
+                        } label: {
+                            Text(mode.label)
+                                .font(.system(size: 12, weight: .bold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(isSelected ? Color.yellow : Color.white.opacity(0.1))
+                                .foregroundColor(isSelected ? .black : .white)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Toggle(isOn: $settings.showGrid) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("三分构图网格")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("经典九宫格辅助人像与产品构图")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.yellow)
+
+            Toggle(isOn: $settings.showSpiritLevel) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("双轴电子水平仪")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("待机微震调平，录影自动静默淡化")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.yellow)
+
+            Toggle(isOn: $settings.lockPortraitOrientation) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("锁定竖屏采集方向")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("开启（推荐）：防三脚架微倾把竖屏拍成横屏")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.yellow)
+        }
+    }
+
+    // MARK: - Tab 4: Teleprompter Layout & Eye-Line Column Width
+    private var prompterStyleControls: some View {
+        VStack(spacing: 10) {
+            // Eye-Line Narrow Column Width (55% ... 100%)
+            VStack(spacing: 4) {
+                HStack {
+                    Text("视线列宽（居中贴近镜头）")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.82))
+                    Spacer()
+                    Text("\(Int((settings.prompterWidthRatio * 100).rounded()))%")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                }
+                Slider(value: $settings.prompterWidthRatio, in: 0.55...1.0, step: 0.05)
+                    .tint(.yellow)
+            }
+
             VStack(spacing: 4) {
                 HStack {
                     Text("提词框黑底透明度")
                         .font(.system(size: 12))
                         .foregroundColor(.white.opacity(0.8))
                     Spacer()
-                    Text("\(Int(settings.overlayOpacity * 100))%")
+                    Text("\(Int((settings.overlayOpacity * 100).rounded()))%")
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.yellow)
                 }
@@ -393,7 +570,6 @@ struct CameraSettingsSheet: View {
                     .tint(.white)
             }
 
-            // Height presets
             HStack(spacing: 8) {
                 Text("框高")
                     .font(.system(size: 12))
@@ -411,10 +587,10 @@ struct CameraSettingsSheet: View {
                             .foregroundColor(isSelected ? .black : .white)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
-            // Live Hook Highlight switch (directly visible on teleprompter)
             Toggle(isOn: $settings.highlightHook) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("首段钩子暖黄高亮")
@@ -429,7 +605,7 @@ struct CameraSettingsSheet: View {
     }
 }
 
-// MARK: - Dedicated Preferences Sheet (Low-Frequency Shooting & Assist Toggles)
+// MARK: - Dedicated Preferences Sheet (Low-Frequency Shooting, Audio & Assist Toggles)
 struct PreferencesSheet: View {
     @ObservedObject var settings: CameraSettings
     @Environment(\.dismiss) private var dismiss
@@ -437,12 +613,34 @@ struct PreferencesSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("辅助构图") {
+                Section("构图与方向") {
+                    Toggle(isOn: $settings.lockPortraitOrientation) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("锁定竖屏采集方向")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("开启（推荐）：锁定设备竖屏基准角，防机位微倾拍出横屏成片")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+
                     Toggle(isOn: $settings.showSpiritLevel) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("电子水平仪")
                                 .font(.system(size: 15, weight: .medium))
                             Text("拍摄前双轴调平与轻震提醒，录制中自动静默并淡化为低存在感参考线")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+
+                    Toggle(isOn: $settings.showGrid) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("三分构图网格")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("纯预览参考线，不会录进成片")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -461,6 +659,12 @@ struct PreferencesSheet: View {
                         }
                     }
                     .tint(.yellow)
+
+                    Picker("后置视频防抖", selection: $settings.rearStabilization) {
+                        ForEach(RearStabilizationMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
 
                     Toggle(isOn: $settings.frontVideoStabilization) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -486,6 +690,17 @@ struct PreferencesSheet: View {
                 }
 
                 Section("音频与提词偏好") {
+                    Toggle(isOn: $settings.allowBluetoothHFPAuto) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("允许蓝牙耳机自动切麦")
+                                .font(.system(size: 15, weight: .medium))
+                            Text("关闭（推荐）：防止蓝牙耳机静默接管导致 16kHz 电话音质；仍可在顶部收音面板手动切换蓝牙麦")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.yellow)
+
                     Toggle(isOn: $settings.externalMicNoSignalAlert) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("外接麦无波动强提醒")

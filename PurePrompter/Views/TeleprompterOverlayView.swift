@@ -1,18 +1,29 @@
 import SwiftUI
 import UIKit
 
-/// Smooth 60/120Hz CADisplayLink-driven teleprompter text view with full-area finger scrubbing.
+/// Smooth 60Hz CADisplayLink-driven teleprompter text view with:
+/// - Single-source-of-truth `ScriptTextParser` rendering (hook highlight, emphasis, dimmed stage directions)
+/// - First-line alignment directly inside the Line-2 reading guide band
+/// - Character-anchored scroll preservation on font/spacing/width changes
+/// - Real-time O(delta) read-text dimming (`0..<currentReadUTF16Offset`)
+/// - Full-area finger scrubbing synced back to `VoiceFollowEngine`
 struct SmoothPrompterTextView: UIViewRepresentable {
     let script: ScriptItem?
     let fontSize: Double
     let lineSpacing: Double
     let highlightHook: Bool
+    let windowWidth: CGFloat
+    let guideTopPadding: CGFloat
+    let guideHeight: CGFloat
     let isAutoScrolling: Bool
+    let isPausedByUser: Bool
     let isVoiceFollowing: Bool
+    let isVoicePaused: Bool
     let voiceTargetUTF16Offset: Int
+    let currentReadUTF16Offset: Int
     let voiceMatchTokenVersion: Int
     let scrollSpeed: Double // 1.0 ... 10.0 in 0.1 steps
-    let resetToken: Int
+    let resetToken: UUID
     let onManualScrollToUTF16Offset: ((Int) -> Void)?
 
     func makeCoordinator() -> Coordinator {
@@ -27,7 +38,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         textView.showsVerticalScrollIndicator = true
         textView.indicatorStyle = .white
         textView.alwaysBounceVertical = true
-        textView.textContainerInset = UIEdgeInsets(top: 18, left: 16, bottom: 180, right: 16)
+        textView.textContainerInset = UIEdgeInsets(top: guideTopPadding + 4, left: 14, bottom: 180, right: 14)
         textView.textContainer.lineFragmentPadding = 0
         textView.delegate = context.coordinator
 
@@ -37,32 +48,61 @@ struct SmoothPrompterTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UITextView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.guideTopPadding = guideTopPadding
+        coordinator.guideHeight = guideHeight
 
-        // Rebuild attributed text only when content or typography changed (prevents jumping during scroll)
+        let desiredTopInset = guideTopPadding + 4
+        let desiredBottomInset = max(140, uiView.bounds.height * 0.72)
+        let insetsChanged = abs(uiView.textContainerInset.top - desiredTopInset) > 1.0
+            || abs(uiView.textContainerInset.bottom - desiredBottomInset) > 10.0
+        let widthChanged = abs(coordinator.lastWindowWidth - windowWidth) > 2.0
+
         let styleKey = "\(script?.id.uuidString ?? "none")|\(script?.content ?? "")|\(fontSize)|\(lineSpacing)|\(highlightHook)"
-        if coordinator.lastStyleKey != styleKey {
+        let contentOrStyleChanged = (coordinator.lastStyleKey != styleKey)
+
+        // Capture visible UTF-16 anchor BEFORE typography/width mutation so active line never jumps out of view
+        let isSameScript = (coordinator.lastScriptID == script?.id && script?.id != nil)
+        let savedAnchorUTF16: Int? = (isSameScript && (contentOrStyleChanged || widthChanged || insetsChanged))
+            ? coordinator.visibleGuideUTF16Offset(in: uiView)
+            : nil
+
+        if insetsChanged {
+            uiView.textContainerInset.top = desiredTopInset
+            uiView.textContainerInset.bottom = desiredBottomInset
+        }
+
+        if contentOrStyleChanged {
             coordinator.lastStyleKey = styleKey
-            let previousOffset = uiView.contentOffset
-            uiView.attributedText = buildAttributedText()
-            // Preserve position if only style changed on the same script; reset if script changed
+            let baseAttributed = buildBaseAttributedText()
+            coordinator.baseAttributedText = baseAttributed
+            coordinator.appliedDimmedOffset = 0
+            uiView.attributedText = baseAttributed
+
             if coordinator.lastScriptID != script?.id {
                 coordinator.lastScriptID = script?.id
+                coordinator.voiceTargetOffsetY = nil
                 uiView.setContentOffset(.zero, animated: false)
-            } else {
-                uiView.setContentOffset(previousOffset, animated: false)
             }
         }
 
-        if coordinator.lastResetToken != resetToken {
-            coordinator.lastResetToken = resetToken
-            coordinator.voiceTargetOffsetY = nil
-            uiView.setContentOffset(.zero, animated: true)
+        if widthChanged {
+            coordinator.lastWindowWidth = windowWidth
         }
 
-        // Update bottom inset dynamically based on visible height so last line can reach top reading guide
-        let desiredBottomInset = max(140, uiView.bounds.height * 0.72)
-        if abs(uiView.textContainerInset.bottom - desiredBottomInset) > 10 {
-            uiView.textContainerInset.bottom = desiredBottomInset
+        if let anchorUTF16 = savedAnchorUTF16, coordinator.lastScriptID == script?.id {
+            uiView.layoutIfNeeded()
+            coordinator.restoreAnchor(utf16Offset: anchorUTF16, in: uiView)
+        }
+
+        if let previousReset = coordinator.lastResetToken {
+            if previousReset != resetToken {
+                coordinator.lastResetToken = resetToken
+                coordinator.voiceTargetOffsetY = nil
+                coordinator.applyReadDimming(upTo: 0, in: uiView)
+                uiView.setContentOffset(.zero, animated: true)
+            }
+        } else {
+            coordinator.lastResetToken = resetToken
         }
 
         coordinator.scrollSpeed = scrollSpeed
@@ -70,76 +110,108 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         coordinator.lineSpacing = lineSpacing
         coordinator.onManualScrollToUTF16Offset = onManualScrollToUTF16Offset
 
-        if isVoiceFollowing && coordinator.lastVoiceMatchVersion != voiceMatchTokenVersion {
+        // Real-time read-text dimming (0..<currentReadUTF16Offset -> ~45% opacity)
+        let desiredReadOffset = isVoiceFollowing ? currentReadUTF16Offset : 0
+        coordinator.applyReadDimming(upTo: desiredReadOffset, in: uiView)
+
+        let effectiveVoiceFollow = isVoiceFollowing && !isVoicePaused && !isPausedByUser
+        let effectiveAutoScroll = isAutoScrolling && !isVoiceFollowing && !isPausedByUser
+
+        if effectiveVoiceFollow && coordinator.lastVoiceMatchVersion != voiceMatchTokenVersion {
             coordinator.lastVoiceMatchVersion = voiceMatchTokenVersion
             coordinator.updateVoiceTargetY(forUTF16Offset: voiceTargetUTF16Offset, in: uiView)
         }
-        if !isVoiceFollowing {
+        if !effectiveVoiceFollow {
             coordinator.voiceTargetOffsetY = nil
         }
 
-        coordinator.setScrollMode(autoScroll: isAutoScrolling, voiceFollow: isVoiceFollowing)
+        coordinator.setScrollMode(autoScroll: effectiveAutoScroll, voiceFollow: effectiveVoiceFollow)
     }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
         coordinator.stopDisplayLink()
     }
 
-    private func buildAttributedText() -> NSAttributedString {
-        guard let script, !script.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            let p = NSMutableParagraphStyle()
-            p.alignment = .center
-            return NSAttributedString(
-                string: "点击左下角「脚本」粘贴或新建口播台词",
-                attributes: [
-                    .font: UIFont.systemFont(ofSize: 20, weight: .medium),
-                    .foregroundColor: UIColor.white.withAlphaComponent(0.75),
-                    .paragraphStyle: p
-                ]
-            )
+    private func buildBaseAttributedText() -> NSAttributedString {
+        guard let script else {
+            return placeholderAttributedText()
+        }
+        let parsed = ScriptTextParser.parse(script.content)
+        guard !parsed.displayText.isEmpty else {
+            return placeholderAttributedText()
         }
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = CGFloat(lineSpacing)
-        paragraph.paragraphSpacing = CGFloat(lineSpacing * 0.8)
+        paragraph.paragraphSpacing = CGFloat(lineSpacing * 0.85)
 
         let shadow = NSShadow()
         shadow.shadowColor = UIColor.black.withAlphaComponent(0.85)
         shadow.shadowBlurRadius = 3
         shadow.shadowOffset = CGSize(width: 0, height: 1)
 
-        let result = NSMutableAttributedString()
-        let parts = script.hookAndBody
+        let result = NSMutableAttributedString(string: parsed.displayText)
+        let fullRange = NSRange(location: 0, length: result.length)
 
-        if highlightHook && !parts.hook.isEmpty {
-            let hookAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .bold),
-                .foregroundColor: UIColor(red: 1.0, green: 0.86, blue: 0.15, alpha: 1.0),
-                .paragraphStyle: paragraph,
-                .shadow: shadow
-            ]
-            result.append(NSAttributedString(string: parts.hook, attributes: hookAttr))
+        let spokenFont = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
+        let hookFont = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .bold)
+        let cueFont = UIFont.systemFont(ofSize: max(14.0, CGFloat(fontSize) * 0.72), weight: .medium)
 
-            if !parts.body.isEmpty {
-                let bodyAttr: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold),
-                    .foregroundColor: UIColor.white,
-                    .paragraphStyle: paragraph,
-                    .shadow: shadow
-                ]
-                result.append(NSAttributedString(string: parts.body, attributes: bodyAttr))
+        let spokenColor = UIColor.white
+        let hookYellow = UIColor(red: 1.0, green: 0.86, blue: 0.15, alpha: 1.0)
+        let cueColor = UIColor(red: 0.56, green: 0.80, blue: 0.86, alpha: 0.72)
+
+        // Base attributes across entire text
+        result.addAttributes([
+            .font: spokenFont,
+            .foregroundColor: spokenColor,
+            .paragraphStyle: paragraph,
+            .shadow: shadow
+        ], range: fullRange)
+
+        // Apply semantic layering per parsed segment
+        for seg in parsed.segments {
+            let safeRange = NSIntersectionRange(seg.utf16Range, fullRange)
+            guard safeRange.length > 0 else { continue }
+
+            switch seg.kind {
+            case .spoken:
+                if highlightHook, let hookRange = parsed.hookUTF16Range {
+                    let overlap = NSIntersectionRange(safeRange, hookRange)
+                    if overlap.length > 0 {
+                        result.addAttributes([
+                            .font: hookFont,
+                            .foregroundColor: hookYellow
+                        ], range: overlap)
+                    }
+                }
+            case .emphasis:
+                result.addAttributes([
+                    .font: hookFont,
+                    .foregroundColor: hookYellow
+                ], range: safeRange)
+            case .rolePrefix, .stageDirection:
+                result.addAttributes([
+                    .font: cueFont,
+                    .foregroundColor: cueColor
+                ], range: safeRange)
             }
-        } else {
-            let fullAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold),
-                .foregroundColor: UIColor.white,
-                .paragraphStyle: paragraph,
-                .shadow: shadow
-            ]
-            result.append(NSAttributedString(string: script.content, attributes: fullAttr))
         }
 
         return result
+    }
+
+    private func placeholderAttributedText() -> NSAttributedString {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        return NSAttributedString(
+            string: "点击「脚本」导入或新建口播台词",
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 19, weight: .medium),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.75),
+                .paragraphStyle: p
+            ]
+        )
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
@@ -149,15 +221,21 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         private var isUserDragging = false
         private var shouldAutoScroll = false
         private var isVoiceFollowing = false
-        var voiceTargetOffsetY: CGFloat?
 
+        var voiceTargetOffsetY: CGFloat?
+        var guideTopPadding: CGFloat = 58
+        var guideHeight: CGFloat = 38
         var scrollSpeed: Double = 3.5
         var fontSize: Double = 28.0
         var lineSpacing: Double = 10.0
+
         var lastStyleKey: String = ""
         var lastScriptID: UUID?
-        var lastResetToken: Int = 0
+        var lastWindowWidth: CGFloat = 0
+        var lastResetToken: UUID? = nil
         var lastVoiceMatchVersion: Int = 0
+        var baseAttributedText: NSAttributedString?
+        var appliedDimmedOffset: Int = 0
         var onManualScrollToUTF16Offset: ((Int) -> Void)?
 
         deinit {
@@ -178,8 +256,25 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             }
         }
 
-        private var approxLineHeight: CGFloat {
-            CGFloat(fontSize) * 1.28 + CGFloat(lineSpacing)
+        func visibleGuideUTF16Offset(in tv: UITextView) -> Int {
+            let totalUTF16 = tv.attributedText?.length ?? 0
+            guard totalUTF16 > 0 else { return 0 }
+            let guidePoint = CGPoint(x: 20, y: max(0, tv.contentOffset.y + guideTopPadding + guideHeight * 0.5))
+            guard let pos = tv.closestPosition(to: guidePoint) else { return 0 }
+            let offset = tv.offset(from: tv.beginningOfDocument, to: pos)
+            return min(max(0, offset), max(0, totalUTF16 - 1))
+        }
+
+        func restoreAnchor(utf16Offset: Int, in tv: UITextView) {
+            let totalUTF16 = tv.attributedText?.length ?? 0
+            guard totalUTF16 > 0 else { return }
+            let clamped = min(max(utf16Offset, 0), max(0, totalUTF16 - 1))
+            guard let pos = tv.position(from: tv.beginningOfDocument, offset: clamped) else { return }
+            let caretRect = tv.caretRect(for: pos)
+            guard caretRect.origin.y.isFinite else { return }
+            let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
+            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 4), 0), maxOffsetY)
+            tv.setContentOffset(CGPoint(x: 0, y: desiredY), animated: false)
         }
 
         func updateVoiceTargetY(forUTF16Offset utf16Offset: Int, in tv: UITextView) {
@@ -190,16 +285,51 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let caretRect = tv.caretRect(for: pos)
             guard caretRect.origin.y.isFinite else { return }
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
-            // Keep 1 full line of "just-read" safety buffer visible at Line 1 by aligning spoken line to Line 2!
-            let desiredY = min(max(caretRect.origin.y - 18.0 - approxLineHeight, 0), maxOffsetY)
+            // Exact alignment: caret Y includes `textContainerInset.top == guideTopPadding + 4`,
+            // so subtracting `(guideTopPadding + 4)` pins the active spoken line directly into the yellow guide band
+            // while keeping the previous line cleanly visible in the Line-1 buffer above!
+            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 4), 0), maxOffsetY)
             voiceTargetOffsetY = desiredY
+        }
+
+        /// O(delta) real-time dimming of spoken characters (`0..<targetOffset`) to ~45% opacity without layout jitter.
+        func applyReadDimming(upTo rawOffset: Int, in tv: UITextView) {
+            guard let base = baseAttributedText else { return }
+            let storage = tv.textStorage
+            let maxLen = min(base.length, storage.length)
+            guard maxLen > 0 else {
+                appliedDimmedOffset = 0
+                return
+            }
+
+            let target = min(max(rawOffset, 0), maxLen)
+            let previous = min(max(appliedDimmedOffset, 0), maxLen)
+            guard target != previous else { return }
+
+            storage.beginEditing()
+            if target > previous {
+                let deltaRange = NSRange(location: previous, length: target - previous)
+                base.enumerateAttribute(.foregroundColor, in: deltaRange, options: []) { value, subrange, _ in
+                    let baseColor = (value as? UIColor) ?? UIColor.white
+                    let dimmed = baseColor.withAlphaComponent(baseColor.cgColor.alpha * 0.44)
+                    storage.addAttribute(.foregroundColor, value: dimmed, range: subrange)
+                }
+            } else {
+                // Backtrack (NG re-read) or reset: restore original bright color in [target..<previous]
+                let restoreRange = NSRange(location: target, length: previous - target)
+                base.enumerateAttribute(.foregroundColor, in: restoreRange, options: []) { value, subrange, _ in
+                    let baseColor = (value as? UIColor) ?? UIColor.white
+                    storage.addAttribute(.foregroundColor, value: baseColor, range: subrange)
+                }
+            }
+            storage.endEditing()
+            appliedDimmedOffset = target
         }
 
         private func startDisplayLinkIfNeeded() {
             guard displayLink == nil else { return }
             lastTimestamp = 0
             let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
-            // Cap prompter scrolling to 60Hz on ProMotion displays to reduce heat & battery drain
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -233,17 +363,17 @@ struct SmoothPrompterTextView: UIViewRepresentable {
                 let currentY = tv.contentOffset.y
                 let diff = clampedTarget - currentY
                 if abs(diff) > 0.5 {
-                    // Gentle cinema easing so newly finished lines glide away smoothly instead of snapping
-                    let alpha = min(1.0, CGFloat(dt * 5.2))
-                    let nextY = currentY + diff * alpha
-                    tv.contentOffset = CGPoint(x: tv.contentOffset.x, y: nextY)
+                    let alpha = min(1.0, CGFloat(dt * 5.6))
+                    let rawStep = diff * alpha
+                    let maxStep = CGFloat(dt * 480.0)
+                    let clampedStep = min(max(rawStep, -maxStep), maxStep)
+                    tv.contentOffset = CGPoint(x: tv.contentOffset.x, y: currentY + clampedStep)
                 }
                 return
             }
 
             guard shouldAutoScroll else { return }
 
-            // Smooth fine-grained speed curve (1.0 ... 10.0) scaled gently with font size
             let fontScale = max(0.75, fontSize / 28.0)
             let pointsPerSecond = scrollSpeed * 14.5 * fontScale
 
@@ -253,7 +383,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             }
         }
 
-        // Allow direct finger scrubbing anywhere inside the teleprompter text without fighting auto-scroll
+        // Direct finger scrubbing anywhere inside the teleprompter text
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
             isUserDragging = true
         }
@@ -274,281 +404,476 @@ struct SmoothPrompterTextView: UIViewRepresentable {
 
         private func syncVoiceCursorToVisibleTop() {
             guard isVoiceFollowing, let tv = textView else { return }
-            let guidePoint = CGPoint(x: 24, y: max(0, tv.contentOffset.y + 24 + approxLineHeight))
-            if let pos = tv.closestPosition(to: guidePoint) {
-                let offset = tv.offset(from: tv.beginningOfDocument, to: pos)
-                voiceTargetOffsetY = tv.contentOffset.y
-                onManualScrollToUTF16Offset?(max(0, offset))
-            }
+            let offset = visibleGuideUTF16Offset(in: tv)
+            voiceTargetOffsetY = tv.contentOffset.y
+            onManualScrollToUTF16Offset?(offset)
         }
     }
 }
 
-struct TeleprompterOverlayView: View {
-    @ObservedObject var settings: CameraSettings
-    @ObservedObject var voiceState: VoiceFollowState
-    let script: ScriptItem?
-    @Binding var isScrolling: Bool
-    @Binding var resetToken: Int
-    let isRecording: Bool
-    let onOpenScripts: () -> Void
-    let onToggleVoiceFollow: () -> Void
-    let onResetVoiceCursor: () -> Void
-    let onManualScrollToUTF16Offset: (Int) -> Void
+// MARK: - TeleprompterOverlayView
 
-    @State private var dragStartHeight: Double?
+struct TeleprompterOverlayView: View {
+    let script: ScriptItem?
+    let scriptOrderBadge: String?
+    let isCurrentScriptDone: Bool
+    @ObservedObject var settings: CameraSettings
+    @ObservedObject var runtimeState: PrompterRuntimeState
+    @ObservedObject var voiceFollowEngine: VoiceFollowEngine
+    @ObservedObject private var voiceState: VoiceFollowState
+    let isRecording: Bool
+    let onOpenScriptList: () -> Void
+    let onPreviousScript: () -> Void
+    let onNextScript: () -> Void
+    let onToggleVoiceFollow: () -> Void
+    let onTotalHeightChange: ((CGFloat) -> Void)?
+
+    @State private var dragStartHeight: Double? = nil
+    @State private var liveDragHeight: Double? = nil
+    @State private var containerWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var lastReportedTotalHeight: CGFloat = 0
+
+    init(
+        script: ScriptItem?,
+        scriptOrderBadge: String?,
+        isCurrentScriptDone: Bool,
+        settings: CameraSettings,
+        runtimeState: PrompterRuntimeState,
+        voiceFollowEngine: VoiceFollowEngine,
+        isRecording: Bool,
+        onOpenScriptList: @escaping () -> Void,
+        onPreviousScript: @escaping () -> Void,
+        onNextScript: @escaping () -> Void,
+        onToggleVoiceFollow: @escaping () -> Void,
+        onTotalHeightChange: ((CGFloat) -> Void)? = nil
+    ) {
+        self.script = script
+        self.scriptOrderBadge = scriptOrderBadge
+        self.isCurrentScriptDone = isCurrentScriptDone
+        self.settings = settings
+        self.runtimeState = runtimeState
+        self.voiceFollowEngine = voiceFollowEngine
+        self._voiceState = ObservedObject(wrappedValue: voiceFollowEngine.state)
+        self.isRecording = isRecording
+        self.onOpenScriptList = onOpenScriptList
+        self.onPreviousScript = onPreviousScript
+        self.onNextScript = onNextScript
+        self.onToggleVoiceFollow = onToggleVoiceFollow
+        self.onTotalHeightChange = onTotalHeightChange
+    }
+
+    private var activePrompterHeight: CGFloat {
+        CGFloat(liveDragHeight ?? settings.prompterHeight)
+    }
+
+    private var activeWindowWidth: CGFloat {
+        let ratio = CGFloat(min(max(settings.prompterWidthRatio, 0.55), 1.0))
+        return max(200, (containerWidth - 20) * ratio)
+    }
+
+    private var approxLineHeight: CGFloat {
+        CGFloat(settings.fontSize) * 1.28 + CGFloat(settings.lineSpacing)
+    }
+
+    private var guideTopPadding: CGFloat {
+        14 + approxLineHeight
+    }
+
+    private var guideHeight: CGFloat {
+        max(34, CGFloat(settings.fontSize) * 1.38)
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Main Prompt Window (pinned right below front camera lens to prevent eye drift)
+        VStack(spacing: 4) {
+            // 1. Standby Compact Shoot-Queue Bar (hidden automatically during recording for pure frame)
+            if !isRecording {
+                standbyShootQueueBar
+                    .frame(width: activeWindowWidth)
+                    .transition(.opacity)
+            }
+
+            // 2. Centered Eye-Line Narrow-Column Prompt Window (pinned under front camera lens)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(Color.black.opacity(settings.overlayOpacity))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                            .stroke(
+                                isRecording ? Color.white.opacity(0.12) : Color.white.opacity(0.18),
+                                lineWidth: 1
+                            )
                     )
 
-                // Line-2 reading guide band (keeps Line 1 visible above as a full-line "just-read" safety buffer!)
-                let approxLineH = CGFloat(settings.fontSize) * 1.28 + CGFloat(settings.lineSpacing)
-                HStack(spacing: 6) {
+                // Line-2 reading guide band (first line starts squarely INSIDE this band!)
+                HStack(spacing: 5) {
                     Image(systemName: "arrowtriangle.right.fill")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.yellow)
                     Rectangle()
                         .fill(Color.yellow.opacity(0.14))
-                        .frame(height: max(34, CGFloat(settings.fontSize) * 1.38))
+                        .frame(height: guideHeight)
                         .cornerRadius(6)
                 }
-                .padding(.horizontal, 6)
-                .padding(.top, 14 + approxLineH)
+                .padding(.horizontal, 5)
+                .padding(.top, guideTopPadding)
                 .allowsHitTesting(false)
 
-                // Smooth scrollable text area (full-area finger drag supported!)
+                // Smooth scrollable text area (full-area finger drag supported even during recording)
                 SmoothPrompterTextView(
                     script: script,
                     fontSize: settings.fontSize,
                     lineSpacing: settings.lineSpacing,
                     highlightHook: settings.highlightHook,
-                    isAutoScrolling: isScrolling,
+                    windowWidth: activeWindowWidth,
+                    guideTopPadding: guideTopPadding,
+                    guideHeight: guideHeight,
+                    isAutoScrolling: runtimeState.isAutoScrolling,
+                    isPausedByUser: runtimeState.isPausedByUser,
                     isVoiceFollowing: voiceState.isEnabled,
+                    isVoicePaused: voiceState.isPaused,
                     voiceTargetUTF16Offset: voiceState.matchedUTF16Offset,
+                    currentReadUTF16Offset: voiceState.currentReadUTF16Offset,
                     voiceMatchTokenVersion: voiceState.matchTokenVersion,
                     scrollSpeed: settings.scrollSpeed,
-                    resetToken: resetToken,
-                    onManualScrollToUTF16Offset: onManualScrollToUTF16Offset
+                    resetToken: runtimeState.resetToken,
+                    onManualScrollToUTF16Offset: { offset in
+                        voiceFollowEngine.syncCursorToUTF16Offset(offset)
+                    }
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            .frame(height: CGFloat(settings.prompterHeight))
+            .frame(width: activeWindowWidth, height: activePrompterHeight)
 
-            // Generous bottom resize drag bar + live precision speed & scroll controls
-            VStack(spacing: 8) {
-                // Wide easy-to-grab resize strip (replaces Jianying's tiny drag handle)
-                HStack {
-                    Spacer()
-                    Capsule()
-                        .fill(Color.white.opacity(0.55))
-                        .frame(width: 48, height: 5)
-                    Spacer()
-                }
-                .frame(height: 18)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 2)
-                        .onChanged { value in
-                            if dragStartHeight == nil {
-                                dragStartHeight = settings.prompterHeight
-                            }
-                            let base = dragStartHeight ?? settings.prompterHeight
-                            let next = min(max(base + Double(value.translation.height), 130), 420)
-                            settings.prompterHeight = next
-                        }
-                        .onEnded { _ in
-                            dragStartHeight = nil
-                        }
-                )
+            // 3. Honest Voice Error/Fallback Pill during recording (only if an actual issue occurs)
+            if isRecording, let statusMsg = voiceState.statusMessage, !statusMsg.isEmpty {
+                Text(statusMsg)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.yellow)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.72))
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+            }
 
-                // Live voice recognition feedback pill (only shown during Beta voice-follow testing)
-                if voiceState.isEnabled {
-                    HStack(spacing: 6) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.cyan)
-                        Text(voiceState.heardSnippet.isEmpty ? "正在听你说台词..." : "识别：\(voiceState.heardSnippet)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.white.opacity(0.92))
-                            .lineLimit(1)
+            // 4. Standby Resize Handle + Precision Controls (completely hidden in Recording Pure Mode!)
+            if !isRecording {
+                standbyControlsSection
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        updateContainerMetrics(size: proxy.size)
                     }
+                    .onChange(of: proxy.size) { _, newSize in
+                        updateContainerMetrics(size: newSize)
+                    }
+            }
+        )
+        .animation(.easeInOut(duration: 0.18), value: isRecording)
+    }
+
+    // MARK: - Standby Compact Shoot-Queue Bar
+
+    private var standbyShootQueueBar: some View {
+        HStack(spacing: 6) {
+            Button(action: onPreviousScript) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 30, height: 28)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onOpenScriptList) {
+                HStack(spacing: 6) {
+                    if isCurrentScriptDone {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                    }
+
+                    if let badge = scriptOrderBadge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                    }
+
+                    Text(script?.title ?? "未选择口播脚本")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+
+                    if let script {
+                        Text("· \(script.estimatedDurationText)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.68))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background(Color.black.opacity(0.58))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        isCurrentScriptDone ? Color.green.opacity(0.55) : Color.white.opacity(0.18),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onNextScript) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 30, height: 28)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Standby Controls (Hidden During Recording)
+
+    private var standbyControlsSection: some View {
+        VStack(spacing: 8) {
+            // Wide easy-to-grab resize strip (persists to UserDefaults ONLY on drag end!)
+            HStack {
+                Spacer()
+                Capsule()
+                    .fill(Color.white.opacity(liveDragHeight != nil ? 0.9 : 0.55))
+                    .frame(width: 48, height: 5)
+                Spacer()
+            }
+            .frame(width: activeWindowWidth, height: 18)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartHeight == nil {
+                            dragStartHeight = settings.prompterHeight
+                        }
+                        let base = dragStartHeight ?? settings.prompterHeight
+                        let next = min(max(base + Double(value.translation.height), 130), 420)
+                        liveDragHeight = next
+                    }
+                    .onEnded { value in
+                        let base = dragStartHeight ?? settings.prompterHeight
+                        let finalHeight = min(max(base + Double(value.translation.height), 130), 420)
+                        settings.prompterHeight = finalHeight
+                        dragStartHeight = nil
+                        liveDragHeight = nil
+                    }
+            )
+
+            // Live voice recognition feedback / honest error pill
+            if voiceState.isEnabled {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text(
+                        voiceState.statusMessage
+                            ?? (voiceState.heardSnippet.isEmpty ? "正在听你说台词..." : "识别：\(voiceState.heardSnippet)")
+                    )
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(voiceState.statusMessage != nil ? .yellow : .white.opacity(0.92))
+                    .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.65))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 1))
+            } else if let msg = voiceState.statusMessage ?? voiceState.authError {
+                Text(msg)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.yellow)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65))
+                    .background(Color.black.opacity(0.75))
                     .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 1))
-                } else if let authErr = voiceState.authError {
-                    Text(authErr)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.yellow)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.75))
-                        .clipShape(Capsule())
+            }
+
+            // Row 1: Voice Follow + Auto Scroll Toggle + Reset to Top + Change Script
+            HStack(spacing: 7) {
+                Button(action: onToggleVoiceFollow) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 12, weight: .bold))
+                        Text(voiceState.isEnabled ? voiceState.statusText : "语音跟读")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(voiceState.isEnabled ? .black : .cyan)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(voiceState.isEnabled ? Color.cyan : Color.black.opacity(0.58))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.cyan.opacity(0.6), lineWidth: 1))
                 }
 
-                // Row 1: Voice Follow + Play/Pause + Reset to Top + Quick Script Edit
-                HStack(spacing: 7) {
-                    Button {
+                Button {
+                    if voiceState.isEnabled {
                         onToggleVoiceFollow()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 12, weight: .bold))
-                            Text(voiceState.isEnabled ? voiceState.statusText : "语音跟读")
-                                .font(.system(size: 12, weight: .bold))
-                        }
-                        .foregroundColor(voiceState.isEnabled ? .black : .cyan)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .background(voiceState.isEnabled ? Color.cyan : Color.black.opacity(0.58))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.cyan.opacity(0.6), lineWidth: 1))
                     }
-
-                    Button {
-                        if voiceState.isEnabled {
-                            onToggleVoiceFollow()
-                        }
-                        isScrolling.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isScrolling ? "pause.fill" : "play.fill")
-                                .font(.system(size: 13, weight: .bold))
-                            Text(isScrolling ? "暂停" : "匀速")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(isScrolling ? .black : .white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .background(isScrolling ? Color.yellow : Color.black.opacity(0.55))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                    if runtimeState.isAutoScrolling && !runtimeState.isPausedByUser {
+                        runtimeState.pauseAll()
+                    } else {
+                        runtimeState.resumeAutoScroll()
                     }
-
-                    Button {
-                        resetToken += 1
-                        onResetVoiceCursor()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.to.line")
-                                .font(.system(size: 12, weight: .bold))
-                            Text("回顶")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 11)
-                        .frame(height: 36)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                } label: {
+                    let isRunningAuto = runtimeState.isAutoScrolling && !runtimeState.isPausedByUser && !voiceState.isEnabled
+                    HStack(spacing: 4) {
+                        Image(systemName: isRunningAuto ? "pause.fill" : "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(isRunningAuto ? "暂停" : "匀速")
+                            .font(.system(size: 12, weight: .semibold))
                     }
-
-                    if !isRecording {
-                        Button(action: onOpenScripts) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "square.and.pencil")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text("换稿")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .frame(height: 36)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                        }
-                    }
+                    .foregroundColor(isRunningAuto ? .black : .white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(isRunningAuto ? Color.yellow : Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
                 }
 
-                // Row 2: Symmetrical Twin Adjusters (Precision 0.1x Speed + 2pt Font Size)
-                HStack(spacing: 10) {
-                    // Speed Pill
-                    HStack(spacing: 0) {
-                        Text("语速")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.white.opacity(0.65))
-                            .padding(.leading, 11)
-                            .padding(.trailing, 2)
-
-                        Button {
-                            settings.adjustSpeed(by: -0.1)
-                        } label: {
-                            Image(systemName: "minus")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
-
-                        Text(String(format: "%.1fx", settings.scrollSpeed))
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(.yellow)
-                            .frame(minWidth: 42)
-
-                        Button {
-                            settings.adjustSpeed(by: 0.1)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
+                Button {
+                    runtimeState.triggerResetToTop()
+                    voiceFollowEngine.resetToTop()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.to.line")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("回顶")
+                            .font(.system(size: 12, weight: .semibold))
                     }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
                     .background(Color.black.opacity(0.55))
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                }
 
-                    // Font Size Pill
-                    HStack(spacing: 0) {
-                        Text("字号")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.white.opacity(0.65))
-                            .padding(.leading, 11)
-                            .padding(.trailing, 2)
-
-                        Button {
-                            settings.adjustFontSize(by: -2)
-                        } label: {
-                            Image(systemName: "minus")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
-
-                        Text("\(Int(settings.fontSize))")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white)
-                            .frame(minWidth: 28)
-
-                        Button {
-                            settings.adjustFontSize(by: 2)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 34, height: 34)
-                                .contentShape(Rectangle())
-                        }
+                Button(action: onOpenScriptList) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("换稿")
+                            .font(.system(size: 12, weight: .semibold))
                     }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
                     .background(Color.black.opacity(0.55))
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
                 }
             }
-            .padding(.top, 2)
+
+            // Row 2: Symmetrical Twin Adjusters (Precision 0.1x Speed + 2pt Font Size)
+            HStack(spacing: 10) {
+                // Speed Pill
+                HStack(spacing: 0) {
+                    Text("语速")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.65))
+                        .padding(.leading, 11)
+                        .padding(.trailing, 2)
+
+                    Button {
+                        settings.adjustSpeed(by: -0.1)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+
+                    Text(String(format: "%.1fx", settings.scrollSpeed))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                        .frame(minWidth: 42)
+
+                    Button {
+                        settings.adjustSpeed(by: 0.1)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .background(Color.black.opacity(0.55))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+
+                // Font Size Pill
+                HStack(spacing: 0) {
+                    Text("字号")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.65))
+                        .padding(.leading, 11)
+                        .padding(.trailing, 2)
+
+                    Button {
+                        settings.adjustFontSize(by: -2)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+
+                    Text("\(Int(settings.fontSize))")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .frame(minWidth: 28)
+
+                    Button {
+                        settings.adjustFontSize(by: 2)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .background(Color.black.opacity(0.55))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+            }
         }
         .padding(.horizontal, 10)
+    }
+
+    private func updateContainerMetrics(size: CGSize) {
+        if size.width > 100 && abs(containerWidth - size.width) > 1.0 {
+            containerWidth = size.width
+        }
+        if size.height > 0 && abs(lastReportedTotalHeight - size.height) > 1.0 {
+            lastReportedTotalHeight = size.height
+            onTotalHeightChange?(size.height)
+        }
     }
 }

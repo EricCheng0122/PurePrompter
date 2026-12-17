@@ -1,56 +1,8 @@
 import Foundation
 import AVFoundation
+import Accelerate
 import UIKit
 import os
-
-enum MicInputKind: Equatable {
-    case builtIn
-    case usbExternal
-    case bluetooth
-}
-
-struct AudioInputOption: Identifiable, Equatable {
-    let uid: String
-    let name: String
-    let portType: AVAudioSession.Port
-    let kind: MicInputKind
-
-    var id: String { uid }
-
-    var kindLabel: String {
-        switch kind {
-        case .usbExternal: return "USB 外接麦"
-        case .bluetooth: return "蓝牙耳机麦"
-        case .builtIn: return "手机机内麦"
-        }
-    }
-
-    var systemIcon: String {
-        switch kind {
-        case .usbExternal: return "mic.badge.plus"
-        case .bluetooth: return "headphones"
-        case .builtIn: return "mic.fill"
-        }
-    }
-}
-
-/// Isolated observable audio meter state so high-frequency bar updates ONLY re-render the tiny top-right badge
-/// and NEVER trigger full-screen SwiftUI redraws of the 4K preview or teleprompter during recording.
-final class AudioMeterModel: ObservableObject {
-    @Published var activeSegments: Int = 0 // 0 ... 10
-    @Published var isClipping: Bool = false
-    @Published var micName: String = "iPhone 麦克风"
-    @Published var isExternalMic: Bool = false
-    @Published var micKind: MicInputKind = .builtIn
-    @Published var activeInputUID: String = ""
-    @Published var availableInputs: [AudioInputOption] = []
-    /// nil = Auto priority (USB Mic > Bluetooth > Built-in); non-nil = user manually locked this input UID
-    @Published var preferredInputUID: String? = nil
-    /// True when an external mic receiver (e.g. DJI Mic RX) is connected but audio level has no fluctuation
-    @Published var isExternalMicNoSignal: Bool = false
-    /// Temporarily hides the large top warning banner until signal recovers, mic reconnects, or a new take begins
-    @Published var isNoSignalAlertDismissed: Bool = false
-}
 
 enum AudioReadinessStatus {
     case ready
@@ -61,23 +13,53 @@ enum AudioReadinessStatus {
 final class CameraManager: NSObject, ObservableObject {
     private let logger = Logger(subsystem: "com.pureprompter.camera", category: "Camera")
 
-    // MARK: - Capture Session
+    // MARK: - Capture Session & Isolated Live HUD Models (Iron Rule #7)
     let session = AVCaptureSession()
     let audioMeter = AudioMeterModel()
+    let recordingStatus = RecordingStatusModel()
+
     private let sessionQueue = DispatchQueue(label: "com.pureprompter.camera.session")
+    private let writerQueue = DispatchQueue(label: "com.pureprompter.camera.writer", qos: .userInitiated)
+    private let audioDataQueue = DispatchQueue(label: "com.pureprompter.camera.audio", qos: .userInitiated)
 
     private var videoDevice: AVCaptureDevice?
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private let videoDataOutput = AVCaptureVideoDataOutput()
     private let audioDataOutput = AVCaptureAudioDataOutput()
-    private let writerQueue = DispatchQueue(label: "com.pureprompter.camera.writer", qos: .userInitiated)
-    private let audioDataQueue = DispatchQueue(label: "com.pureprompter.camera.audio", qos: .userInitiated)
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
+
+    // Official iOS 17+ RotationCoordinator (Iron Rule #3: never hardcode 90°)
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var previewRotationObservation: NSKeyValueObservation?
     private var captureRotationObservation: NSKeyValueObservation?
-    private var currentCaptureRotationAngle: CGFloat = 0
+    private var systemPressureObservation: NSKeyValueObservation?
+
+    // Rotation state (strictly on sessionQueue)
+    private var portraitCaptureBaselineAngle: CGFloat?
+    private var liveHorizonCaptureAngle: CGFloat = 0
+
+    // Thread-safe shared snapshots & hardware capabilities
+    private let stateLock = NSLock()
+    private var latestSettingsSnapshot: CameraSettingsSnapshot = CameraSettings().snapshot()
+    private var cachedSupportsFocusPOI: Bool = false
+    private var cachedSupportsExposurePOI: Bool = false
+    private var cachedSupportsFocusLock: Bool = false
+    private var cachedSupportsExposureLock: Bool = false
+    private var cachedMinZoom: CGFloat = 1.0
+    private var cachedMaxZoom: CGFloat = 1.0
+    private var cachedCurrentZoom: CGFloat = 1.0
+    private var cachedIsFrontCamera: Bool = true
+    private var cachedSystemPressureLevel: AVCaptureDevice.SystemPressureState.Level = .nominal
+    private var activeRecordingURLOnLock: URL?
+
+    // Thread-safe audio format & forwarding gate (eliminates sessionQueue -> audioDataQueue -> writerQueue race)
+    private let audioStateLock = NSLock()
+    private var isRecordingForAudioQueue: Bool = false
+    private var shouldForwardAudioToWriter: Bool = false
+    private var cachedAudioSampleRate: Double = 48_000
+    private var cachedAudioChannels: Int = 1
+    private var isExternalMicCachedForAudioQueue: Bool = false
 
     // AVAssetWriter recording state (strictly accessed on writerQueue!)
     private var assetWriter: AVAssetWriter?
@@ -87,7 +69,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var hasStartedWriterSession: Bool = false
     private var currentOutputURL: URL?
     private var pendingWriterFPS: Int = 60
-    private var pendingRecommendedVideoSettings: [String: Any]?
+    private var pendingTargetBitrateBps: Int = 65_000_000
+    private var pendingRecommendedHEVCSettings: [String: Any]?
+    private var pendingRecommendedH264Settings: [String: Any]?
     private var pendingRecommendedAudioSettings: [String: Any]?
     private var pendingAudioSampleRate: Double = 48_000
     private var pendingAudioChannels: Int = 1
@@ -98,22 +82,26 @@ final class CameraManager: NSObject, ObservableObject {
     private var sessionStartPTS: CMTime = .invalid
     private var lastVideoEndPTS: CMTime = .invalid
     private var lastAudioEndPTS: CMTime = .invalid
+    private var writerFirstFrameTimeoutWorkItem: DispatchWorkItem?
 
-    // Mirrors recording state on sessionQueue so sessionQueue guards never block on writerQueue
+    // SessionQueue state
     private var isRecordingOnSessionQueue: Bool = false
+    private var isInPlaybackModeOnSessionQueue: Bool = false
+    private var activeConfiguredFPS: Int = 60
+    private var isUserAEAFLockedOnSessionQueue: Bool = false
 
-    // Audio metering & lightweight standby guard (strictly accessed on audioDataQueue)
+    // Audio metering & peak-hold state (strictly accessed on audioDataQueue)
     private var lastMeterUpdateTime: CFAbsoluteTime = 0
-    private var isRecordingForMeterThrottle: Bool = false
-    private var shouldForwardAudioToWriterOnAudioQueue: Bool = false
-    private var cachedAudioSampleRateOnAudioQueue: Double = 48_000
-    private var cachedAudioChannelsOnAudioQueue: Int = 1
+    private var pcmFloatScratchOnAudioQueue: [Float] = []
+    private var leftPeakHoldValue: Float = 0.0
+    private var rightPeakHoldValue: Float = 0.0
+    private var leftPeakHoldTime: CFAbsoluteTime = 0
+    private var rightPeakHoldTime: CFAbsoluteTime = 0
 
-    // MARK: - Published Live State (Low-frequency only!)
+    // MARK: - Published Live State (Low-frequency only! Never publish 1Hz recordingSeconds here!)
     @Published var isSessionRunning = false
     @Published var isStartingRecording = false
     @Published var isRecording = false
-    @Published var recordingSeconds: Int = 0
     @Published var permissionError: String?
     @Published var startupStatusText: String? = "等待激活相机..."
     @Published var videoAuthSummary: String = "未检测"
@@ -124,23 +112,27 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var activeShutterLabel: String = "1/100s"
     @Published var activeISOLabel: String = "AUTO"
     @Published var activeKelvinLabel: String = "自动"
+    /// True when 50Hz anti-flicker shutter hits minISO in bright light and highlights are clipping
+    @Published var antiFlickerOverexposureWarning: Bool = false
+    /// Orphaned / interrupted fragmented clips found in `Application Support/PendingRecordings/`
+    @Published var pendingRecoveryClips: [PendingRecoveryClip] = []
 
     /// Called when recording finishes with a playable file: (fileURL, duration, wasInterrupted)
     var onRecordingFinished: ((URL, TimeInterval, Bool) -> Void)?
     var onRecordingError: ((String) -> Void)?
     var onLowDiskSpaceWarning: ((String) -> Void)?
     var onSessionInterrupted: (() -> Void)?
-    /// Called strictly AFTER camera and microphone authorization flows have both completed (never concurrently with TCC)
+    /// Called strictly AFTER camera and microphone authorization flows have both completed (Iron Rule #2)
     var onCameraAndMicPermissionsReady: (() -> Void)?
     /// Real-time audio CMSampleBuffer hook for offline Voice-Follow speech recognition (called on audioDataQueue)
     var onAudioSampleBufferForSpeech: ((CMSampleBuffer) -> Void)?
-    /// Called when external audio route hot-plugs or unplugs so VoiceFollowEngine can adapt to the new audio stream format
+    /// Called when external audio route hot-plugs or unplugs so VoiceFollowEngine can adapt
     var onAudioRouteSwitched: (() -> Void)?
 
-    private var currentSettings: CameraSettings?
     private var recordingStartTime: Date?
     private var recordTimer: Timer?
     private var autoISOTimer: DispatchSourceTimer?
+    private var telemetryTimer: DispatchSourceTimer?
     private var isConfigured = false
     private var shouldPauseSessionAfterRecording = false
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -168,67 +160,332 @@ final class CameraManager: NSObject, ObservableObject {
     private var isExternalMicNoSignalOnSessionQueue: Bool = false
     private var lastAudioRebindTime: Date = .distantPast
     private var lastActiveAudioRouteUID: String?
-    /// nil = Auto (USB > Bluetooth > Built-in); non-nil = user explicitly picked an audio input UID
+    /// nil = Auto priority (USB > [optional Bluetooth HFP] > Built-in); non-nil = user explicitly picked UID
     private var manualPreferredInputUIDOnSessionQueue: String?
 
     override init() {
         super.init()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleAudioRouteChange),
-            name: AVAudioSession.routeChangeNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleCaptureDeviceHotPlug),
-            name: AVCaptureDevice.wasConnectedNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleCaptureDeviceHotPlug),
-            name: AVCaptureDevice.wasDisconnectedNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleSessionRuntimeError),
-            name: .AVCaptureSessionRuntimeError,
-            object: session
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleSessionInterrupted),
-            name: .AVCaptureSessionWasInterrupted,
-            object: session
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleSessionInterruptionEnded),
-            name: .AVCaptureSessionInterruptionEnded,
-            object: session
-        )
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleAudioRouteChange), name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAudioSessionInterruption), name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleMediaServicesReset), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleCaptureDeviceHotPlug), name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleCaptureDeviceHotPlug), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleSessionRuntimeError), name: .AVCaptureSessionRuntimeError, object: session)
+        nc.addObserver(self, selector: #selector(handleSessionInterrupted), name: .AVCaptureSessionWasInterrupted, object: session)
+        nc.addObserver(self, selector: #selector(handleSessionInterruptionEnded), name: .AVCaptureSessionInterruptionEnded, object: session)
+        nc.addObserver(self, selector: #selector(handleThermalOrBatteryChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleThermalOrBatteryChanged), name: UIDevice.batteryLevelDidChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleThermalOrBatteryChanged), name: UIDevice.batteryStateDidChangeNotification, object: nil)
+
+        DispatchQueue.main.async { [weak self] in
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            self?.refreshThermalAndBatteryOnMain()
+        }
+
+        detectPhysicalTelephotoZoomLabel()
+        scanPendingRecoveryClips()
+        startTelemetryTimer()
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
         previewRotationObservation?.invalidate()
         captureRotationObservation?.invalidate()
+        systemPressureObservation?.invalidate()
         recordTimer?.invalidate()
         autoISOTimer?.cancel()
+        telemetryTimer?.cancel()
     }
 
-    // MARK: - Preview Layer & Official iOS 17+ RotationCoordinator
-    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+    // MARK: - Snapshot Sync Helpers (Thread-Safe!)
+    private func updateSnapshot(from settings: CameraSettings) -> CameraSettingsSnapshot {
+        let snap = settings.snapshot()
+        stateLock.lock()
+        latestSettingsSnapshot = snap
+        stateLock.unlock()
+        return snap
+    }
+
+    private func currentSnapshot() -> CameraSettingsSnapshot {
+        stateLock.lock()
+        let snap = latestSettingsSnapshot
+        stateLock.unlock()
+        return snap
+    }
+
+    private func updateCachedCapabilitiesOnSessionQueue(for device: AVCaptureDevice) {
+        let focusPOI = device.isFocusPointOfInterestSupported
+        let exposurePOI = device.isExposurePointOfInterestSupported
+        let focusLock = device.isFocusModeSupported(.locked)
+        let exposureLock = device.isExposureModeSupported(.locked)
+        let minZ = device.minAvailableVideoZoomFactor
+        let maxZ = device.maxAvailableVideoZoomFactor
+        let curZ = device.videoZoomFactor
+        let isFront = (device.position == .front)
+        let pressure = device.systemPressureState.level
+
+        stateLock.lock()
+        cachedSupportsFocusPOI = focusPOI
+        cachedSupportsExposurePOI = exposurePOI
+        cachedSupportsFocusLock = focusLock
+        cachedSupportsExposureLock = exposureLock
+        cachedMinZoom = minZ
+        cachedMaxZoom = maxZ
+        cachedCurrentZoom = curZ
+        cachedIsFrontCamera = isFront
+        cachedSystemPressureLevel = pressure
+        stateLock.unlock()
+
+        systemPressureObservation?.invalidate()
+        systemPressureObservation = device.observe(\.systemPressureState, options: [.initial, .new]) { [weak self] dev, _ in
+            guard let self else { return }
+            let level = dev.systemPressureState.level
+            self.stateLock.lock()
+            self.cachedSystemPressureLevel = level
+            self.stateLock.unlock()
+            DispatchQueue.main.async {
+                self.refreshThermalAndBatteryOnMain()
+            }
+        }
+    }
+
+    // MARK: - PendingRecordings Staging & Crash Fragment Recovery
+    private static func pendingRecordingsDirectoryURL() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("PendingRecordings", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    func scanPendingRecoveryClips() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let dir = Self.pendingRecordingsDirectoryURL()
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            self.stateLock.lock()
+            let activeURL = self.activeRecordingURLOnLock
+            self.stateLock.unlock()
+
+            var found: [PendingRecoveryClip] = []
+            for url in items where url.pathExtension.lowercased() == "mov" {
+                if let activeURL, activeURL.standardizedFileURL == url.standardizedFileURL {
+                    continue
+                }
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey])
+                let sizeBytes = Int64(values?.fileSize ?? 0)
+                // Clean up empty / uninitialized stub headers (< 32KB)
+                if sizeBytes < 32 * 1024 {
+                    try? FileManager.default.removeItem(at: url)
+                    continue
+                }
+                let created = values?.creationDate ?? values?.contentModificationDate ?? Date()
+                found.append(PendingRecoveryClip(url: url, createdAt: created, fileSizeBytes: sizeBytes))
+            }
+            found.sort { $0.createdAt > $1.createdAt }
+
+            DispatchQueue.main.async {
+                if self.pendingRecoveryClips != found {
+                    self.pendingRecoveryClips = found
+                }
+            }
+        }
+    }
+
+    func recoverPendingClip(
+        _ clip: PendingRecoveryClip,
+        photoLibrary: PhotoLibraryManager,
+        completion: @escaping (Bool) -> Void
+    ) {
+        photoLibrary.saveVideoToPhotos(fileURL: clip.url, duration: 0) { [weak self] result in
+            guard let self else {
+                completion(false)
+                return
+            }
+            switch result {
+            case .success:
+                self.pendingRecoveryClips.removeAll { $0.id == clip.id || $0.url == clip.url }
+                completion(true)
+            case .failure(let error):
+                self.logger.error("Failed recovering pending clip \(clip.url.lastPathComponent): \(error.localizedDescription)")
+                completion(false)
+            }
+        }
+    }
+
+    func discardPendingClip(_ clip: PendingRecoveryClip) {
+        try? FileManager.default.removeItem(at: clip.url)
         DispatchQueue.main.async {
+            self.pendingRecoveryClips.removeAll { $0.id == clip.id || $0.url == clip.url }
+        }
+    }
+
+    // MARK: - Telemetry (Storage, Thermal, Battery)
+    private func startTelemetryTimer() {
+        telemetryTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
+        timer.schedule(deadline: .now() + 1.0, repeating: 5.0)
+        timer.setEventHandler { [weak self] in
+            self?.runPeriodicTelemetryOnSessionQueue()
+        }
+        telemetryTimer = timer
+        timer.resume()
+    }
+
+    private func runPeriodicTelemetryOnSessionQueue() {
+        let snap = currentSnapshot()
+        let freeBytes = availableDiskSpaceBytes()
+
+        if let freeBytes {
+            let mins = computeRemainingMinutes(freeBytes: freeBytes, preset: snap.frameRate, bitratePreset: snap.bitratePreset)
+            let isLow = (freeBytes < 1024 * 1024 * 1024) || (mins <= 2)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.recordingStatus.remainingMinutes != mins {
+                    self.recordingStatus.remainingMinutes = mins
+                }
+                if !self.recordingStatus.hasStorageEstimate {
+                    self.recordingStatus.hasStorageEstimate = true
+                }
+                if self.recordingStatus.isLowStorage != isLow {
+                    self.recordingStatus.isLowStorage = isLow
+                }
+                self.refreshThermalAndBatteryOnMain()
+            }
+
+            // Active mid-recording storage guard: auto-stop safely before disk fills completely
+            let midRecordingStopFloorBytes: Int64 = 450 * 1024 * 1024
+            if isRecordingOnSessionQueue && freeBytes < midRecordingStopFloorBytes {
+                logger.error("Critically low disk space during recording (\(freeBytes) bytes); auto-stopping to preserve footage")
+                finishWriterRecording(wasInterrupted: true)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onLowDiskSpaceWarning?("⚠️ 存储空间即将耗尽，已自动安全停止并保存视频")
+                }
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshThermalAndBatteryOnMain()
+            }
+        }
+    }
+
+    private func refreshThermalAndBatteryOnMain() {
+        let procThermal = ProcessInfo.processInfo.thermalState
+        stateLock.lock()
+        let pressure = cachedSystemPressureLevel
+        stateLock.unlock()
+
+        let pressureThermal: ProcessInfo.ThermalState
+        switch pressure {
+        case .nominal: pressureThermal = .nominal
+        case .fair: pressureThermal = .fair
+        case .serious: pressureThermal = .serious
+        case .critical, .shutdown: pressureThermal = .critical
+        default: pressureThermal = .nominal
+        }
+
+        let combinedThermal = (pressureThermal.rawValue > procThermal.rawValue) ? pressureThermal : procThermal
+        if recordingStatus.thermalState != combinedThermal {
+            recordingStatus.thermalState = combinedThermal
+        }
+
+        let batLevel = UIDevice.current.batteryLevel
+        let batState = UIDevice.current.batteryState
+        let charging = (batState == .charging || batState == .full)
+        if abs(recordingStatus.batteryLevel - batLevel) >= 0.01 {
+            recordingStatus.batteryLevel = batLevel
+        }
+        if recordingStatus.isCharging != charging {
+            recordingStatus.isCharging = charging
+        }
+    }
+
+    // MARK: - Dynamic Physical Telephoto Zoom Detection
+    private func detectPhysicalTelephotoZoomLabel() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var detectedFactor: CGFloat?
+
+            if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
+                let switchOvers = triple.virtualDeviceSwitchOverVideoZoomFactors
+                if switchOvers.count >= 2 {
+                    let wideFactor = CGFloat(truncating: switchOvers[0])
+                    let teleFactor = CGFloat(truncating: switchOvers[1])
+                    if wideFactor > 0.1 {
+                        detectedFactor = teleFactor / wideFactor
+                    }
+                }
+            } else if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back),
+                      let first = dual.virtualDeviceSwitchOverVideoZoomFactors.first {
+                detectedFactor = CGFloat(truncating: first)
+            }
+
+            if detectedFactor == nil,
+               let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+               let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) {
+                let wideFOV = Double(wide.activeFormat.videoFieldOfView)
+                let teleFOV = Double(tele.activeFormat.videoFieldOfView)
+                if wideFOV > 10 && teleFOV > 5 && wideFOV > teleFOV {
+                    let ratio = tan((wideFOV * .pi / 180.0) / 2.0) / tan((teleFOV * .pi / 180.0) / 2.0)
+                    detectedFactor = CGFloat(ratio)
+                }
+            }
+
+            let label: String
+            if let f = detectedFactor, f >= 1.5 && f <= 12.0 {
+                label = CameraLensOption.formatZoomLabel(f)
+            } else {
+                label = "4x"
+            }
+
+            DispatchQueue.main.async {
+                if self.recordingStatus.telephotoZoomDisplay != label {
+                    self.recordingStatus.telephotoZoomDisplay = label
+                }
+            }
+        }
+    }
+
+    // MARK: - Preview Layer & Official iOS 17+ RotationCoordinator (Iron Rule #3)
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             if self.previewLayer === layer && self.rotationCoordinator != nil {
                 return
             }
             self.previewLayer = layer
-            if let device = self.videoDevice {
-                self.setupRotationCoordinatorOnMain(device: device, previewLayer: layer)
+            self.sessionQueue.async { [weak self] in
+                guard let self, let device = self.videoDevice else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let currentLayer = self.previewLayer else { return }
+                    self.setupRotationCoordinatorOnMain(device: device, previewLayer: currentLayer)
+                }
             }
+        }
+    }
+
+    private func resolvedCaptureRotationAngleOnSessionQueue() -> CGFloat {
+        let lockPortrait = currentSnapshot().lockPortraitOrientation
+        if lockPortrait, let baseline = portraitCaptureBaselineAngle {
+            return baseline
+        }
+        return liveHorizonCaptureAngle
+    }
+
+    private func applyCaptureRotationAngleOnSessionQueue() {
+        guard !isRecordingOnSessionQueue,
+              let conn = videoDataOutput.connection(with: .video) else { return }
+        let angle = resolvedCaptureRotationAngleOnSessionQueue()
+        if conn.videoRotationAngle != angle && conn.isVideoRotationAngleSupported(angle) {
+            conn.videoRotationAngle = angle
         }
     }
 
@@ -251,21 +508,31 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
-        applyPreviewAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
-        previewRotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { _, change in
-            guard let angle = change.newValue else { return }
+        // Because the app UI is locked to Portrait in Info.plist, videoRotationAngleForHorizonLevelPreview
+        // always provides the exact hardware-native Portrait baseline angle for this sensor (including 18MP square front)
+        // WITHOUT ever hardcoding 90° (Iron Rule #3).
+        let initialPortraitBaseline = coordinator.videoRotationAngleForHorizonLevelPreview
+        let initialHorizonCapture = coordinator.videoRotationAngleForHorizonLevelCapture
+        applyPreviewAngle(initialPortraitBaseline)
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.portraitCaptureBaselineAngle = initialPortraitBaseline
+            self.liveHorizonCaptureAngle = initialHorizonCapture
+            self.applyCaptureRotationAngleOnSessionQueue()
+        }
+
+        previewRotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, change in
+            guard let self, let angle = change.newValue else { return }
             DispatchQueue.main.async {
                 applyPreviewAngle(angle)
             }
-        }
-
-        let initialCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.currentCaptureRotationAngle = initialCaptureAngle
-            if !self.isRecordingOnSessionQueue, let conn = self.videoDataOutput.connection(with: .video),
-               conn.isVideoRotationAngleSupported(initialCaptureAngle) {
-                conn.videoRotationAngle = initialCaptureAngle
+            self.sessionQueue.async { [weak self] in
+                guard let self else { return }
+                self.portraitCaptureBaselineAngle = angle
+                if self.currentSnapshot().lockPortraitOrientation {
+                    self.applyCaptureRotationAngleOnSessionQueue()
+                }
             }
         }
 
@@ -273,10 +540,9 @@ final class CameraManager: NSObject, ObservableObject {
             guard let self, let angle = change.newValue else { return }
             self.sessionQueue.async { [weak self] in
                 guard let self else { return }
-                self.currentCaptureRotationAngle = angle
-                if !self.isRecordingOnSessionQueue, let conn = self.videoDataOutput.connection(with: .video),
-                   conn.isVideoRotationAngleSupported(angle) {
-                    conn.videoRotationAngle = angle
+                self.liveHorizonCaptureAngle = angle
+                if !self.currentSnapshot().lockPortraitOrientation {
+                    self.applyCaptureRotationAngleOnSessionQueue()
                 }
             }
         }
@@ -319,7 +585,7 @@ final class CameraManager: NSObject, ObservableObject {
         let vStatus = AVCaptureDevice.authorizationStatus(for: .video)
         let aStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         let lenses = discoverAvailableLenses()
-        let activeLens = currentSettings?.selectedLens ?? .front
+        let activeLens = currentSnapshot().selectedLens
         let dev = resolveDevice(for: activeLens) ?? resolveDevice(for: .front)
 
         DispatchQueue.main.async {
@@ -341,26 +607,27 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func startSessionDirectly(with settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         refreshDiagnostics()
 
         DispatchQueue.main.async {
             self.permissionError = nil
             self.startupStatusText = "正在直连 4K 相机硬件..."
+            self.recordingStatus.currentEVOffset = snap.exposureBias
         }
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.shouldPauseSessionAfterRecording = false
+            self.isInPlaybackModeOnSessionQueue = false
             let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
             let includeAudio = (audioStatus == .authorized || audioStatus == .notDetermined)
 
             if !self.isConfigured {
                 self.configureApplicationAudioSessionOnSessionQueue()
-                self.configureCaptureSession(settings: settings, includeAudio: includeAudio)
+                self.configureCaptureSession(snapshot: snap, includeAudio: includeAudio)
             } else {
                 self.configureApplicationAudioSessionOnSessionQueue()
-                // Re-attach microphone input if user enabled audio permission after initial startup
                 self.ensureAudioInputAttachedIfAuthorized()
             }
             self.applyPreferredAudioInputOnSessionQueue()
@@ -371,6 +638,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             let running = self.session.isRunning
             self.refreshDiagnostics()
+            self.runPeriodicTelemetryOnSessionQueue()
 
             DispatchQueue.main.async {
                 self.isSessionRunning = running
@@ -385,17 +653,17 @@ final class CameraManager: NSObject, ObservableObject {
 
             if running {
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue,
-                          let latest = self.currentSettings else { return }
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                    guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
+                    let latest = self.currentSnapshot()
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
                 }
             }
         }
     }
 
     func start(with settings: CameraSettings, forcePrompt: Bool = false) {
-        self.currentSettings = settings
+        _ = updateSnapshot(from: settings)
         refreshDiagnostics()
 
         let vStatus = AVCaptureDevice.authorizationStatus(for: .video)
@@ -433,6 +701,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.startupStatusText = "正在向系统请求相机权限..."
         }
 
+        // Strict sequential TCC authorization (Iron Rule #2)
         AVCaptureDevice.requestAccess(for: .video) { [weak self] videoGranted in
             guard let self else { return }
             self.refreshDiagnostics()
@@ -467,7 +736,6 @@ final class CameraManager: NSObject, ObservableObject {
             self.pendingFocusRestoreWorkItem = nil
 
             if self.isRecordingOnSessionQueue {
-                // Defer stopping session & timers until AVAssetWriter finishes finalizing the clip
                 self.shouldPauseSessionAfterRecording = true
                 self.finishWriterRecording(wasInterrupted: false)
             } else {
@@ -482,27 +750,110 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Foreground / Background Lifecycle
-    func handleEnterBackground() {
+    // MARK: - Playback Mode (Cools Camera & Forces Built-in Speaker over DJI Mic USB-C!)
+    func enterPlaybackMode() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            guard !self.isRecordingOnSessionQueue else { return }
+            self.isInPlaybackModeOnSessionQueue = true
+            self.stopAutoISOLoop()
+            self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
+
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+
+            let audioSession = AVAudioSession.sharedInstance()
+            do {
+                try audioSession.setCategory(.playback, mode: .default, options: [])
+                try audioSession.setActive(true)
+                try? audioSession.overrideOutputAudioPort(.speaker)
+
+                // If a USB-C receiver (e.g. DJI Mic RX with 3.5mm monitor jack) still claims output in .playback,
+                // switch to .playAndRecord + .defaultToSpeaker + explicit speaker override to force phone speaker!
+                let outputs = audioSession.currentRoute.outputs
+                let routingToBuiltInSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
+                if !routingToBuiltInSpeaker {
+                    try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                    try audioSession.setActive(true)
+                    try audioSession.overrideOutputAudioPort(.speaker)
+                }
+            } catch {
+                self.logger.error("Failed entering playback audio mode: \(error.localizedDescription)")
+            }
+
+            DispatchQueue.main.async {
+                self.isSessionRunning = false
+                self.resetMeterUIOnMain()
+            }
+        }
+    }
+
+    func exitPlaybackMode() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isInPlaybackModeOnSessionQueue else { return }
+            self.isInPlaybackModeOnSessionQueue = false
+
+            let audioSession = AVAudioSession.sharedInstance()
+            try? audioSession.overrideOutputAudioPort(.none)
+            self.configureApplicationAudioSessionOnSessionQueue()
+            self.applyPreferredAudioInputOnSessionQueue()
+
             guard self.isConfigured else { return }
+            self.ensureAudioInputAttachedIfAuthorized()
+
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+
+            let running = self.session.isRunning
+            if running {
+                self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
+                let latest = self.currentSnapshot()
+                if !self.isUserAEAFLockedOnSessionQueue {
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.isSessionRunning = running
+                if running {
+                    self.startupStatusText = nil
+                    self.refreshAudioRouteInfo()
+                }
+            }
+        }
+    }
+
+    // MARK: - Foreground / Background Lifecycle
+    func handleEnterBackground() {
+        // Synchronously acquire background task on main thread BEFORE async queue handoff so iOS grants full budget
+        beginShortBackgroundTaskSynchronouslyIfMain()
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isConfigured else {
+                self.endShortBackgroundTask()
+                return
+            }
 
             if self.isRecordingOnSessionQueue {
-                // Keep app alive briefly so AVAssetWriter can finalize file and trigger Photos save
-                self.beginShortBackgroundTask()
                 self.shouldPauseSessionAfterRecording = true
                 self.finishWriterRecording(wasInterrupted: true)
             } else {
                 self.shouldPauseSessionAfterRecording = false
                 self.pauseSessionAndTimersOnSessionQueue()
+                self.endShortBackgroundTask()
             }
         }
     }
 
     func handleEnterForeground(with settings: CameraSettings) {
-        self.currentSettings = settings
+        _ = updateSnapshot(from: settings)
         refreshDiagnostics()
+        scanPendingRecoveryClips()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -516,7 +867,11 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            // Re-attach audio input if user enabled Microphone in iOS Settings while in background
+            // If user returned directly into playback sheet, keep playback mode intact
+            if self.isInPlaybackModeOnSessionQueue {
+                return
+            }
+
             self.configureApplicationAudioSessionOnSessionQueue()
             self.ensureAudioInputAttachedIfAuthorized()
             self.applyPreferredAudioInputOnSessionQueue()
@@ -529,13 +884,15 @@ final class CameraManager: NSObject, ObservableObject {
             let running = self.session.isRunning
             if running {
                 self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
-                if !self.isRecordingOnSessionQueue, let latest = self.currentSettings {
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                let latest = self.currentSnapshot()
+                if !self.isRecordingOnSessionQueue && !self.isUserAEAFLockedOnSessionQueue {
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
                 }
             }
 
             self.refreshDiagnostics()
+            self.runPeriodicTelemetryOnSessionQueue()
             DispatchQueue.main.async {
                 self.isSessionRunning = running
                 if running {
@@ -547,9 +904,10 @@ final class CameraManager: NSObject, ObservableObject {
             if running && !wasRunning {
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue,
-                          let latest = self.currentSettings else { return }
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                          !self.isInPlaybackModeOnSessionQueue, !self.isUserAEAFLockedOnSessionQueue else { return }
+                    let latest = self.currentSnapshot()
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
                 }
             }
         }
@@ -563,31 +921,57 @@ final class CameraManager: NSObject, ObservableObject {
         }
         DispatchQueue.main.async {
             self.isSessionRunning = false
-            self.audioMeter.activeSegments = 0
-            self.audioMeter.isClipping = false
+            self.resetMeterUIOnMain()
             self.audioMeter.isExternalMicNoSignal = false
         }
     }
 
-    private func beginShortBackgroundTask() {
-        DispatchQueue.main.async {
+    private func resetMeterUIOnMain() {
+        audioMeter.leftLevel = 0
+        audioMeter.rightLevel = 0
+        audioMeter.leftPeak = 0
+        audioMeter.rightPeak = 0
+        audioMeter.leftClipping = false
+        audioMeter.rightClipping = false
+        audioMeter.activeSegments = 0
+        audioMeter.isClipping = false
+    }
+
+    private func beginShortBackgroundTaskSynchronouslyIfMain() {
+        let startTask = { [weak self] in
+            guard let self else { return }
             guard self.backgroundTaskID == .invalid else { return }
-            self.backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "PurePrompterFinishRecording") { [weak self] in
-                guard let self else { return }
-                self.endShortBackgroundTask()
+            self.backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "PurePrompterFinishAndSaveRecording") { [weak self] in
+                self?.endShortBackgroundTask()
             }
+        }
+        if Thread.isMainThread {
+            startTask()
+        } else {
+            DispatchQueue.main.async(execute: startTask)
         }
     }
 
-    private func endShortBackgroundTask() {
-        DispatchQueue.main.async {
+    /// Call from UI layer strictly AFTER PhotoLibraryManager.saveVideoToPhotos finishes committing.
+    func notifyBackgroundSaveCompleted() {
+        endShortBackgroundTask()
+    }
+
+    func endShortBackgroundTask() {
+        let endTask = { [weak self] in
+            guard let self else { return }
             guard self.backgroundTaskID != .invalid else { return }
             UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
             self.backgroundTaskID = .invalid
         }
+        if Thread.isMainThread {
+            endTask()
+        } else {
+            DispatchQueue.main.async(execute: endTask)
+        }
     }
 
-    /// Checks on sessionQueue whether microphone permission, active audio connection, and external mic signal are ready before starting recording.
+    // MARK: - Audio Readiness & Route Control (Iron Rule #8)
     func checkAudioReadyForRecording(completion: @escaping (AudioReadinessStatus) -> Void) {
         sessionQueue.async { [weak self] in
             guard let self else {
@@ -606,7 +990,7 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            let alertEnabled = self.currentSettings?.externalMicNoSignalAlert ?? true
+            let alertEnabled = self.currentSnapshot().externalMicNoSignalAlert
             if alertEnabled && self.isExternalMicOnSessionQueue {
                 let now = Date()
                 let connectedElapsed = self.externalMicConnectedAt.map { now.timeIntervalSince($0) } ?? 0
@@ -626,12 +1010,11 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Updates external mic no-signal alert preference live from settings panel.
     func updateExternalMicAlertSetting(_ settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if !settings.externalMicNoSignalAlert {
+            if !snap.externalMicNoSignalAlert {
                 self.isExternalMicNoSignalOnSessionQueue = false
                 self.recentExternalMicAvgDB.removeAll(keepingCapacity: true)
                 DispatchQueue.main.async {
@@ -651,11 +1034,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         if isExternalMicOnSessionQueue {
             externalMicConnectedAt = Date()
-            if !hasDetectedExternalMicSignalSinceConnect {
-                lastExternalMicSignalTime = nil
-            } else {
-                lastExternalMicSignalTime = Date()
-            }
+            lastExternalMicSignalTime = hasDetectedExternalMicSignalSinceConnect ? Date() : nil
         }
         DispatchQueue.main.async {
             if self.audioMeter.isExternalMicNoSignal {
@@ -676,13 +1055,76 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    @objc private func handleAudioSessionInterruption(_ notification: Notification) {
+        let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+        let type = typeValue.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+
+        if type == .began {
+            sessionQueue.async { [weak self] in
+                guard let self else { return }
+                if self.isRecordingOnSessionQueue {
+                    self.logger.warning("AVAudioSession interrupted during recording; finalizing clip safely")
+                    self.finishWriterRecording(wasInterrupted: true)
+                }
+            }
+            DispatchQueue.main.async {
+                self.onSessionInterrupted?()
+            }
+        } else if type == .ended {
+            sessionQueue.async { [weak self] in
+                guard let self, self.isConfigured, !self.isInPlaybackModeOnSessionQueue else { return }
+                self.configureApplicationAudioSessionOnSessionQueue()
+                self.applyPreferredAudioInputOnSessionQueue()
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
+                let running = self.session.isRunning
+                DispatchQueue.main.async {
+                    self.isSessionRunning = running
+                    if running {
+                        self.startupStatusText = nil
+                        self.refreshAudioRouteInfo()
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        logger.error("AVAudioSession mediaServicesWereResetNotification received")
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.isRecordingOnSessionQueue {
+                self.finishWriterRecording(wasInterrupted: true)
+            }
+            guard self.isConfigured, !self.isInPlaybackModeOnSessionQueue else { return }
+            self.configureApplicationAudioSessionOnSessionQueue()
+            self.applyPreferredAudioInputOnSessionQueue()
+            self.rebindAudioInputOnSessionQueue()
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            let running = self.session.isRunning
+            DispatchQueue.main.async {
+                self.isSessionRunning = running
+                self.refreshAudioRouteInfo()
+            }
+        }
+    }
+
     @objc private func handleCaptureDeviceHotPlug(_ notification: Notification) {
         guard let device = notification.object as? AVCaptureDevice, device.hasMediaType(.audio) else { return }
         handleExternalAudioHotPlugOnSessionQueue()
     }
 
+    @objc private func handleThermalOrBatteryChanged(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshThermalAndBatteryOnMain()
+        }
+    }
+
     /// Configures AVAudioSession with .allowBluetooth + .defaultToSpeaker so BOTH USB-C mics (DJI Mic)
-    /// and Bluetooth HFP headsets (e.g. Huawei FreeClip 2) appear in availableInputs and switch reliably.
+    /// and Bluetooth HFP headsets appear in availableInputs for manual selection (Iron Rule #8).
     private func configureApplicationAudioSessionOnSessionQueue() {
         let audioSession = AVAudioSession.sharedInstance()
         do {
@@ -691,8 +1133,8 @@ final class CameraManager: NSObject, ObservableObject {
                 mode: .videoRecording,
                 options: [.allowBluetooth, .defaultToSpeaker]
             )
-            // Allow Taptic Engine haptics while capture audio session is active in standby
-            // (recording-time level haptics are strictly blocked by CameraLevelMotionManager)
+            // Allow Taptic Engine haptics in standby while audio session is active;
+            // recording-time haptics are STRICTLY forbidden everywhere (Iron Rule #8).
             try audioSession.setAllowHapticsAndSystemSoundsDuringRecording(true)
             try audioSession.setActive(true)
         } catch {
@@ -700,8 +1142,8 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// User-triggered manual mic selection from the top-right Audio Input Picker sheet.
-    /// Pass nil to return to Auto priority (USB-C Mic > Bluetooth Headset > iPhone Built-in Mic).
+    /// User-triggered manual mic selection from the Audio Input Picker sheet.
+    /// Pass nil to return to Auto priority (USB/Wired > [optional Bluetooth HFP] > iPhone Built-in Mic).
     func selectAudioInput(uid: String?) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -709,10 +1151,14 @@ final class CameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.audioMeter.preferredInputUID = uid
             }
+            guard !self.isRecordingOnSessionQueue && !self.isInPlaybackModeOnSessionQueue else {
+                self.refreshAudioRouteInfo()
+                return
+            }
             self.configureApplicationAudioSessionOnSessionQueue()
             self.applyPreferredAudioInputOnSessionQueue()
 
-            if self.isConfigured && !self.isRecordingOnSessionQueue && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            if self.isConfigured && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
                 self.rebindAudioInputOnSessionQueue()
             }
 
@@ -722,7 +1168,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
                 self.refreshAudioRouteInfo()
                 DispatchQueue.main.async {
                     self.onAudioRouteSwitched?()
@@ -731,31 +1177,33 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Refreshes available inputs list (called when opening the Mic Picker sheet).
     func refreshAvailableAudioInputs() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.configureApplicationAudioSessionOnSessionQueue()
+            if !self.isRecordingOnSessionQueue && !self.isInPlaybackModeOnSessionQueue {
+                self.configureApplicationAudioSessionOnSessionQueue()
+            }
             self.refreshAudioRouteInfo()
         }
     }
 
-    /// Selects preferred input based on user manual choice or Auto priority (USB-C > Bluetooth > Built-in).
+    /// Auto priority: USB-C/wired external mic > [Bluetooth HFP ONLY if allowBluetoothHFPAuto == true] > built-in mic.
+    /// Manual selection of a Bluetooth HFP device is ALWAYS honored.
     private func applyPreferredAudioInputOnSessionQueue() {
         let audioSession = AVAudioSession.sharedInstance()
         let inputs = audioSession.availableInputs ?? []
+        let allowBTAuto = currentSnapshot().allowBluetoothHFPAuto
 
         let targetPort: AVAudioSessionPortDescription?
         if let manualUID = manualPreferredInputUIDOnSessionQueue,
            let matchedManual = inputs.first(where: { $0.uid == manualUID }) {
             targetPort = matchedManual
         } else {
-            // Auto priority: USB-C external mic (e.g. DJI Mic RX) > wired headset/line-in > Bluetooth HFP > built-in mic
-            targetPort =
-                inputs.first(where: { $0.portType == .usbAudio }) ??
-                inputs.first(where: { $0.portType == .headsetMic || $0.portType == .lineIn }) ??
-                inputs.first(where: { $0.portType == .bluetoothHFP }) ??
-                inputs.first(where: { $0.portType == .builtInMic })
+            let usbPort = inputs.first(where: { $0.portType == .usbAudio })
+            let wiredPort = inputs.first(where: { $0.portType == .headsetMic || $0.portType == .lineIn })
+            let btPort = allowBTAuto ? inputs.first(where: { $0.portType == .bluetoothHFP }) : nil
+            let builtInPort = inputs.first(where: { $0.portType == .builtInMic })
+            targetPort = usbPort ?? wiredPort ?? btPort ?? builtInPort
         }
 
         if audioSession.preferredInput?.uid != targetPort?.uid {
@@ -768,19 +1216,23 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Handles hot-plugging or unplugging an external USB-C mic (like DJI Mic RX) or Bluetooth headset.
+    /// Handles hot-plugging or unplugging an external USB-C mic or Bluetooth headset.
+    /// NEVER reconfigures AVAudioSession or rebinds capture input while recording or in playback mode!
     private func handleExternalAudioHotPlugOnSessionQueue() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
+
+            if self.isRecordingOnSessionQueue || self.isInPlaybackModeOnSessionQueue {
+                self.refreshAudioRouteInfo()
+                return
+            }
+
             self.configureApplicationAudioSessionOnSessionQueue()
-            // If a new USB-C mic was just plugged in while in manual Bluetooth/Built-in mode, keep manual lock
-            // unless that manually locked device is no longer connected.
             self.applyPreferredAudioInputOnSessionQueue()
 
             let currentUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
             let now = Date()
             let shouldRebind = self.isConfigured
-                && !self.isRecordingOnSessionQueue
                 && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
                 && (self.lastActiveAudioRouteUID != currentUID || now.timeIntervalSince(self.lastAudioRebindTime) > 0.6)
 
@@ -795,29 +1247,28 @@ final class CameraManager: NSObject, ObservableObject {
                 self.onAudioRouteSwitched?()
             }
 
-            // USB-C & Bluetooth audio routes on iOS can take 200~350ms to finish settling; do one clean follow-up check
             self.sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
                 self.applyPreferredAudioInputOnSessionQueue()
                 let settledUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
                 if settledUID != self.lastActiveAudioRouteUID,
                    self.isConfigured,
-                   !self.isRecordingOnSessionQueue,
                    AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
                     self.lastActiveAudioRouteUID = settledUID
                     self.rebindAudioInputOnSessionQueue()
-                }
-                self.refreshAudioRouteInfo()
-                DispatchQueue.main.async {
-                    self.onAudioRouteSwitched?()
+                    self.refreshAudioRouteInfo()
+                    DispatchQueue.main.async {
+                        self.onAudioRouteSwitched?()
+                    }
+                } else {
+                    self.refreshAudioRouteInfo()
                 }
             }
         }
     }
 
-    /// Must be called on sessionQueue while NOT recording. Re-binds audio input so AVCaptureAudioDataOutput
-    /// switches cleanly to a hot-plugged USB-C mic (e.g. DJI Mic) or back to the iPhone built-in mic.
     private func rebindAudioInputOnSessionQueue() {
+        guard !isRecordingOnSessionQueue else { return }
         guard let audioDevice = AVCaptureDevice.default(for: .audio) else { return }
         do {
             let newAudioInput = try AVCaptureDeviceInput(device: audioDevice)
@@ -844,14 +1295,20 @@ final class CameraManager: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.startupStatusText = "相机异常：\(error.localizedDescription)"
         }
-        sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        sessionQueue.async { [weak self] in
             guard let self else { return }
-            if !self.session.isRunning {
-                self.session.startRunning()
-                DispatchQueue.main.async {
-                    self.isSessionRunning = self.session.isRunning
-                    if self.session.isRunning {
-                        self.startupStatusText = nil
+            if self.isRecordingOnSessionQueue {
+                self.finishWriterRecording(wasInterrupted: true)
+            }
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.isInPlaybackModeOnSessionQueue else { return }
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                    DispatchQueue.main.async {
+                        self.isSessionRunning = self.session.isRunning
+                        if self.session.isRunning {
+                            self.startupStatusText = nil
+                        }
                     }
                 }
             }
@@ -859,6 +1316,14 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     @objc private func handleSessionInterrupted(_ notification: Notification) {
+        logger.warning("AVCaptureSession was interrupted by system")
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.isRecordingOnSessionQueue {
+                // Immediately finalize AVAssetWriter so PTS jump on resume never ruins footage!
+                self.finishWriterRecording(wasInterrupted: true)
+            }
+        }
         DispatchQueue.main.async {
             self.startupStatusText = "相机被系统暂时中断..."
             self.onSessionInterrupted?()
@@ -875,8 +1340,17 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
+            if self.isInPlaybackModeOnSessionQueue {
+                DispatchQueue.main.async {
+                    self.startupStatusText = nil
+                }
+                return
+            }
+
             self.shouldPauseSessionAfterRecording = false
+            self.configureApplicationAudioSessionOnSessionQueue()
             self.ensureAudioInputAttachedIfAuthorized()
+            self.applyPreferredAudioInputOnSessionQueue()
 
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -885,9 +1359,10 @@ final class CameraManager: NSObject, ObservableObject {
             let running = self.session.isRunning
             if running {
                 self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
-                if !self.isRecordingOnSessionQueue, let latest = self.currentSettings {
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                let latest = self.currentSnapshot()
+                if !self.isRecordingOnSessionQueue && !self.isUserAEAFLockedOnSessionQueue {
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
                 }
             }
 
@@ -902,9 +1377,10 @@ final class CameraManager: NSObject, ObservableObject {
             if running {
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue,
-                          let latest = self.currentSettings else { return }
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                          !self.isInPlaybackModeOnSessionQueue, !self.isUserAEAFLockedOnSessionQueue else { return }
+                    let latest = self.currentSnapshot()
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
                 }
             }
         }
@@ -916,33 +1392,39 @@ final class CameraManager: NSObject, ObservableObject {
             return .builtIn
         case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
             return .bluetooth
+        case .usbAudio, .headsetMic, .lineIn:
+            return .usbExternal
         default:
             return .usbExternal
         }
     }
 
     func refreshAudioRouteInfo() {
-        let audioSession = AVAudioSession.sharedInstance()
-        let route = audioSession.currentRoute
-        let input = route.inputs.first
-        let kind: MicInputKind = input.map { Self.micKind(for: $0.portType) } ?? .builtIn
-        let isExternal = (kind != .builtIn)
-        let displayName = (isExternal ? input?.portName : nil) ?? "iPhone 麦克风"
-        let activeUID = input?.uid ?? ""
-
-        let options: [AudioInputOption] = (audioSession.availableInputs ?? []).map { port in
-            let k = Self.micKind(for: port.portType)
-            let label = (k == .builtIn) ? "iPhone 麦克风" : port.portName
-            return AudioInputOption(uid: port.uid, name: label, portType: port.portType, kind: k)
-        }
-
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            let audioSession = AVAudioSession.sharedInstance()
+            let route = audioSession.currentRoute
+            let input = route.inputs.first
+            let kind: MicInputKind = input.map { Self.micKind(for: $0.portType) } ?? .builtIn
+            let isExternal = (kind != .builtIn)
+            let displayName = (isExternal ? input?.portName : nil) ?? "iPhone 麦克风"
+            let activeUID = input?.uid ?? ""
+
+            let options: [AudioInputOption] = (audioSession.availableInputs ?? []).map { port in
+                let k = Self.micKind(for: port.portType)
+                let label = (k == .builtIn) ? "iPhone 麦克风" : port.portName
+                return AudioInputOption(uid: port.uid, name: label, portType: port.portType, kind: k)
+            }
+
             let routeChanged = (self.isExternalMicOnSessionQueue != isExternal) ||
                 (isExternal && self.externalMicNameOnSessionQueue != displayName)
 
             self.isExternalMicOnSessionQueue = isExternal
             self.externalMicNameOnSessionQueue = isExternal ? displayName : ""
+
+            self.audioStateLock.lock()
+            self.isExternalMicCachedForAudioQueue = isExternal
+            self.audioStateLock.unlock()
 
             if routeChanged {
                 self.externalMicConnectedAt = isExternal ? Date() : nil
@@ -955,37 +1437,36 @@ final class CameraManager: NSObject, ObservableObject {
                     self.audioMeter.isNoSignalAlertDismissed = false
                 }
             }
-        }
 
-        DispatchQueue.main.async {
-            if self.audioMeter.micName != displayName {
-                self.audioMeter.micName = displayName
-            }
-            if self.audioMeter.isExternalMic != isExternal {
-                self.audioMeter.isExternalMic = isExternal
-            }
-            if self.audioMeter.micKind != kind {
-                self.audioMeter.micKind = kind
-            }
-            if self.audioMeter.activeInputUID != activeUID {
-                self.audioMeter.activeInputUID = activeUID
-            }
-            if self.audioMeter.availableInputs != options {
-                self.audioMeter.availableInputs = options
+            DispatchQueue.main.async {
+                if self.audioMeter.micName != displayName {
+                    self.audioMeter.micName = displayName
+                }
+                if self.audioMeter.isExternalMic != isExternal {
+                    self.audioMeter.isExternalMic = isExternal
+                }
+                if self.audioMeter.micKind != kind {
+                    self.audioMeter.micKind = kind
+                }
+                if self.audioMeter.activeInputUID != activeUID {
+                    self.audioMeter.activeInputUID = activeUID
+                }
+                if self.audioMeter.availableInputs != options {
+                    self.audioMeter.availableInputs = options
+                }
             }
         }
     }
 
     // MARK: - Session Configuration
-    private func configureCaptureSession(settings: CameraSettings, includeAudio: Bool) {
+    private func configureCaptureSession(snapshot: CameraSettingsSnapshot, includeAudio: Bool) {
         session.beginConfiguration()
-        // Share our explicitly configured AVAudioSession (.playAndRecord + .allowBluetooth) so
-        // AVCaptureSession never overrides USB-C / Bluetooth HFP preferredInput selection!
+        // Share explicitly configured AVAudioSession (Iron Rule #8)
         session.usesApplicationAudioSession = true
         session.automaticallyConfiguresApplicationAudioSession = false
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
 
-        let targetLens = settings.selectedLens
+        let targetLens = snapshot.selectedLens
         guard let device = resolveDevice(for: targetLens) ?? resolveDevice(for: .front) else {
             session.commitConfiguration()
             DispatchQueue.main.async {
@@ -1019,7 +1500,7 @@ final class CameraManager: NSObject, ObservableObject {
         videoDataOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         ]
-        // Keep alwaysDiscardsLateVideoFrames = true so hardware CVPixelBufferPool NEVER stalls on writer startup
+        // Keep alwaysDiscardsLateVideoFrames = true so CVPixelBufferPool NEVER stalls (Iron Rule #9)
         videoDataOutput.alwaysDiscardsLateVideoFrames = true
         videoDataOutput.setSampleBufferDelegate(self, queue: writerQueue)
         if session.canAddOutput(videoDataOutput) {
@@ -1031,15 +1512,16 @@ final class CameraManager: NSObject, ObservableObject {
             session.addOutput(audioDataOutput)
         }
 
-        configureBestSDRFormatInsideConfiguration(device: device, targetPreset: settings.frameRate, zoomFactor: targetLens.targetZoomFactor)
-        configureVideoDataConnection(
-            isFrontCamera: device.position == .front,
-            mirrorRecordedVideo: settings.mirrorRecordedVideo,
-            frontStabilization: settings.frontVideoStabilization
+        configureBestSDRFormatInsideConfiguration(
+            device: device,
+            targetPreset: snapshot.frameRate,
+            zoomFactor: targetLens.targetZoomFactor
         )
+        configureVideoDataConnection(device: device, snapshot: snapshot)
 
         session.commitConfiguration()
         isConfigured = true
+        updateCachedCapabilitiesOnSessionQueue(for: device)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, let layer = self.previewLayer else { return }
@@ -1047,7 +1529,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Must be called on sessionQueue inside beginConfiguration()/commitConfiguration().
     private func addAudioInputInsideConfigurationIfNeeded() {
         if let existing = audioInput, session.inputs.contains(existing) {
             return
@@ -1070,7 +1551,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Must be called on sessionQueue. Safely attaches audio input when user grants mic access after startup.
     private func ensureAudioInputAttachedIfAuthorized() {
         guard isConfigured else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
@@ -1082,20 +1562,20 @@ final class CameraManager: NSObject, ObservableObject {
         session.commitConfiguration()
     }
 
-    // MARK: - Switch Physical Lens Smoothly (Front / 0.5x / 1x / 2x / 4x)
+    // MARK: - Switch Physical Lens Smoothly (Front / 0.5x / 1x / 2x / Telephoto)
     func switchLens(
         to lens: CameraLensOption,
         from previousLens: CameraLensOption,
         settings: CameraSettings,
         onFailure: ((CameraLensOption) -> Void)? = nil
     ) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
             guard let self else { return }
 
             func rollbackToPreviousLens(restoreExposure: Bool) {
                 if restoreExposure && self.session.isRunning {
-                    self.applyExposure(settings: settings)
+                    self.applyExposure(snapshot: snap)
                 }
                 DispatchQueue.main.async {
                     settings.selectedLens = previousLens
@@ -1114,6 +1594,13 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.pendingFocusRestoreWorkItem?.cancel()
             self.pendingFocusRestoreWorkItem = nil
+            self.isUserAEAFLockedOnSessionQueue = false
+            DispatchQueue.main.async {
+                if self.recordingStatus.isAEAFLocked {
+                    self.recordingStatus.isAEAFLocked = false
+                }
+            }
+
             self.stopAutoISOLoop()
             self.filteredErrorEV = 0.0
             self.isActivelyAdjustingISO = false
@@ -1122,8 +1609,9 @@ final class CameraManager: NSObject, ObservableObject {
 
             if isSamePhysicalDevice {
                 self.applyZoomFactor(lens.targetZoomFactor, to: targetDevice)
+                self.updateCachedCapabilitiesOnSessionQueue(for: targetDevice)
                 if self.session.isRunning {
-                    self.applyExposure(settings: settings)
+                    self.applyExposure(snapshot: snap)
                 }
                 return
             }
@@ -1153,15 +1641,12 @@ final class CameraManager: NSObject, ObservableObject {
 
                 self.configureBestSDRFormatInsideConfiguration(
                     device: targetDevice,
-                    targetPreset: settings.frameRate,
+                    targetPreset: snap.frameRate,
                     zoomFactor: lens.targetZoomFactor
                 )
-                self.configureVideoDataConnection(
-                    isFrontCamera: targetDevice.position == .front,
-                    mirrorRecordedVideo: settings.mirrorRecordedVideo,
-                    frontStabilization: settings.frontVideoStabilization
-                )
+                self.configureVideoDataConnection(device: targetDevice, snapshot: snap)
                 self.session.commitConfiguration()
+                self.updateCachedCapabilitiesOnSessionQueue(for: targetDevice)
 
                 // Rebuild RotationCoordinator immediately on main thread so capture angle updates before next take
                 DispatchQueue.main.async { [weak self] in
@@ -1170,10 +1655,10 @@ final class CameraManager: NSObject, ObservableObject {
                 }
 
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue,
-                          let latest = self.currentSettings else { return }
-                    self.applyWhiteBalance(settings: latest)
-                    self.applyExposure(settings: latest)
+                    guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
+                    let latest = self.currentSnapshot()
+                    self.applyWhiteBalance(snapshot: latest)
+                    self.applyExposure(snapshot: latest)
                 }
             } catch {
                 self.logger.error("Failed to switch lens to \(lens.rawValue): \(error.localizedDescription)")
@@ -1188,78 +1673,355 @@ final class CameraManager: NSObject, ObservableObject {
             try device.lockForConfiguration()
             device.videoZoomFactor = clamped
             device.unlockForConfiguration()
+            stateLock.lock()
+            cachedCurrentZoom = clamped
+            stateLock.unlock()
         } catch {}
     }
 
-    // MARK: - Apply Pro Camera Settings (Split for Zero-Stutter Live Preview!)
+    // MARK: - Pro Gesture Controls (Focus / AE-AF Lock / Pinch Zoom / Live EV)
+    func currentZoomFactor() -> CGFloat {
+        stateLock.lock()
+        let z = cachedCurrentZoom
+        stateLock.unlock()
+        return z
+    }
+
+    /// Single-tap focus & metering. Returns `true` ONLY when hardware supports focus or exposure POI (zero fake feedback!).
+    /// Automatically clears any active AE/AF Lock.
+    @discardableResult
+    func focusAndExpose(at devicePoint: CGPoint) -> Bool {
+        stateLock.lock()
+        let canFocus = cachedSupportsFocusPOI
+        let canExpose = cachedSupportsExposurePOI
+        stateLock.unlock()
+
+        guard canFocus || canExpose else { return false }
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            self.pendingFocusRestoreWorkItem?.cancel()
+            self.pendingFocusRestoreWorkItem = nil
+
+            let wasLocked = self.isUserAEAFLockedOnSessionQueue
+            self.isUserAEAFLockedOnSessionQueue = false
+            if wasLocked {
+                DispatchQueue.main.async {
+                    self.recordingStatus.isAEAFLocked = false
+                }
+            }
+
+            let snap = self.currentSnapshot()
+            var shouldScheduleContinuousRestore = false
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    } else if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                        shouldScheduleContinuousRestore = true
+                    }
+                } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+
+                // Always update exposurePointOfInterest in standby (even under 50Hz anti-flicker,
+                // exposurePointOfInterest governs exposureTargetOffset metering!)
+                if device.isExposurePointOfInterestSupported && !self.isRecordingOnSessionQueue {
+                    device.exposurePointOfInterest = devicePoint
+                    if !snap.antiFlicker50Hz {
+                        if device.isExposureModeSupported(.continuousAutoExposure) {
+                            device.exposureMode = .continuousAutoExposure
+                        }
+                    } else if !snap.lockISO {
+                        if self.autoISOTimer == nil {
+                            self.startAutoISOLoop(shutterDenominator: snap.frameRate.antiFlickerShutterDenominator)
+                        }
+                        self.isActivelyAdjustingISO = true
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {}
+
+            if wasLocked && !self.isRecordingOnSessionQueue && snap.antiFlicker50Hz && !snap.lockISO {
+                self.startAutoISOLoop(shutterDenominator: snap.frameRate.antiFlickerShutterDenominator)
+                self.isActivelyAdjustingISO = true
+            }
+
+            if shouldScheduleContinuousRestore {
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self, !self.isUserAEAFLockedOnSessionQueue,
+                          let currentDevice = self.videoDevice, currentDevice === device else { return }
+                    guard currentDevice.isFocusModeSupported(.continuousAutoFocus) else { return }
+                    do {
+                        try currentDevice.lockForConfiguration()
+                        currentDevice.focusMode = .continuousAutoFocus
+                        currentDevice.unlockForConfiguration()
+                    } catch {}
+                }
+                self.pendingFocusRestoreWorkItem = workItem
+                self.sessionQueue.asyncAfter(deadline: .now() + 3.0, execute: workItem)
+            }
+        }
+        return true
+    }
+
+    /// Long-press AE/AF Lock at tapped point. Returns `true` ONLY when hardware supports lock + focus/exposure POI.
+    @discardableResult
+    func lockFocusAndExposure(at devicePoint: CGPoint) -> Bool {
+        stateLock.lock()
+        let canPOI = cachedSupportsFocusPOI || cachedSupportsExposurePOI
+        let canLock = cachedSupportsFocusLock || cachedSupportsExposureLock
+        stateLock.unlock()
+
+        guard canPOI && canLock else { return false }
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            self.pendingFocusRestoreWorkItem?.cancel()
+            self.pendingFocusRestoreWorkItem = nil
+            self.isUserAEAFLockedOnSessionQueue = true
+            self.stopAutoISOLoop()
+
+            let snap = self.currentSnapshot()
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                }
+                // .autoFocus focuses once on the point and automatically transitions to .locked
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                } else if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                }
+
+                if !snap.antiFlicker50Hz {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = devicePoint
+                    }
+                    // .autoExpose meters once on the point and automatically transitions to .locked
+                    if device.isExposureModeSupported(.autoExpose) {
+                        device.exposureMode = .autoExpose
+                    } else if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {}
+
+            let lockedISO = Int(device.iso)
+            DispatchQueue.main.async {
+                self.recordingStatus.isAEAFLocked = true
+                if snap.antiFlicker50Hz {
+                    self.activeISOLabel = "ISO \(lockedISO) 锁"
+                }
+            }
+        }
+        return true
+    }
+
+    func unlockFocusAndExposure() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            self.isUserAEAFLockedOnSessionQueue = false
+
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                device.unlockForConfiguration()
+            } catch {}
+
+            if !self.isRecordingOnSessionQueue && self.session.isRunning {
+                self.applyExposure(snapshot: self.currentSnapshot())
+            }
+
+            DispatchQueue.main.async {
+                self.recordingStatus.isAEAFLocked = false
+            }
+        }
+    }
+
+    func setPinchZoom(factor: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice, device.position == .back else { return }
+            let upper = min(device.maxAvailableVideoZoomFactor, 12.0)
+            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), upper)
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = clamped
+                device.unlockForConfiguration()
+                self.stateLock.lock()
+                self.cachedCurrentZoom = clamped
+                self.stateLock.unlock()
+            } catch {}
+        }
+    }
+
+    func setEVBias(_ ev: Float) {
+        let clamped = min(max(ev, -2.0), 2.0)
+
+        stateLock.lock()
+        let prev = latestSettingsSnapshot
+        latestSettingsSnapshot = CameraSettingsSnapshot(
+            selectedLens: prev.selectedLens,
+            frameRate: prev.frameRate,
+            bitratePreset: prev.bitratePreset,
+            rearStabilization: prev.rearStabilization,
+            antiFlicker50Hz: prev.antiFlicker50Hz,
+            lockISO: prev.lockISO,
+            lockExposureAndWBDuringRecording: prev.lockExposureAndWBDuringRecording,
+            externalMicNoSignalAlert: prev.externalMicNoSignalAlert,
+            frontVideoStabilization: prev.frontVideoStabilization,
+            lockPortraitOrientation: prev.lockPortraitOrientation,
+            allowBluetoothHFPAuto: prev.allowBluetoothHFPAuto,
+            exposureBias: clamped,
+            wbMode: prev.wbMode,
+            wbKelvin: prev.wbKelvin,
+            wbTint: prev.wbTint,
+            mirrorRecordedVideo: prev.mirrorRecordedVideo
+        )
+        let updatedSnap = latestSettingsSnapshot
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            if abs(self.recordingStatus.currentEVOffset - clamped) >= 0.005 {
+                self.recordingStatus.currentEVOffset = clamped
+            }
+        }
+
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, self.session.isRunning, !self.isRecordingOnSessionQueue else { return }
+            guard let device = self.videoDevice else { return }
+            if updatedSnap.antiFlicker50Hz && !updatedSnap.lockISO && !self.isUserAEAFLockedOnSessionQueue {
+                if self.autoISOTimer == nil {
+                    self.startAutoISOLoop(shutterDenominator: updatedSnap.frameRate.antiFlickerShutterDenominator)
+                }
+                self.isActivelyAdjustingISO = true
+            } else {
+                do {
+                    try device.lockForConfiguration()
+                    let safeBias = min(max(clamped, device.minExposureTargetBias), device.maxExposureTargetBias)
+                    device.setExposureTargetBias(safeBias, completionHandler: nil)
+                    device.unlockForConfiguration()
+                } catch {}
+            }
+        }
+    }
+
+    /// Legacy v1.x focus entry forwarding to `focusAndExpose(at:)`.
+    func focus(at devicePoint: CGPoint) {
+        _ = focusAndExpose(at: devicePoint)
+    }
+
+    // MARK: - Apply Pro Camera Settings (Zero-Stutter Split, Iron Rule #4!)
     func applySettings(_ settings: CameraSettings) {
-        self.currentSettings = settings
+        let prev = currentSnapshot()
+        let snap = updateSnapshot(from: settings)
+
+        DispatchQueue.main.async {
+            if abs(self.recordingStatus.currentEVOffset - snap.exposureBias) >= 0.005 {
+                self.recordingStatus.currentEVOffset = snap.exposureBias
+            }
+        }
+
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice, self.isConfigured else { return }
 
+            let formatChanged = (prev.frameRate != snap.frameRate) || (prev.selectedLens != snap.selectedLens)
+            let connectionChanged = (prev.mirrorRecordedVideo != snap.mirrorRecordedVideo)
+                || (prev.frontVideoStabilization != snap.frontVideoStabilization)
+                || (prev.rearStabilization != snap.rearStabilization)
+                || (prev.lockPortraitOrientation != snap.lockPortraitOrientation)
+            let audioPolicyChanged = (prev.allowBluetoothHFPAuto != snap.allowBluetoothHFPAuto)
+
             if !self.isRecordingOnSessionQueue {
-                self.session.beginConfiguration()
-                self.configureBestSDRFormatInsideConfiguration(
-                    device: device,
-                    targetPreset: settings.frameRate,
-                    zoomFactor: settings.selectedLens.targetZoomFactor
-                )
-                self.configureVideoDataConnection(
-                    isFrontCamera: device.position == .front,
-                    mirrorRecordedVideo: settings.mirrorRecordedVideo,
-                    frontStabilization: settings.frontVideoStabilization
-                )
-                self.session.commitConfiguration()
+                if formatChanged {
+                    self.session.beginConfiguration()
+                    self.configureBestSDRFormatInsideConfiguration(
+                        device: device,
+                        targetPreset: snap.frameRate,
+                        zoomFactor: snap.selectedLens.targetZoomFactor
+                    )
+                    self.configureVideoDataConnection(device: device, snapshot: snap)
+                    self.session.commitConfiguration()
+                    self.updateCachedCapabilitiesOnSessionQueue(for: device)
+                } else if connectionChanged {
+                    self.configureVideoDataConnection(device: device, snapshot: snap)
+                }
+
+                if audioPolicyChanged && !self.isInPlaybackModeOnSessionQueue {
+                    self.applyPreferredAudioInputOnSessionQueue()
+                    if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                        self.rebindAudioInputOnSessionQueue()
+                    }
+                    self.refreshAudioRouteInfo()
+                }
             }
 
-            if self.session.isRunning {
-                self.applyWhiteBalance(settings: settings)
-                self.applyExposure(settings: settings)
+            if self.session.isRunning && !self.isRecordingOnSessionQueue {
+                if prev.wbMode != snap.wbMode || abs(prev.wbKelvin - snap.wbKelvin) > 0.5 || abs(prev.wbTint - snap.wbTint) > 0.5 {
+                    self.applyWhiteBalance(snapshot: snap)
+                }
+                if !self.isUserAEAFLockedOnSessionQueue && (formatChanged || prev.antiFlicker50Hz != snap.antiFlicker50Hz || prev.lockISO != snap.lockISO || abs(prev.exposureBias - snap.exposureBias) > 0.01) {
+                    self.applyExposure(snapshot: snap)
+                }
+            }
+
+            // Refresh storage estimate whenever bitrate or frameRate changes
+            if prev.bitratePreset != snap.bitratePreset || prev.frameRate != snap.frameRate {
+                self.runPeriodicTelemetryOnSessionQueue()
             }
         }
     }
 
     func applyWhiteBalanceLive(_ settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
             guard let self, self.isConfigured, self.session.isRunning, !self.isRecordingOnSessionQueue else { return }
-            // Skip circular re-apply right after lockCurrentWhiteBalance wrote rounded Kelvin/Tint back to settings
-            if settings.wbMode == .lockedCurrent,
-               let snap = self.hardwareLockedWBSnapshot,
-               abs(snap.kelvin - settings.wbKelvin) < 0.01,
-               abs(snap.tint - settings.wbTint) < 0.01 {
+            if snap.wbMode == .lockedCurrent,
+               let lockedSnap = self.hardwareLockedWBSnapshot,
+               abs(lockedSnap.kelvin - snap.wbKelvin) < 0.01,
+               abs(lockedSnap.tint - snap.wbTint) < 0.01 {
                 return
             }
             self.hardwareLockedWBSnapshot = nil
-            self.applyWhiteBalance(settings: settings)
+            self.applyWhiteBalance(snapshot: snap)
         }
     }
 
     func applyExposureLive(_ settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
             guard let self, self.isConfigured, self.session.isRunning, !self.isRecordingOnSessionQueue else { return }
-            self.applyExposure(settings: settings)
+            self.applyExposure(snapshot: snap)
         }
     }
 
-    /// Updates EV bias live without restarting autoISOTimer or clearing EMA state under 50Hz anti-flicker mode.
     func applyExposureBiasLive(_ settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
+        DispatchQueue.main.async {
+            if abs(self.recordingStatus.currentEVOffset - snap.exposureBias) >= 0.005 {
+                self.recordingStatus.currentEVOffset = snap.exposureBias
+            }
+        }
         sessionQueue.async { [weak self] in
             guard let self, self.isConfigured, self.session.isRunning, !self.isRecordingOnSessionQueue else { return }
-            if settings.antiFlicker50Hz {
-                guard !settings.lockISO else { return }
+            if snap.antiFlicker50Hz {
+                guard !snap.lockISO && !self.isUserAEAFLockedOnSessionQueue else { return }
                 if self.autoISOTimer == nil {
-                    self.startAutoISOLoop(shutterDenominator: settings.frameRate.antiFlickerShutterDenominator)
+                    self.startAutoISOLoop(shutterDenominator: snap.frameRate.antiFlickerShutterDenominator)
                 }
-                // Let the running Auto-ISO loop respond immediately to the new EV target without resetting filteredErrorEV
                 self.isActivelyAdjustingISO = true
             } else {
                 guard let device = self.videoDevice else { return }
                 do {
                     try device.lockForConfiguration()
-                    let clampedBias = min(max(settings.exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
+                    let clampedBias = min(max(snap.exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
                     device.setExposureTargetBias(clampedBias, completionHandler: nil)
                     device.unlockForConfiguration()
                 } catch {}
@@ -1268,30 +2030,58 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func applyMirrorSettingOnly(_ settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice, self.isConfigured, !self.isRecordingOnSessionQueue else { return }
-            self.configureVideoDataConnection(
-                isFrontCamera: device.position == .front,
-                mirrorRecordedVideo: settings.mirrorRecordedVideo,
-                frontStabilization: settings.frontVideoStabilization
-            )
+            self.configureVideoDataConnection(device: device, snapshot: snap)
         }
     }
 
+    func applyOrientationLock(_ settings: CameraSettings) {
+        _ = updateSnapshot(from: settings)
+        sessionQueue.async { [weak self] in
+            self?.applyCaptureRotationAngleOnSessionQueue()
+        }
+    }
+
+    func applyAudioRoutePolicy(_ settings: CameraSettings) {
+        _ = updateSnapshot(from: settings)
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
+            self.applyPreferredAudioInputOnSessionQueue()
+            if self.isConfigured && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                self.rebindAudioInputOnSessionQueue()
+            }
+            self.refreshAudioRouteInfo()
+        }
+    }
+
+    func applyBitratePreset(_ settings: CameraSettings) {
+        _ = updateSnapshot(from: settings)
+        sessionQueue.async { [weak self] in
+            self?.runPeriodicTelemetryOnSessionQueue()
+        }
+    }
+
+    // MARK: - SDR Format Selection (Supports 25/30/50/60fps + Safe Fallback)
     private func configureBestSDRFormatInsideConfiguration(device: AVCaptureDevice, targetPreset: VideoFrameRate, zoomFactor: CGFloat = 1.0) {
         let desiredFPS = Double(targetPreset.actualFPS)
         let targetW = targetPreset.targetWidth
         let targetH = targetPreset.targetHeight
 
-        let videoFormats = device.formats.filter { format in
-            guard format.mediaType == .video else { return false }
-            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            guard dims.width > 0 && dims.height > 0 else { return false }
-            let aspect = Double(dims.width) / Double(dims.height)
-            let is16by9 = abs(aspect - (16.0 / 9.0)) < 0.05
-            return is16by9 && format.videoSupportedFrameRateRanges.contains {
-                $0.minFrameRate <= desiredFPS && desiredFPS <= $0.maxFrameRate
+        func findMatchingFormats(fps: Double, exactDimensionsOnly: Bool) -> [AVCaptureDevice.Format] {
+            device.formats.filter { format in
+                guard format.mediaType == .video else { return false }
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                guard dims.width > 0 && dims.height > 0 else { return false }
+                let aspect = Double(dims.width) / Double(dims.height)
+                guard abs(aspect - (16.0 / 9.0)) < 0.05 else { return false }
+                if exactDimensionsOnly && (dims.width != targetW || dims.height != targetH) {
+                    return false
+                }
+                return format.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= fps && fps <= $0.maxFrameRate
+                }
             }
         }
 
@@ -1322,14 +2112,30 @@ final class CameraManager: NSObject, ObservableObject {
             return pts
         }
 
-        if let chosenFormat = videoFormats.max(by: { score($0) < score($1) }) {
+        var chosenFormat: AVCaptureDevice.Format?
+        var chosenFPS: Double = desiredFPS
+
+        let exactFPSFormats = findMatchingFormats(fps: desiredFPS, exactDimensionsOnly: false)
+        if let best = exactFPSFormats.max(by: { score($0) < score($1) }) {
+            chosenFormat = best
+            chosenFPS = desiredFPS
+        } else if desiredFPS > 30.0 {
+            // Safe downgrade to 30fps on cameras that don't support 4K60/50 without losing HDR-off & FPS lock
+            let fallback30 = findMatchingFormats(fps: 30.0, exactDimensionsOnly: false)
+            if let best30 = fallback30.max(by: { score($0) < score($1) }) {
+                chosenFormat = best30
+                chosenFPS = 30.0
+            }
+        }
+
+        if let chosenFormat {
             let dims = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
             do {
                 session.sessionPreset = .inputPriority
                 try device.lockForConfiguration()
                 device.activeFormat = chosenFormat
 
-                let frameDuration = CMTime(value: 1, timescale: Int32(desiredFPS))
+                let frameDuration = CMTime(value: 1, timescale: Int32(chosenFPS))
                 device.activeVideoMinFrameDuration = frameDuration
                 device.activeVideoMaxFrameDuration = frameDuration
 
@@ -1338,7 +2144,6 @@ final class CameraManager: NSObject, ObservableObject {
                     device.isVideoHDREnabled = false
                 }
 
-                // Enable native subject/face-driven AE & AF responsiveness
                 device.isSubjectAreaChangeMonitoringEnabled = true
                 if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
@@ -1350,9 +2155,10 @@ final class CameraManager: NSObject, ObservableObject {
                 device.videoZoomFactor = clampedZoom
                 device.unlockForConfiguration()
 
+                self.activeConfiguredFPS = Int(chosenFPS)
                 let resTag = dims.width >= 3840 ? "4K" : "\(dims.height)P"
                 DispatchQueue.main.async {
-                    self.activeResolutionLabel = "\(resTag) \(Int(desiredFPS))P SDR"
+                    self.activeResolutionLabel = "\(resTag) \(Int(chosenFPS))P SDR"
                 }
                 return
             } catch {
@@ -1360,27 +2166,62 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
+        // Ultimate sessionPreset fallback (still enforces HDR off, zoom, AF, and syncs activeConfiguredFPS!)
         if targetPreset.is4K && session.canSetSessionPreset(.hd4K3840x2160) {
             session.sessionPreset = .hd4K3840x2160
-            DispatchQueue.main.async { self.activeResolutionLabel = "4K SDR" }
         } else if session.canSetSessionPreset(.hd1920x1080) {
             session.sessionPreset = .hd1920x1080
-            DispatchQueue.main.async { self.activeResolutionLabel = "1080P SDR" }
         } else {
             session.sessionPreset = .high
-            DispatchQueue.main.async { self.activeResolutionLabel = "HD SDR" }
+        }
+
+        var actualFPS = 30
+        do {
+            try device.lockForConfiguration()
+            device.automaticallyAdjustsVideoHDREnabled = false
+            if device.activeFormat.isVideoHDRSupported {
+                device.isVideoHDREnabled = false
+            }
+            if let bestRange = device.activeFormat.videoSupportedFrameRateRanges.first(where: { $0.minFrameRate <= desiredFPS && desiredFPS <= $0.maxFrameRate }) {
+                let dur = CMTime(value: 1, timescale: Int32(min(desiredFPS, bestRange.maxFrameRate)))
+                device.activeVideoMinFrameDuration = dur
+                device.activeVideoMaxFrameDuration = dur
+                actualFPS = Int(min(desiredFPS, bestRange.maxFrameRate))
+            } else if let maxRange = device.activeFormat.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+                let capped = min(desiredFPS, maxRange.maxFrameRate)
+                let dur = CMTime(value: 1, timescale: max(1, Int32(capped.rounded())))
+                device.activeVideoMinFrameDuration = dur
+                device.activeVideoMaxFrameDuration = dur
+                actualFPS = max(1, Int(capped.rounded()))
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            let clampedZoom = min(max(zoomFactor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+            device.videoZoomFactor = clampedZoom
+            device.unlockForConfiguration()
+        } catch {}
+
+        self.activeConfiguredFPS = actualFPS
+        let fallbackDims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let fallbackResTag = fallbackDims.width >= 3840 ? "4K" : (fallbackDims.height > 0 ? "\(fallbackDims.height)P" : "HD")
+        DispatchQueue.main.async {
+            self.activeResolutionLabel = "\(fallbackResTag) \(actualFPS)P SDR"
         }
     }
 
-    private func configureVideoDataConnection(isFrontCamera: Bool, mirrorRecordedVideo: Bool, frontStabilization: Bool) {
+    private func configureVideoDataConnection(device: AVCaptureDevice, snapshot: CameraSettingsSnapshot) {
         guard let videoConnection = videoDataOutput.connection(with: .video) else { return }
 
-        if videoConnection.videoRotationAngle != currentCaptureRotationAngle,
-           videoConnection.isVideoRotationAngleSupported(currentCaptureRotationAngle) {
-            videoConnection.videoRotationAngle = currentCaptureRotationAngle
+        let targetAngle = resolvedCaptureRotationAngleOnSessionQueue()
+        if videoConnection.videoRotationAngle != targetAngle,
+           videoConnection.isVideoRotationAngleSupported(targetAngle) {
+            videoConnection.videoRotationAngle = targetAngle
         }
 
-        let desiredMirror = isFrontCamera ? mirrorRecordedVideo : false
+        // Iron Rule #6: rear camera recording & preview MUST NEVER be mirrored
+        let isFrontCamera = (device.position == .front)
+        let desiredMirror = isFrontCamera ? snapshot.mirrorRecordedVideo : false
         if videoConnection.isVideoMirroringSupported {
             if videoConnection.automaticallyAdjustsVideoMirroring {
                 videoConnection.automaticallyAdjustsVideoMirroring = false
@@ -1391,15 +2232,32 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         if videoConnection.isVideoStabilizationSupported {
-            // Front camera defaults to .off (widest zero-crop FOV matching iOS Camera); rear keeps .standard EIS
-            let desiredStab: AVCaptureVideoStabilizationMode = isFrontCamera ? (frontStabilization ? .standard : .off) : .standard
+            let desiredStab: AVCaptureVideoStabilizationMode
+            if isFrontCamera {
+                desiredStab = snapshot.frontVideoStabilization ? .standard : .off
+            } else {
+                switch snapshot.rearStabilization {
+                case .off:
+                    desiredStab = .off
+                case .standard:
+                    desiredStab = .standard
+                case .cinematicExtended:
+                    if device.activeFormat.isVideoStabilizationModeSupported(.cinematicExtended) {
+                        desiredStab = .cinematicExtended
+                    } else if device.activeFormat.isVideoStabilizationModeSupported(.cinematic) {
+                        desiredStab = .cinematic
+                    } else {
+                        desiredStab = .standard
+                    }
+                }
+            }
             if videoConnection.preferredVideoStabilizationMode != desiredStab {
                 videoConnection.preferredVideoStabilizationMode = desiredStab
             }
         }
     }
 
-    // MARK: - White Balance
+    // MARK: - White Balance (Iron Rule #5: Clamp gains to [1.0, maxWhiteBalanceGain - 0.01])
     func lockCurrentWhiteBalance(into settings: CameraSettings) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice else { return }
@@ -1422,6 +2280,7 @@ final class CameraManager: NSObject, ObservableObject {
                 settings.wbKelvin = roundedK
                 settings.wbTint = roundedTint
                 settings.wbMode = .lockedCurrent
+                _ = self.updateSnapshot(from: settings)
                 self.activeKelvinLabel = "\(Int(roundedK))K 锁"
                 DispatchQueue.main.async {
                     self.isSyncingLockedWhiteBalanceFromHardware = false
@@ -1430,11 +2289,11 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func applyWhiteBalance(settings: CameraSettings) {
+    private func applyWhiteBalance(snapshot: CameraSettingsSnapshot) {
         guard let device = videoDevice else { return }
         do {
             try device.lockForConfiguration()
-            switch settings.wbMode {
+            switch snapshot.wbMode {
             case .auto:
                 if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                     device.whiteBalanceMode = .continuousAutoWhiteBalance
@@ -1444,31 +2303,29 @@ final class CameraManager: NSObject, ObservableObject {
             case .lockedCurrent, .manualKelvin:
                 if device.isWhiteBalanceModeSupported(.locked) {
                     let tempTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
-                        temperature: settings.wbKelvin,
-                        tint: settings.wbTint
+                        temperature: snapshot.wbKelvin,
+                        tint: snapshot.wbTint
                     )
                     let raw = device.deviceWhiteBalanceGains(for: tempTint)
                     let safe = clampedGains(raw, maxGain: device.maxWhiteBalanceGain)
                     device.setWhiteBalanceModeLocked(with: safe, completionHandler: nil)
                 }
-                let k = Int(settings.wbKelvin)
-                let suffix = settings.wbMode == .lockedCurrent ? " 锁" : ""
+                let k = Int(snapshot.wbKelvin)
+                let suffix = snapshot.wbMode == .lockedCurrent ? " 锁" : ""
                 DispatchQueue.main.async { self.activeKelvinLabel = "\(k)K\(suffix)" }
             }
             device.unlockForConfiguration()
         } catch {}
     }
 
-    /// Automatically freezes current white balance & exposure during recording when enabled so footage never shifts color or breathes.
-    private func lockColorAndExposureForRecordingIfNeeded(settings: CameraSettings) {
+    private func lockColorAndExposureForRecordingIfNeeded(snapshot: CameraSettingsSnapshot) {
         guard let device = videoDevice else { return }
         didAutoLockWBForRecording = false
         didAutoLockExposureForRecording = false
 
-        guard settings.lockExposureAndWBDuringRecording else { return }
+        guard snapshot.lockExposureAndWBDuringRecording else { return }
 
-        // 1. Lock White Balance during recording if currently in Auto mode (prevents mid-take color shift!)
-        if settings.wbMode == .auto && device.isWhiteBalanceModeSupported(.locked) {
+        if snapshot.wbMode == .auto && device.isWhiteBalanceModeSupported(.locked) {
             let gains = clampedGains(device.deviceWhiteBalanceGains, maxGain: device.maxWhiteBalanceGain)
             let tempTint = device.temperatureAndTintValues(for: gains)
             let approxK = Int(min(max((tempTint.temperature / 50).rounded() * 50, 3000), 7500))
@@ -1483,9 +2340,12 @@ final class CameraManager: NSObject, ObservableObject {
             } catch {}
         }
 
-        // 2. Lock Exposure / ISO during recording (prevents exposure breathing when raising product bottles!)
-        if settings.antiFlicker50Hz {
-            if !settings.lockISO {
+        if isUserAEAFLockedOnSessionQueue {
+            return
+        }
+
+        if snapshot.antiFlicker50Hz {
+            if !snapshot.lockISO {
                 stopAutoISOLoop()
                 didAutoLockExposureForRecording = true
                 let lockedISO = Int(device.iso)
@@ -1507,14 +2367,16 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func restoreColorAndExposureAfterRecording() {
-        guard let settings = currentSettings else { return }
+        let snap = currentSnapshot()
         if didAutoLockWBForRecording {
             didAutoLockWBForRecording = false
-            applyWhiteBalance(settings: settings)
+            applyWhiteBalance(snapshot: snap)
         }
         if didAutoLockExposureForRecording {
             didAutoLockExposureForRecording = false
-            applyExposure(settings: settings)
+            if !isUserAEAFLockedOnSessionQueue {
+                applyExposure(snapshot: snap)
+            }
         }
     }
 
@@ -1527,19 +2389,30 @@ final class CameraManager: NSObject, ObservableObject {
         )
     }
 
-    // MARK: - Exposure & Anti-Breathing 50Hz Shutter Priority
-    private func applyExposure(settings: CameraSettings) {
+    // MARK: - Exposure & Anti-Breathing 50Hz Shutter Priority (Proportional ISO Scaling)
+    private func applyExposure(snapshot: CameraSettingsSnapshot) {
         guard let device = videoDevice else { return }
         filteredErrorEV = 0.0
         isActivelyAdjustingISO = false
 
-        if settings.antiFlicker50Hz && device.isExposureModeSupported(.custom) {
-            let denom = settings.frameRate.antiFlickerShutterDenominator
+        if snapshot.antiFlicker50Hz && device.isExposureModeSupported(.custom) {
+            let denom = snapshot.frameRate.antiFlickerShutterDenominator
             let targetDuration = clampedDuration(CMTime(value: 1, timescale: denom), device: device)
             let minISO = device.activeFormat.minISO
             let maxISO = device.activeFormat.maxISO
-            let initialISO = device.iso > 0 ? device.iso : min(max(200, minISO), maxISO)
-            let safeISO = min(max(initialISO, minISO), maxISO)
+
+            // Proportionally scale initial ISO by (oldDuration / newDuration) so switching from 1/500s -> 1/100s
+            // NEVER produces a +2.3 EV bright flash!
+            let oldDurSec = device.exposureDuration.seconds
+            let newDurSec = targetDuration.seconds
+            let currentISO = device.iso > 0 ? device.iso : min(max(200, minISO), maxISO)
+            let scaledISO: Float
+            if oldDurSec.isFinite && oldDurSec > 0 && newDurSec.isFinite && newDurSec > 0 {
+                scaledISO = currentISO * Float(oldDurSec / newDurSec)
+            } else {
+                scaledISO = currentISO
+            }
+            let safeISO = min(max(scaledISO, minISO), maxISO)
 
             do {
                 try device.lockForConfiguration()
@@ -1547,12 +2420,16 @@ final class CameraManager: NSObject, ObservableObject {
                 device.unlockForConfiguration()
             } catch {}
 
+            let hitMinFloor = (scaledISO < minISO * 0.85)
             DispatchQueue.main.async {
                 self.activeShutterLabel = "1/\(denom)s"
-                self.activeISOLabel = settings.lockISO ? "ISO \(Int(safeISO)) 锁" : "ISO \(Int(safeISO))"
+                self.activeISOLabel = snapshot.lockISO ? "ISO \(Int(safeISO)) 锁" : "ISO \(Int(safeISO))"
+                if self.antiFlickerOverexposureWarning != hitMinFloor {
+                    self.antiFlickerOverexposureWarning = hitMinFloor
+                }
             }
 
-            if settings.lockISO {
+            if snapshot.lockISO {
                 stopAutoISOLoop()
             } else {
                 startAutoISOLoop(shutterDenominator: denom)
@@ -1564,7 +2441,7 @@ final class CameraManager: NSObject, ObservableObject {
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
-                let clampedBias = min(max(settings.exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
+                let clampedBias = min(max(snapshot.exposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
                 device.setExposureTargetBias(clampedBias, completionHandler: nil)
                 device.unlockForConfiguration()
             } catch {}
@@ -1572,6 +2449,9 @@ final class CameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.activeShutterLabel = "自动快门"
                 self.activeISOLabel = "AUTO"
+                if self.antiFlickerOverexposureWarning {
+                    self.antiFlickerOverexposureWarning = false
+                }
             }
         }
     }
@@ -1584,23 +2464,35 @@ final class CameraManager: NSObject, ObservableObject {
         return desired
     }
 
-    /// Cinema-damped EMA + hysteresis Auto-ISO loop to completely eliminate exposure breathing / pumping.
     private func startAutoISOLoop(shutterDenominator: Int32) {
         stopAutoISOLoop()
         let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
-        // 120ms gentle cadence (~8.3 Hz) reduces CPU/power and avoids chasing 1-frame transient highlights
         timer.schedule(deadline: .now() + 0.12, repeating: 0.12)
         timer.setEventHandler { [weak self] in
-            guard let self, let device = self.videoDevice, let settings = self.currentSettings else { return }
-            guard self.session.isRunning, settings.antiFlicker50Hz, !settings.lockISO else { return }
-            // Never pump ISO while hardware is still applying previous exposure change
+            guard let self, let device = self.videoDevice else { return }
+            let snap = self.currentSnapshot()
+            guard self.session.isRunning, snap.antiFlicker50Hz, !snap.lockISO, !self.isUserAEAFLockedOnSessionQueue else { return }
             guard !device.isAdjustingExposure else { return }
 
-            let rawErrorEV = device.exposureTargetOffset - settings.exposureBias
-            // Exponential moving average suppresses momentary bottle reflections / hand gestures
+            let rawErrorEV = device.exposureTargetOffset - snap.exposureBias
             self.filteredErrorEV = self.filteredErrorEV * 0.65 + rawErrorEV * 0.35
 
-            // Hysteresis band: require >0.18 EV drift to begin adjusting, settle cleanly once within 0.08 EV
+            let minISO = device.activeFormat.minISO
+            let maxISO = device.activeFormat.maxISO
+            let currentISO = max(device.iso, minISO)
+
+            // Detect bright-light overexposure when ISO hits hardware minimum under 1/100s or 1/50s shutter
+            let isOverexposed = (currentISO <= minISO + 2.0) && (self.filteredErrorEV > 0.35)
+            let isCleared = (currentISO > minISO + 5.0) || (self.filteredErrorEV < 0.20)
+            if isOverexposed || isCleared {
+                let flag = isOverexposed
+                DispatchQueue.main.async {
+                    if self.antiFlickerOverexposureWarning != flag {
+                        self.antiFlickerOverexposureWarning = flag
+                    }
+                }
+            }
+
             if !self.isActivelyAdjustingISO {
                 if abs(self.filteredErrorEV) < 0.18 {
                     return
@@ -1611,11 +2503,9 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            // Clamp per-step EV shift to max ±0.06 EV for invisible cinema-smooth transitions
             let stepEV = min(max(-self.filteredErrorEV * 0.18, -0.06), 0.06)
             let factor = pow(2.0, stepEV)
-            let currentISO = max(device.iso, device.activeFormat.minISO)
-            let nextISO = min(max(currentISO * factor, device.activeFormat.minISO), device.activeFormat.maxISO)
+            let nextISO = min(max(currentISO * factor, minISO), maxISO)
 
             guard abs(nextISO - currentISO) >= 2.0 else { return }
 
@@ -1642,63 +2532,15 @@ final class CameraManager: NSObject, ObservableObject {
         autoISOTimer = nil
     }
 
-    // MARK: - Tap to Focus
-    func focus(at devicePoint: CGPoint) {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoDevice else { return }
-            self.pendingFocusRestoreWorkItem?.cancel()
-            self.pendingFocusRestoreWorkItem = nil
-
-            var shouldScheduleContinuousRestore = false
-            do {
-                try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported {
-                    device.focusPointOfInterest = devicePoint
-                    if device.isFocusModeSupported(.continuousAutoFocus) {
-                        device.focusMode = .continuousAutoFocus
-                    } else if device.isFocusModeSupported(.autoFocus) {
-                        device.focusMode = .autoFocus
-                        shouldScheduleContinuousRestore = true
-                    }
-                } else if device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
-                }
-                if device.isExposurePointOfInterestSupported
-                    && !self.isRecordingOnSessionQueue
-                    && !(self.currentSettings?.antiFlicker50Hz ?? false) {
-                    device.exposurePointOfInterest = devicePoint
-                    if device.isExposureModeSupported(.continuousAutoExposure) {
-                        device.exposureMode = .continuousAutoExposure
-                    }
-                }
-                device.unlockForConfiguration()
-            } catch {}
-
-            if shouldScheduleContinuousRestore {
-                let workItem = DispatchWorkItem { [weak self] in
-                    guard let self, let currentDevice = self.videoDevice, currentDevice === device else { return }
-                    guard currentDevice.isFocusModeSupported(.continuousAutoFocus) else { return }
-                    do {
-                        try currentDevice.lockForConfiguration()
-                        currentDevice.focusMode = .continuousAutoFocus
-                        currentDevice.unlockForConfiguration()
-                    } catch {}
-                }
-                self.pendingFocusRestoreWorkItem = workItem
-                self.sessionQueue.asyncAfter(deadline: .now() + 3.0, execute: workItem)
-            }
-        }
-    }
-
-    // MARK: - Recording Control (Native 4K 60fps SDR HEVC AVAssetWriter Pipeline)
+    // MARK: - Recording Control (Native 4K SDR HEVC AVAssetWriter Pipeline)
     func startRecording(settings: CameraSettings) {
-        self.currentSettings = settings
+        let snap = updateSnapshot(from: settings)
         DispatchQueue.main.async {
             self.isStartingRecording = true
         }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard !self.isRecordingOnSessionQueue else {
+            guard !self.isRecordingOnSessionQueue && !self.isInPlaybackModeOnSessionQueue else {
                 DispatchQueue.main.async {
                     self.isStartingRecording = false
                 }
@@ -1707,18 +2549,19 @@ final class CameraManager: NSObject, ObservableObject {
 
             guard self.isConfigured,
                   self.session.isRunning,
+                  let device = self.videoDevice,
                   let videoConn = self.videoDataOutput.connection(with: .video),
                   videoConn.isEnabled,
                   videoConn.isActive else {
                 DispatchQueue.main.async {
                     self.isStartingRecording = false
                     self.onRecordingError?("相机尚未就绪，请稍候或检查相机权限")
+                    self.start(with: settings)
                 }
-                self.start(with: settings)
                 return
             }
 
-            // Check available storage before starting 4K 60fps capture
+            // Check available storage before starting capture
             let minHardLimitBytes: Int64 = 500 * 1024 * 1024
             let lowWarningThresholdBytes: Int64 = 1024 * 1024 * 1024
             if let freeBytes = self.availableDiskSpaceBytes() {
@@ -1726,7 +2569,7 @@ final class CameraManager: NSObject, ObservableObject {
                 if freeBytes < minHardLimitBytes {
                     DispatchQueue.main.async {
                         self.isStartingRecording = false
-                        self.onRecordingError?("手机剩余空间不足 500MB（约 \(freeMB)MB），无法录制 4K 视频，请先清理存储")
+                        self.onRecordingError?("手机剩余空间不足 500MB（约 \(freeMB)MB），无法录制视频，请先清理存储")
                     }
                     return
                 } else if freeBytes < lowWarningThresholdBytes {
@@ -1737,53 +2580,88 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             // Lock White Balance & Exposure right before first frame is encoded!
-            self.lockColorAndExposureForRecordingIfNeeded(settings: settings)
+            self.lockColorAndExposureForRecordingIfNeeded(snapshot: snap)
+            self.configureVideoDataConnection(device: device, snapshot: snap)
 
-            self.configureVideoDataConnection(
-                isFrontCamera: (self.videoDevice?.position == .front),
-                mirrorRecordedVideo: settings.mirrorRecordedVideo,
-                frontStabilization: settings.frontVideoStabilization
-            )
-
-            let fileName = "PurePrompter_\(Int(Date().timeIntervalSince1970)).mov"
-            let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+            // Stage in Application Support/PendingRecordings/ with UUID so crashes never lose 10s fragments
+            let fileName = "PurePrompter_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(8)).mov"
+            let outputURL = Self.pendingRecordingsDirectoryURL().appendingPathComponent(fileName)
             try? FileManager.default.removeItem(at: outputURL)
 
+            self.stateLock.lock()
+            self.activeRecordingURLOnLock = outputURL
+            self.stateLock.unlock()
+
             self.isRecordingOnSessionQueue = true
-            let fps = settings.frameRate.actualFPS
+            let actualFPS = max(1, self.activeConfiguredFPS)
+            let presetBitrate = snap.bitratePreset.targetBitRateBps(for: snap.frameRate)
+            let scaledBitrate: Int
+            if actualFPS != snap.frameRate.actualFPS {
+                scaledBitrate = max(12_000_000, Int((Double(presetBitrate) * Double(actualFPS) / Double(snap.frameRate.actualFPS)).rounded()))
+            } else {
+                scaledBitrate = presetBitrate
+            }
+
             let audioConn = self.audioDataOutput.connection(with: .audio)
             let expectAudio = (audioConn != nil && audioConn!.isEnabled && audioConn!.isActive)
-            // Capture Apple's pure HEVC hardware-validated settings on sessionQueue so 1080p60 never gets H.264 keys (-17691)
-            let recVideoSettings = self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)
+
+            // Iron Rule #10: capture hardware-validated HEVC + H.264 recommended settings on sessionQueue
+            let recHEVCSettings = self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov)
                 ?? self.videoDataOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
+            let recH264Settings = self.videoDataOutput.recommendedVideoSettings(forVideoCodecType: .h264, assetWriterOutputFileType: .mov)
             let recAudioSettings = expectAudio ? self.audioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) : nil
-            self.audioDataQueue.async { [weak self] in
+
+            // Synchronously read cached audio format & enable forwarding under audioStateLock (ZERO 2-hop race!)
+            self.audioStateLock.lock()
+            self.isRecordingForAudioQueue = true
+            self.shouldForwardAudioToWriter = true
+            let cachedSR = self.cachedAudioSampleRate
+            let cachedCh = self.cachedAudioChannels
+            self.audioStateLock.unlock()
+
+            // Single direct FIFO dispatch to writerQueue guarantees arming ALWAYS precedes any subsequent stop
+            self.writerQueue.async { [weak self] in
                 guard let self else { return }
-                self.isRecordingForMeterThrottle = true
-                self.shouldForwardAudioToWriterOnAudioQueue = true
-                let cachedSR = self.cachedAudioSampleRateOnAudioQueue
-                let cachedCh = self.cachedAudioChannelsOnAudioQueue
-                self.writerQueue.async { [weak self] in
+                self.pendingRecommendedHEVCSettings = recHEVCSettings
+                self.pendingRecommendedH264Settings = recH264Settings
+                self.pendingRecommendedAudioSettings = recAudioSettings
+                self.pendingAudioSampleRate = cachedSR
+                self.pendingAudioChannels = cachedCh
+                self.currentOutputURL = outputURL
+                self.pendingWriterFPS = actualFPS
+                self.pendingTargetBitrateBps = scaledBitrate
+                self.expectAudioTrackForSync = expectAudio
+                self.writerArmedAt = CFAbsoluteTimeGetCurrent()
+                self.pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
+                self.sessionStartPTS = .invalid
+                self.lastVideoEndPTS = .invalid
+                self.lastAudioEndPTS = .invalid
+                self.assetWriter = nil
+                self.videoWriterInput = nil
+                self.audioWriterInput = nil
+                self.hasStartedWriterSession = false
+                self.isFinishingWriter = false
+                self.isWriterActive = true
+
+                // First-frame safety timeout (3.0s) so isStartingRecording can never hang forever
+                self.writerFirstFrameTimeoutWorkItem?.cancel()
+                let timeoutItem = DispatchWorkItem { [weak self] in
                     guard let self else { return }
-                    self.pendingRecommendedVideoSettings = recVideoSettings
-                    self.pendingRecommendedAudioSettings = recAudioSettings
-                    self.pendingAudioSampleRate = cachedSR
-                    self.pendingAudioChannels = cachedCh
-                    self.currentOutputURL = outputURL
-                    self.pendingWriterFPS = fps
-                    self.expectAudioTrackForSync = expectAudio
-                    self.writerArmedAt = CFAbsoluteTimeGetCurrent()
-                    self.pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
-                    self.sessionStartPTS = .invalid
-                    self.lastVideoEndPTS = .invalid
-                    self.lastAudioEndPTS = .invalid
-                    self.assetWriter = nil
-                    self.videoWriterInput = nil
-                    self.audioWriterInput = nil
-                    self.hasStartedWriterSession = false
-                    self.isFinishingWriter = false
-                    self.isWriterActive = true
+                    guard self.isWriterActive && !self.hasStartedWriterSession && !self.isFinishingWriter else { return }
+                    self.logger.error("Timed out waiting for first video frame on writerQueue")
+                    self.isWriterActive = false
+                    let urlToClean = self.currentOutputURL
+                    self.cleanupWriterStateOnWriterQueue()
+                    if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
+                    self.finalizeRecordingLifecycle(
+                        outputURL: nil,
+                        isPlayable: false,
+                        wasInterrupted: false,
+                        errorDescription: "相机首帧响应超时，请重试"
+                    )
                 }
+                self.writerFirstFrameTimeoutWorkItem = timeoutItem
+                self.writerQueue.asyncAfter(deadline: .now() + 3.0, execute: timeoutItem)
             }
         }
     }
@@ -1801,25 +2679,35 @@ final class CameraManager: NSObject, ObservableObject {
             guard self.isWriterActive && !self.isFinishingWriter else { return }
             self.isWriterActive = false
             self.isFinishingWriter = true
+            self.writerFirstFrameTimeoutWorkItem?.cancel()
+            self.writerFirstFrameTimeoutWorkItem = nil
 
             guard let writer = self.assetWriter,
                   let outputURL = self.currentOutputURL,
                   self.hasStartedWriterSession else {
-                // Stopped before first video frame arrived
                 let urlToClean = self.currentOutputURL
                 self.cleanupWriterStateOnWriterQueue()
                 if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
-                self.finalizeRecordingLifecycle(outputURL: nil, isPlayable: false, wasInterrupted: wasInterrupted, errorDescription: "录制时间过短，未捕获到有效视频帧")
+                self.finalizeRecordingLifecycle(
+                    outputURL: nil,
+                    isPlayable: false,
+                    wasInterrupted: wasInterrupted,
+                    errorDescription: "录制时间过短，未捕获到有效视频帧"
+                )
                 return
             }
 
-            // Only call endSession & markAsFinished when writer is actively .writing (prevents NSInternalInconsistencyException)
+            // Only call endSession & markAsFinished when writer is actively .writing
             if writer.status == .writing {
                 if self.lastVideoEndPTS.isValid && self.lastAudioEndPTS.isValid {
-                    let commonEnd = CMTimeMinimum(self.lastVideoEndPTS, self.lastAudioEndPTS)
-                    if self.sessionStartPTS.isValid && CMTimeCompare(commonEnd, self.sessionStartPTS) > 0 {
-                        writer.endSession(atSourceTime: commonEnd)
+                    let gap = CMTimeSubtract(self.lastVideoEndPTS, self.lastAudioEndPTS).seconds
+                    // If audio dropped out > 0.5s early, do NOT truncate valid trailing video!
+                    let endPTS = (gap > 0.5) ? self.lastVideoEndPTS : CMTimeMinimum(self.lastVideoEndPTS, self.lastAudioEndPTS)
+                    if self.sessionStartPTS.isValid && CMTimeCompare(endPTS, self.sessionStartPTS) > 0 {
+                        writer.endSession(atSourceTime: endPTS)
                     }
+                } else if self.lastVideoEndPTS.isValid && self.sessionStartPTS.isValid && CMTimeCompare(self.lastVideoEndPTS, self.sessionStartPTS) > 0 {
+                    writer.endSession(atSourceTime: self.lastVideoEndPTS)
                 }
                 self.videoWriterInput?.markAsFinished()
                 self.audioWriterInput?.markAsFinished()
@@ -1839,28 +2727,39 @@ final class CameraManager: NSObject, ObservableObject {
                     errDesc = nil
                 }
                 let fileExists = FileManager.default.fileExists(atPath: outputURL.path)
-                let isPlayable = (status == .completed) && fileExists
+                let fileSize = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                let isPlayable = (status == .completed) && fileExists && fileSize > 0
+
                 if !isPlayable {
-                    try? FileManager.default.removeItem(at: outputURL)
+                    // Preserve any already-flushed 10s fragmented footage (>= 64KB) for crash/failure recovery!
+                    if fileExists && fileSize >= 64 * 1024 {
+                        self.logger.warning("Writer failed (\(errDesc ?? "unknown")), preserving \(fileSize) bytes for PendingRecordings recovery")
+                    } else {
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
                 }
+
                 self.writerQueue.async { [weak self] in
                     self?.cleanupWriterStateOnWriterQueue()
                 }
                 self.finalizeRecordingLifecycle(
-                    outputURL: outputURL,
+                    outputURL: isPlayable ? outputURL : nil,
                     isPlayable: isPlayable,
                     wasInterrupted: wasInterrupted,
-                    errorDescription: isPlayable ? nil : (errDesc ?? "视频封装失败")
+                    errorDescription: isPlayable ? nil : (errDesc ?? "视频封装失败（已保留可抢救片段）")
                 )
             }
         }
     }
 
     private func cleanupWriterStateOnWriterQueue() {
+        writerFirstFrameTimeoutWorkItem?.cancel()
+        writerFirstFrameTimeoutWorkItem = nil
         assetWriter = nil
         videoWriterInput = nil
         audioWriterInput = nil
-        pendingRecommendedVideoSettings = nil
+        pendingRecommendedHEVCSettings = nil
+        pendingRecommendedH264Settings = nil
         pendingRecommendedAudioSettings = nil
         currentOutputURL = nil
         hasStartedWriterSession = false
@@ -1877,27 +2776,31 @@ final class CameraManager: NSObject, ObservableObject {
             self.isStartingRecording = false
             self.isRecording = true
             self.recordingStartTime = Date()
-            self.recordingSeconds = 0
+            self.recordingStatus.recordingSeconds = 0
 
             self.recordTimer?.invalidate()
             self.recordTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 guard let self, let start = self.recordingStartTime else { return }
                 let secs = max(0, Int(Date().timeIntervalSince(start)))
-                if self.recordingSeconds != secs {
-                    self.recordingSeconds = secs
+                if self.recordingStatus.recordingSeconds != secs {
+                    self.recordingStatus.recordingSeconds = secs
                 }
             }
         }
     }
 
     private func finalizeRecordingLifecycle(outputURL: URL?, isPlayable: Bool, wasInterrupted: Bool, errorDescription: String?) {
-        audioDataQueue.async { [weak self] in
-            self?.isRecordingForMeterThrottle = false
-            self?.shouldForwardAudioToWriterOnAudioQueue = false
-        }
+        audioStateLock.lock()
+        isRecordingForAudioQueue = false
+        shouldForwardAudioToWriter = false
+        audioStateLock.unlock()
+
+        stateLock.lock()
+        activeRecordingURLOnLock = nil
+        stateLock.unlock()
 
         DispatchQueue.main.async {
-            let elapsed = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? TimeInterval(self.recordingSeconds)
+            let elapsed = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? TimeInterval(self.recordingStatus.recordingSeconds)
 
             self.isStartingRecording = false
             self.isRecording = false
@@ -1907,8 +2810,14 @@ final class CameraManager: NSObject, ObservableObject {
 
             if isPlayable, let url = outputURL {
                 self.onRecordingFinished?(url, elapsed, wasInterrupted)
-            } else if let errorDescription {
-                self.onRecordingError?("录制出错：\(errorDescription)")
+            } else {
+                if let errorDescription {
+                    self.onRecordingError?("录制出错：\(errorDescription)")
+                }
+                // Surface any preserved fragmented file in PendingRecordings recovery banner
+                self.scanPendingRecoveryClips()
+                // No Photos save will run, so release any background task now
+                self.endShortBackgroundTask()
             }
 
             self.sessionQueue.async { [weak self] in
@@ -1919,9 +2828,8 @@ final class CameraManager: NSObject, ObservableObject {
                     self.didAutoLockWBForRecording = false
                     self.didAutoLockExposureForRecording = false
                     self.pauseSessionAndTimersOnSessionQueue()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                        self?.endShortBackgroundTask()
-                    }
+                    // Do NOT prematurely cut off backgroundTask at 2.0s; let MainCameraView call
+                    // notifyBackgroundSaveCompleted() when PhotoLibraryManager finishes (or iOS expiration handler).
                 } else {
                     self.restoreColorAndExposureAfterRecording()
                 }
@@ -1929,23 +2837,19 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Estimates remaining recording minutes based on current preset's real video+audio bitrate
-    /// and available disk space (minus 500MB safety floor). Call only at low frequency.
-    func estimatedRemainingRecordingMinutes(for preset: VideoFrameRate) -> Int? {
+    // MARK: - Storage Estimation
+    func estimatedRemainingRecordingMinutes(for preset: VideoFrameRate, bitratePreset: VideoBitratePreset? = nil) -> Int? {
         guard let freeBytes = availableDiskSpaceBytes() else { return nil }
+        let chosenBitrate = bitratePreset ?? currentSnapshot().bitratePreset
+        return computeRemainingMinutes(freeBytes: freeBytes, preset: preset, bitratePreset: chosenBitrate)
+    }
+
+    private func computeRemainingMinutes(freeBytes: Int64, preset: VideoFrameRate, bitratePreset: VideoBitratePreset) -> Int {
         let safetyFloorBytes: Int64 = 500 * 1024 * 1024
         let usableBytes = max(0, freeBytes - safetyFloorBytes)
-        let videoBitrateBps: Double
-        switch preset {
-        case .fps60: videoBitrateBps = 88_000_000
-        case .fps50: videoBitrateBps = 73_333_333
-        case .fps30: videoBitrateBps = 44_000_000
-        case .fhd1080p60: videoBitrateBps = 35_000_000
-        }
-        let totalBytesPerSecond = (videoBitrateBps + 192_000.0) / 8.0
-        guard totalBytesPerSecond > 0 else { return nil }
-        let remainingSeconds = Double(usableBytes) / totalBytesPerSecond
-        return max(0, Int(remainingSeconds / 60.0))
+        let bytesPerMinute = bitratePreset.estimatedBytesPerMinute(for: preset)
+        guard bytesPerMinute > 0 else { return 0 }
+        return max(0, Int(Double(usableBytes) / bytesPerMinute))
     }
 
     private func availableDiskSpaceBytes() -> Int64? {
@@ -1961,10 +2865,9 @@ final class CameraManager: NSObject, ObservableObject {
         return nil
     }
 
-    /// Detects when an external mic receiver (e.g. DJI Mic RX) is plugged in but audio level is dead or flatlined
-    /// (transmitter off, muted, left in charging case, or not worn by actor). Must run on sessionQueue.
+    // MARK: - External Mic No-Signal Detection (Zero Recording Haptics — Iron Rule #8!)
     private func evaluateExternalMicSignalOnSessionQueue(avgDB: Float, peakDB: Float, segments: Int) {
-        let alertEnabled = currentSettings?.externalMicNoSignalAlert ?? true
+        let alertEnabled = currentSnapshot().externalMicNoSignalAlert
         guard alertEnabled && isExternalMicOnSessionQueue else {
             if isExternalMicNoSignalOnSessionQueue {
                 isExternalMicNoSignalOnSessionQueue = false
@@ -1991,7 +2894,6 @@ final class CameraManager: NSObject, ObservableObject {
             fluctuationDB = 0.0
         }
 
-        // Clear voice/sound OR subtle real-mic fluctuation (distinguishes live TX room tone from RX-only digital zero / flatline)
         let hasClearVoice = (segments >= 2) || (peakDB > -42.0)
         let hasSubtleFluctuation = (segments >= 1 || peakDB > -48.0) && (fluctuationDB >= 1.2)
         let hasActiveSignal = hasClearVoice || hasSubtleFluctuation
@@ -2013,33 +2915,73 @@ final class CameraManager: NSObject, ObservableObject {
         let silentSeconds = now.timeIntervalSince(referenceTime)
         let threshold: TimeInterval
         if !hasDetectedExternalMicSignalSinceConnect {
-            // Fast 2.5s alert right after plugging in DJI RX with TX off/unworn
             threshold = 2.5
         } else if isRecordingOnSessionQueue {
-            // Mid-take alert if TX gets muted or battery dies
             threshold = 4.0
         } else {
-            // Standby pause between takes: 5.0s grace before warning
             threshold = 5.0
         }
 
         if silentSeconds >= threshold && !isExternalMicNoSignalOnSessionQueue {
             isExternalMicNoSignalOnSessionQueue = true
+            // Pure UI/state alert — STRICTLY NO UINotificationFeedbackGenerator during recording (Iron Rule #8)!
             DispatchQueue.main.async {
                 self.audioMeter.isExternalMicNoSignal = true
-                if !self.audioMeter.isNoSignalAlertDismissed {
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.warning)
-                }
             }
         }
     }
 
-    // MARK: - Low-Overhead PCM Audio Metering (Called on audioDataQueue, throttled to 8~12Hz)
+    // MARK: - Dynamic Stereo/Mono vDSP Audio Metering + Peak Hold (audioDataQueue)
+    private func computeChannelRMSAndPeak(
+        dataPtr: UnsafeMutableRawPointer,
+        byteSize: Int,
+        isFloat: Bool,
+        bitsPerChannel: UInt32,
+        stride: Int,
+        channelOffset: Int
+    ) -> (rms: Float, peak: Float)? {
+        if isFloat && bitsPerChannel == 32 {
+            let totalSamples = byteSize / MemoryLayout<Float>.size
+            let frameCount = totalSamples / max(1, stride)
+            guard frameCount > 0, channelOffset < totalSamples else { return nil }
+            let basePtr = dataPtr.assumingMemoryBound(to: Float.self).advanced(by: channelOffset)
+            var rms: Float = 0
+            var peak: Float = 0
+            vDSP_rmsqv(basePtr, vDSP_Stride(stride), &rms, vDSP_Length(frameCount))
+            vDSP_maxmgv(basePtr, vDSP_Stride(stride), &peak, vDSP_Length(frameCount))
+            return (rms, peak)
+        } else if bitsPerChannel == 16 {
+            let totalSamples = byteSize / MemoryLayout<Int16>.size
+            let frameCount = totalSamples / max(1, stride)
+            guard frameCount > 0, channelOffset < totalSamples else { return nil }
+            if pcmFloatScratchOnAudioQueue.count < frameCount {
+                pcmFloatScratchOnAudioQueue = [Float](repeating: 0, count: frameCount)
+            }
+            let basePtr = dataPtr.assumingMemoryBound(to: Int16.self).advanced(by: channelOffset)
+            var rms: Float = 0
+            var peak: Float = 0
+            pcmFloatScratchOnAudioQueue.withUnsafeMutableBufferPointer { buf in
+                guard let dst = buf.baseAddress else { return }
+                vDSP_vflt16(basePtr, vDSP_Stride(stride), dst, 1, vDSP_Length(frameCount))
+                vDSP_rmsqv(dst, 1, &rms, vDSP_Length(frameCount))
+                vDSP_maxmgv(dst, 1, &peak, vDSP_Length(frameCount))
+            }
+            let invMax: Float = 1.0 / 32768.0
+            return (rms * invMax, peak * invMax)
+        }
+        return nil
+    }
+
     private func processAudioMeteringOnAudioQueue(_ sampleBuffer: CMSampleBuffer) {
+        audioStateLock.lock()
+        let recording = isRecordingForAudioQueue
+        let isExternalMic = isExternalMicCachedForAudioQueue
+        audioStateLock.unlock()
+
         let now = CFAbsoluteTimeGetCurrent()
-        let minInterval: CFAbsoluteTime = isRecordingForMeterThrottle ? 0.125 : 0.085
-        guard now - lastMeterUpdateTime >= minInterval else { return }
+        let minInterval: CFAbsoluteTime = recording ? 0.125 : 0.085
+        let dt = now - lastMeterUpdateTime
+        guard dt >= minInterval else { return }
         lastMeterUpdateTime = now
 
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
@@ -2048,64 +2990,144 @@ final class CameraManager: NSObject, ObservableObject {
         }
         let asbd = asbdPtr.pointee
 
+        // Dynamically size AudioBufferList so non-interleaved stereo (e.g. DJI Mic dual-TX split track) NEVER fails!
+        var neededSize: Int = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size else { return }
+
+        let rawABL = UnsafeMutableRawPointer.allocate(byteCount: neededSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawABL.deallocate() }
+        let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+
         var blockBuffer: CMBlockBuffer?
-        var audioBufferList = AudioBufferList()
         let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
             bufferListSizeNeededOut: nil,
-            bufferListOut: &audioBufferList,
-            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
             blockBufferAllocator: nil,
             blockBufferMemoryAllocator: nil,
             flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
             blockBufferOut: &blockBuffer
         )
-        guard status == noErr, let dataPtr = audioBufferList.mBuffers.mData else { return }
-        let byteSize = Int(audioBufferList.mBuffers.mDataByteSize)
-        guard byteSize > 0 else { return }
+        guard status == noErr else { return }
 
-        var sumSquares: Double = 0
-        var peakAmp: Double = 0
-        var sampleCount: Int = 0
+        let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !abl.isEmpty else { return }
 
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        if isFloat && asbd.mBitsPerChannel == 32 {
-            let count = byteSize / MemoryLayout<Float>.size
-            let samples = dataPtr.bindMemory(to: Float.self, capacity: count)
-            sampleCount = count
-            for i in 0..<count {
-                let s = Double(samples[i])
-                sumSquares += s * s
-                let a = abs(s)
-                if a > peakAmp { peakAmp = a }
+        let bits = asbd.mBitsPerChannel
+
+        var leftStats: (rms: Float, peak: Float)?
+        var rightStats: (rms: Float, peak: Float)?
+        var isStereo = false
+
+        if abl.count >= 2 {
+            // Non-interleaved stereo (Buffer 0 = Left, Buffer 1 = Right)
+            isStereo = true
+            if let d0 = abl[0].mData, abl[0].mDataByteSize > 0 {
+                leftStats = computeChannelRMSAndPeak(dataPtr: d0, byteSize: Int(abl[0].mDataByteSize), isFloat: isFloat, bitsPerChannel: bits, stride: 1, channelOffset: 0)
             }
-        } else if asbd.mBitsPerChannel == 16 {
-            let count = byteSize / MemoryLayout<Int16>.size
-            let samples = dataPtr.bindMemory(to: Int16.self, capacity: count)
-            sampleCount = count
-            let invMax = 1.0 / 32768.0
-            for i in 0..<count {
-                let s = Double(samples[i]) * invMax
-                sumSquares += s * s
-                let a = abs(s)
-                if a > peakAmp { peakAmp = a }
+            if let d1 = abl[1].mData, abl[1].mDataByteSize > 0 {
+                rightStats = computeChannelRMSAndPeak(dataPtr: d1, byteSize: Int(abl[1].mDataByteSize), isFloat: isFloat, bitsPerChannel: bits, stride: 1, channelOffset: 0)
+            }
+        } else if let d0 = abl[0].mData, abl[0].mDataByteSize > 0 {
+            let channels = max(1, Int(asbd.mChannelsPerFrame))
+            if channels >= 2 {
+                // Interleaved stereo (L, R, L, R...)
+                isStereo = true
+                leftStats = computeChannelRMSAndPeak(dataPtr: d0, byteSize: Int(abl[0].mDataByteSize), isFloat: isFloat, bitsPerChannel: bits, stride: channels, channelOffset: 0)
+                rightStats = computeChannelRMSAndPeak(dataPtr: d0, byteSize: Int(abl[0].mDataByteSize), isFloat: isFloat, bitsPerChannel: bits, stride: channels, channelOffset: 1)
+            } else {
+                // Mono
+                isStereo = false
+                leftStats = computeChannelRMSAndPeak(dataPtr: d0, byteSize: Int(abl[0].mDataByteSize), isFloat: isFloat, bitsPerChannel: bits, stride: 1, channelOffset: 0)
+                rightStats = leftStats
             }
         }
 
-        guard sampleCount > 0 else { return }
-        let rms = sqrt(sumSquares / Double(sampleCount))
-        let avgDB: Float = rms > 1e-8 ? Float(20.0 * log10(rms)) : -160.0
-        let peakDB: Float = peakAmp > 1e-8 ? Float(20.0 * log10(peakAmp)) : -160.0
+        // Keep retained blockBuffer alive until all pointer reads above have finished
+        _ = blockBuffer
 
-        let normAvg = min(max((avgDB + 55.0) / 55.0, 0.0), 1.0)
-        let segments = Int((normAvg * 10.0).rounded())
-        let clipping = peakDB > -2.0
+        guard let lStats = leftStats else { return }
+        let rStats = rightStats ?? lStats
 
-        sessionQueue.async { [weak self] in
-            self?.evaluateExternalMicSignalOnSessionQueue(avgDB: avgDB, peakDB: peakDB, segments: segments)
+        let leftAvgDB: Float = lStats.rms > 1e-8 ? (20.0 * log10(lStats.rms)) : -160.0
+        let leftPeakDB: Float = lStats.peak > 1e-8 ? (20.0 * log10(lStats.peak)) : -160.0
+        let rightAvgDB: Float = rStats.rms > 1e-8 ? (20.0 * log10(rStats.rms)) : -160.0
+        let rightPeakDB: Float = rStats.peak > 1e-8 ? (20.0 * log10(rStats.peak)) : -160.0
+
+        let leftNorm = min(max((leftAvgDB + 55.0) / 55.0, 0.0), 1.0)
+        let rightNorm = min(max((rightAvgDB + 55.0) / 55.0, 0.0), 1.0)
+        let leftClip = leftPeakDB > -1.5
+        let rightClip = rightPeakDB > -1.5
+
+        // Peak-hold with 0.7s hold window and smooth decay
+        let holdDuration: CFAbsoluteTime = 0.7
+        let decayPerSec: Float = 0.65
+        let safeDt = Float(min(max(dt, 0.01), 0.5))
+
+        if leftNorm >= leftPeakHoldValue {
+            leftPeakHoldValue = leftNorm
+            leftPeakHoldTime = now
+        } else if now - leftPeakHoldTime > holdDuration {
+            leftPeakHoldValue = max(leftNorm, leftPeakHoldValue - decayPerSec * safeDt)
+        }
+
+        if rightNorm >= rightPeakHoldValue {
+            rightPeakHoldValue = rightNorm
+            rightPeakHoldTime = now
+        } else if now - rightPeakHoldTime > holdDuration {
+            rightPeakHoldValue = max(rightNorm, rightPeakHoldValue - decayPerSec * safeDt)
+        }
+
+        let peakHoldL = leftPeakHoldValue
+        let peakHoldR = rightPeakHoldValue
+
+        let combinedAvgDB = max(leftAvgDB, rightAvgDB)
+        let combinedPeakDB = max(leftPeakDB, rightPeakDB)
+        let combinedNorm = max(leftNorm, rightNorm)
+        let segments = Int((combinedNorm * 10.0).rounded())
+        let clipping = leftClip || rightClip
+
+        // Only dispatch silence check to sessionQueue when an external mic is actually active!
+        if isExternalMic {
+            sessionQueue.async { [weak self] in
+                self?.evaluateExternalMicSignalOnSessionQueue(avgDB: combinedAvgDB, peakDB: combinedPeakDB, segments: segments)
+            }
         }
 
         DispatchQueue.main.async {
+            if abs(self.audioMeter.leftLevel - leftNorm) >= 0.01 {
+                self.audioMeter.leftLevel = leftNorm
+            }
+            if abs(self.audioMeter.rightLevel - rightNorm) >= 0.01 {
+                self.audioMeter.rightLevel = rightNorm
+            }
+            if abs(self.audioMeter.leftPeak - peakHoldL) >= 0.01 {
+                self.audioMeter.leftPeak = peakHoldL
+            }
+            if abs(self.audioMeter.rightPeak - peakHoldR) >= 0.01 {
+                self.audioMeter.rightPeak = peakHoldR
+            }
+            if self.audioMeter.isStereo != isStereo {
+                self.audioMeter.isStereo = isStereo
+            }
+            if self.audioMeter.leftClipping != leftClip {
+                self.audioMeter.leftClipping = leftClip
+            }
+            if self.audioMeter.rightClipping != rightClip {
+                self.audioMeter.rightClipping = rightClip
+            }
             if self.audioMeter.activeSegments != segments {
                 self.audioMeter.activeSegments = segments
             }
@@ -2115,9 +3137,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Initializes AVAssetWriter using Apple's pure HEVC recommended settings, overriding high bitrate
-    /// (88 Mbps @ 4K60 / 35 Mbps @ 1080p60), IPPP (no B-frames), and 1s GOP. Automatically falls back
-    /// to unmodified Apple HEVC recommended settings if hardware ever rejects custom overrides.
+    // MARK: - AVAssetWriter Setup with 3-Tier Rescue Fallback (Iron Rule #10)
+    private enum WriterAttemptTier {
+        case customHEVC
+        case safeAppleHEVC
+        case rescueH264
+    }
+
     private func setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: CMSampleBuffer, startPTS: CMTime) -> Bool {
         guard let outputURL = currentOutputURL,
               let formatDesc = CMSampleBufferGetFormatDescription(firstVideoSampleBuffer) else {
@@ -2128,20 +3154,64 @@ final class CameraManager: NSObject, ObservableObject {
         let height = Int(dims.height)
         guard width > 0 && height > 0 else { return false }
 
-        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, useCustomBitrateOverrides: true) {
+        // Tier 1: Pure HEVC with user bitrate preset, IPPP, 1s GOP
+        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, tier: .customHEVC) {
             return true
         }
 
-        // Automatic safe fallback to Apple's unmodified HEVC recommended settings so a shoot is never blocked
-        logger.warning("Custom HEVC writer settings failed; retrying with unmodified Apple HEVC recommended settings")
+        // Tier 2: Unmodified Apple HEVC recommended settings + safe generic AAC audio
+        logger.warning("Tier 1 HEVC writer failed; retrying with Tier 2 unmodified Apple HEVC + safe audio")
         try? FileManager.default.removeItem(at: outputURL)
-        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, useCustomBitrateOverrides: false) {
+        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, tier: .safeAppleHEVC) {
             DispatchQueue.main.async {
                 self.onLowDiskSpaceWarning?("⚠️ 已自动切回原生 HEVC 保底参数继续录制")
             }
             return true
         }
+
+        // Tier 3: Ultimate H.264 rescue fallback + safe generic AAC audio so a shoot is NEVER blocked
+        logger.warning("Tier 2 HEVC writer failed; retrying with Tier 3 H.264 rescue fallback")
+        try? FileManager.default.removeItem(at: outputURL)
+        if tryStartWriterOnWriterQueue(outputURL: outputURL, width: width, height: height, startPTS: startPTS, tier: .rescueH264) {
+            DispatchQueue.main.async {
+                self.onLowDiskSpaceWarning?("⚠️ 已自动切回 H.264 终极保底编码继续录制")
+            }
+            return true
+        }
+
         return false
+    }
+
+    private func buildAudioOutputSettings(useSafeGenericFallback: Bool) -> [String: Any] {
+        let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
+        let safeChannels = min(max(pendingAudioChannels, 1), 2)
+
+        func adaptiveBitrate(sampleRate: Double, channels: Int) -> Int {
+            if sampleRate <= 16_000 { return 64_000 }
+            if sampleRate <= 24_000 { return 96_000 }
+            return channels >= 2 ? 192_000 : 128_000
+        }
+
+        if !useSafeGenericFallback, var recAudio = pendingRecommendedAudioSettings {
+            let sr = (recAudio[AVSampleRateKey] as? Double) ?? safeSampleRate
+            let ch = (recAudio[AVNumberOfChannelsKey] as? Int) ?? safeChannels
+            recAudio[AVEncoderBitRateKey] = adaptiveBitrate(sampleRate: sr, channels: ch)
+            return recAudio
+        }
+
+        var channelLayout = AudioChannelLayout()
+        channelLayout.mChannelLayoutTag = (safeChannels >= 2)
+            ? kAudioChannelLayoutTag_Stereo
+            : kAudioChannelLayoutTag_Mono
+        let channelLayoutData = withUnsafeBytes(of: &channelLayout) { Data($0) }
+
+        return [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: safeSampleRate,
+            AVNumberOfChannelsKey: safeChannels,
+            AVChannelLayoutKey: channelLayoutData,
+            AVEncoderBitRateKey: adaptiveBitrate(sampleRate: safeSampleRate, channels: safeChannels)
+        ]
     }
 
     private func tryStartWriterOnWriterQueue(
@@ -2149,69 +3219,54 @@ final class CameraManager: NSObject, ObservableObject {
         width: Int,
         height: Int,
         startPTS: CMTime,
-        useCustomBitrateOverrides: Bool
+        tier: WriterAttemptTier
     ) -> Bool {
         do {
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
             // Write fragmented headers every 10s so unexpected termination preserves recorded footage
             writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
 
-            var videoSettings: [String: Any] = pendingRecommendedVideoSettings ?? [:]
-            videoSettings[AVVideoCodecKey] = AVVideoCodecType.hevc
-            videoSettings[AVVideoWidthKey] = width
-            videoSettings[AVVideoHeightKey] = height
+            var videoSettings: [String: Any]
+            switch tier {
+            case .customHEVC, .safeAppleHEVC:
+                videoSettings = pendingRecommendedHEVCSettings ?? [:]
+                videoSettings[AVVideoCodecKey] = AVVideoCodecType.hevc
+                videoSettings[AVVideoWidthKey] = width
+                videoSettings[AVVideoHeightKey] = height
 
-            var compression = (videoSettings[AVVideoCompressionPropertiesKey] as? [String: Any]) ?? [:]
-            // Strictly strip H.264-only keys that trigger VideoToolbox -17691 SessionMalfunction on HEVC
-            compression.removeValue(forKey: AVVideoH264EntropyModeKey)
-            compression.removeValue(forKey: AVVideoProfileLevelKey)
+                var compression = (videoSettings[AVVideoCompressionPropertiesKey] as? [String: Any]) ?? [:]
+                // Strictly strip H.264-only keys that trigger VideoToolbox -17691 SessionMalfunction on HEVC (Iron Rule #10)
+                compression.removeValue(forKey: AVVideoH264EntropyModeKey)
+                compression.removeValue(forKey: AVVideoProfileLevelKey)
 
-            if useCustomBitrateOverrides {
-                let is4K = max(width, height) >= 3840
-                let bitrate: Int
-                if !is4K && max(width, height) >= 1920 && pendingWriterFPS >= 50 {
-                    bitrate = 35_000_000
-                } else {
-                    let throughputRatio = (Double(width) * Double(height) * Double(pendingWriterFPS)) / (3840.0 * 2160.0 * 60.0)
-                    bitrate = max(16_000_000, Int((88_000_000.0 * throughputRatio).rounded()))
+                if tier == .customHEVC {
+                    compression[AVVideoAverageBitRateKey] = pendingTargetBitrateBps
+                    compression[AVVideoExpectedSourceFrameRateKey] = pendingWriterFPS
+                    compression[AVVideoMaxKeyFrameIntervalKey] = max(1, pendingWriterFPS)
+                    compression[AVVideoAllowFrameReorderingKey] = false
                 }
-                compression[AVVideoAverageBitRateKey] = bitrate
-                compression[AVVideoExpectedSourceFrameRateKey] = pendingWriterFPS
-                compression[AVVideoMaxKeyFrameIntervalKey] = max(1, pendingWriterFPS)
-                compression[AVVideoAllowFrameReorderingKey] = false
-            }
-            if !compression.isEmpty {
-                videoSettings[AVVideoCompressionPropertiesKey] = compression
+                if !compression.isEmpty {
+                    videoSettings[AVVideoCompressionPropertiesKey] = compression
+                }
+
+            case .rescueH264:
+                videoSettings = pendingRecommendedH264Settings ?? [:]
+                videoSettings[AVVideoCodecKey] = AVVideoCodecType.h264
+                videoSettings[AVVideoWidthKey] = width
+                videoSettings[AVVideoHeightKey] = height
             }
 
             let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             vInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(vInput) else {
-                logger.error("AVAssetWriter cannot add HEVC video input")
+                logger.error("AVAssetWriter cannot add video input for tier \(String(describing: tier))")
                 return false
             }
             writer.add(vInput)
 
             var createdAudioInput: AVAssetWriterInput?
             if expectAudioTrackForSync {
-                let audioSettings: [String: Any]
-                if var recAudio = pendingRecommendedAudioSettings {
-                    let sr = (recAudio[AVSampleRateKey] as? Double) ?? pendingAudioSampleRate
-                    if sr > 24_000 {
-                        recAudio[AVEncoderBitRateKey] = 192_000
-                    }
-                    audioSettings = recAudio
-                } else {
-                    let safeSampleRate = pendingAudioSampleRate > 8000 ? pendingAudioSampleRate : 48_000
-                    let safeChannels = min(max(pendingAudioChannels, 1), 2)
-                    let safeAudioBitrate: Int = safeSampleRate <= 16_000 ? 64_000 : (safeSampleRate <= 24_000 ? 96_000 : 192_000)
-                    audioSettings = [
-                        AVFormatIDKey: kAudioFormatMPEG4AAC,
-                        AVSampleRateKey: safeSampleRate,
-                        AVNumberOfChannelsKey: safeChannels,
-                        AVEncoderBitRateKey: safeAudioBitrate
-                    ]
-                }
+                let audioSettings = buildAudioOutputSettings(useSafeGenericFallback: tier != .customHEVC)
                 let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
                 aInput.expectsMediaDataInRealTime = true
                 if writer.canAdd(aInput) {
@@ -2221,7 +3276,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             guard writer.startWriting() else {
-                logger.error("AVAssetWriter failed to start writing (custom=\(useCustomBitrateOverrides)): \(writer.error?.localizedDescription ?? "unknown")")
+                logger.error("AVAssetWriter failed startWriting (tier=\(String(describing: tier))): \(writer.error?.localizedDescription ?? "unknown")")
                 return false
             }
 
@@ -2232,21 +3287,22 @@ final class CameraManager: NSObject, ObservableObject {
             self.audioWriterInput = createdAudioInput
             self.sessionStartPTS = startPTS
             self.hasStartedWriterSession = true
+            self.writerFirstFrameTimeoutWorkItem?.cancel()
+            self.writerFirstFrameTimeoutWorkItem = nil
             return true
         } catch {
-            logger.error("Failed creating AVAssetWriter (custom=\(useCustomBitrateOverrides)): \(error.localizedDescription)")
+            logger.error("Failed creating AVAssetWriter (tier=\(String(describing: tier))): \(error.localizedDescription)")
             return false
         }
     }
 
-    /// Zero-video-buffer-retain A/V sync startup: starts AVAssetWriter immediately on the first arriving
-    /// video frame once audio is present (max 80ms fallback wait) using max(videoPTS, firstAudioPTS).
+    /// Zero-video-buffer-retain A/V sync startup (Iron Rule #9): waits up to 250ms for first audio packet
+    /// (accommodating USB-C & Bluetooth route warm-up) without ever retaining CVPixelBuffers.
     private func startSynchronizedWriterOnFirstVideoFrame(_ videoSampleBuffer: CMSampleBuffer) {
         guard isWriterActive && !hasStartedWriterSession && !isFinishingWriter else { return }
 
-        let waitedEnough = (CFAbsoluteTimeGetCurrent() - writerArmedAt) >= 0.08
+        let waitedEnough = (CFAbsoluteTimeGetCurrent() - writerArmedAt) >= 0.25
         if expectAudioTrackForSync && pendingSyncAudioBuffers.isEmpty && !waitedEnough {
-            // Do NOT retain videoSampleBuffer (avoids CVPixelBufferPool starvation!); wait for next 16ms frame
             return
         }
 
@@ -2270,7 +3326,6 @@ final class CameraManager: NSObject, ObservableObject {
 
         handleRecordingDidStartOnMain()
 
-        // Append current video frame if at or after startPTS
         if CMTimeCompare(videoPTS, startPTS) >= 0,
            let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
             if vInput.append(videoSampleBuffer) {
@@ -2279,7 +3334,6 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
-        // Flush tiny buffered PCM audio packets at or after startPTS
         let bufferedAudios = pendingSyncAudioBuffers
         pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
         for aBuf in bufferedAudios {
@@ -2305,7 +3359,7 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         if output === videoDataOutput {
-            // Runs on writerQueue
+            // Runs on writerQueue (Iron Rule #9: zero work in standby!)
             guard isWriterActive && !isFinishingWriter else { return }
 
             if !hasStartedWriterSession {
@@ -2321,33 +3375,40 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                     let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
                     lastVideoEndPTS = endPTS
                 } else if assetWriter?.status == .failed {
-                    finishWriterRecording(wasInterrupted: false)
+                    finishWriterRecording(wasInterrupted: true)
                 }
             }
         } else if output === audioDataOutput {
             // Runs on audioDataQueue
-            // 1. Update real-time PCM audio meter & DJI Mic silence detector (throttled 8~12Hz)
+            // 1. Update stereo/mono vDSP PCM audio meter & DJI Mic silence detector (throttled 8~12Hz)
             processAudioMeteringOnAudioQueue(sampleBuffer)
 
             // 2. Feed audio directly to offline Voice-Follow speech recognizer (zero AVAudioEngine conflict!)
             onAudioSampleBufferForSpeech?(sampleBuffer)
 
-            // 3. Cache source audio format on audioDataQueue (zero writerQueue dispatch in standby!)
+            // 3. Cache source audio format & check forwarding gate under lock (zero standby writerQueue dispatch!)
+            var shouldForward = false
             if let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
                let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
-                if asbd.mSampleRate > 8000 { cachedAudioSampleRateOnAudioQueue = asbd.mSampleRate }
-                if asbd.mChannelsPerFrame >= 1 { cachedAudioChannelsOnAudioQueue = min(Int(asbd.mChannelsPerFrame), 2) }
+                audioStateLock.lock()
+                if asbd.mSampleRate > 8000 { cachedAudioSampleRate = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame >= 1 { cachedAudioChannels = min(Int(asbd.mChannelsPerFrame), 2) }
+                shouldForward = shouldForwardAudioToWriter
+                audioStateLock.unlock()
+            } else {
+                audioStateLock.lock()
+                shouldForward = shouldForwardAudioToWriter
+                audioStateLock.unlock()
             }
 
-            // 4. Only forward audio to writerQueue when recording is armed/active
-            guard shouldForwardAudioToWriterOnAudioQueue else { return }
+            guard shouldForward else { return }
             writerQueue.async { [weak self] in
                 guard let self, self.isWriterActive && !self.isFinishingWriter else { return }
 
                 if !self.hasStartedWriterSession {
                     self.pendingSyncAudioBuffers.append(sampleBuffer)
-                    if self.pendingSyncAudioBuffers.count > 4 {
-                        self.pendingSyncAudioBuffers.removeFirst(self.pendingSyncAudioBuffers.count - 4)
+                    if self.pendingSyncAudioBuffers.count > 8 {
+                        self.pendingSyncAudioBuffers.removeFirst(self.pendingSyncAudioBuffers.count - 8)
                     }
                     return
                 }
@@ -2360,7 +3421,7 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
                         let endPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
                         self.lastAudioEndPTS = endPTS
                     } else if self.assetWriter?.status == .failed {
-                        self.finishWriterRecording(wasInterrupted: false)
+                        self.finishWriterRecording(wasInterrupted: true)
                     }
                 }
             }

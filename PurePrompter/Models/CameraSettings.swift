@@ -13,22 +13,33 @@ enum CameraLensOption: String, CaseIterable, Codable, Identifiable {
     var isFront: Bool { self == .front }
 
     var shortLabel: String {
+        shortLabel(telephotoZoomDisplay: "4x")
+    }
+
+    /// Dynamic label that replaces the default "4x" with the actual physical telephoto factor (e.g. "3x", "4x", "5x").
+    func shortLabel(telephotoZoomDisplay: String) -> String {
         switch self {
         case .front: return "前置"
         case .rearUltraWide: return "0.5x"
         case .rearWide: return "1x"
         case .rearWide2x: return "2x"
-        case .rearTelephoto: return "4x"
+        case .rearTelephoto: return telephotoZoomDisplay.isEmpty ? "4x" : telephotoZoomDisplay
         }
     }
 
     var statusTag: String {
+        statusTag(telephotoZoomDisplay: "4x")
+    }
+
+    func statusTag(telephotoZoomDisplay: String) -> String {
         switch self {
         case .front: return "前置"
         case .rearUltraWide: return "后置0.5x"
         case .rearWide: return "后置1x"
         case .rearWide2x: return "后置2x"
-        case .rearTelephoto: return "后置4x"
+        case .rearTelephoto:
+            let zoom = telephotoZoomDisplay.isEmpty ? "4x" : telephotoZoomDisplay
+            return "后置\(zoom)"
         }
     }
 
@@ -38,12 +49,21 @@ enum CameraLensOption: String, CaseIterable, Codable, Identifiable {
         default: return 1.0
         }
     }
+
+    static func formatZoomLabel(_ factor: CGFloat) -> String {
+        let rounded = (factor * 10).rounded() / 10
+        if abs(rounded.rounded() - rounded) < 0.05 {
+            return "\(Int(rounded.rounded()))x"
+        }
+        return String(format: "%.1fx", rounded)
+    }
 }
 
 enum VideoFrameRate: Int, CaseIterable, Codable, Identifiable {
     case fps60 = 60
     case fps50 = 50
     case fps30 = 30
+    case fps25 = 25
     case fhd1080p60 = 108060
 
     var id: Int { rawValue }
@@ -53,7 +73,12 @@ enum VideoFrameRate: Int, CaseIterable, Codable, Identifiable {
         case .fps60, .fhd1080p60: return 60
         case .fps50: return 50
         case .fps30: return 30
+        case .fps25: return 25
         }
+    }
+
+    var displayName: String {
+        "\(actualFPS)"
     }
 
     var is4K: Bool {
@@ -73,6 +98,7 @@ enum VideoFrameRate: Int, CaseIterable, Codable, Identifiable {
         case .fps60: return "4K 60"
         case .fps50: return "4K 50"
         case .fps30: return "4K 30"
+        case .fps25: return "4K 25"
         case .fhd1080p60: return "1080P 60"
         }
     }
@@ -82,10 +108,102 @@ enum VideoFrameRate: Int, CaseIterable, Codable, Identifiable {
     }
 
     /// Optimal shutter denominator for 50Hz anti-flicker under Chinese AC lighting.
+    /// 60/50fps -> 1/100s; 30/25fps -> 1/50s (25fps + 1/50s is native 180-degree shutter).
     var antiFlickerShutterDenominator: Int32 {
         switch self {
-        case .fps60, .fps50, .fhd1080p60: return 100 // 1/100s
-        case .fps30: return 50                       // 1/50s
+        case .fps60, .fps50, .fhd1080p60: return 100
+        case .fps30, .fps25: return 50
+        }
+    }
+
+    /// Convenience alias for `antiFlickerShutterDenominator`.
+    var antiFlickerShutterDenom: Int32 {
+        antiFlickerShutterDenominator
+    }
+}
+
+enum VideoBitratePreset: String, CaseIterable, Codable, Identifiable {
+    case standard = "standard"
+    case high = "high"
+    case cinema = "cinema"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .standard: return "标准"
+        case .high: return "高清"
+        case .cinema: return "电影"
+        }
+    }
+
+    /// Target HEVC video bit rate in bits per second for the given frame rate & resolution.
+    func targetBitRateBps(for frameRate: VideoFrameRate) -> Int {
+        if !frameRate.is4K {
+            // 1080P 60fps
+            switch self {
+            case .standard: return 20_000_000
+            case .high: return 28_000_000
+            case .cinema: return 35_000_000
+            }
+        }
+        // 4K base at 60fps, scaled proportionally for 50/30/25fps
+        let base4K60: Double
+        switch self {
+        case .standard: base4K60 = 45_000_000
+        case .high: base4K60 = 65_000_000
+        case .cinema: base4K60 = 88_000_000
+        }
+        let scaled = base4K60 * (Double(frameRate.actualFPS) / 60.0)
+        return Int(scaled.rounded())
+    }
+
+    /// Short Mbps label for UI pills, e.g. "65M" or "28M".
+    func mbpsLabel(for frameRate: VideoFrameRate) -> String {
+        let mbps = Int((Double(targetBitRateBps(for: frameRate)) / 1_000_000.0).rounded())
+        return "\(mbps)M"
+    }
+
+    /// Estimated storage consumption in bytes per minute (video + 192kbps audio overhead).
+    func estimatedBytesPerMinute(for frameRate: VideoFrameRate) -> Double {
+        let totalBps = Double(targetBitRateBps(for: frameRate)) + 192_000.0
+        return totalBps * 60.0 / 8.0
+    }
+
+    /// Estimated storage consumption in MB per minute.
+    func estimatedMBPerMinute(for frameRate: VideoFrameRate) -> Double {
+        estimatedBytesPerMinute(for: frameRate) / (1024.0 * 1024.0)
+    }
+}
+
+enum RearStabilizationMode: String, CaseIterable, Codable, Identifiable {
+    case off = "off"
+    case standard = "standard"
+    case cinematicExtended = "cinematicExtended"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .standard: return "标准"
+        case .cinematicExtended: return "增强"
+        }
+    }
+}
+
+enum SafetyGuideMode: String, CaseIterable, Codable, Identifiable {
+    case none = "none"
+    case douyin = "douyin"
+    case xiaohongshu = "xiaohongshu"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "关闭"
+        case .douyin: return "抖音"
+        case .xiaohongshu: return "小红书"
         }
     }
 }
@@ -130,6 +248,26 @@ enum PrompterHeightPreset: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+/// Thread-safe value snapshot of CameraSettings for background capture queues (sessionQueue / writerQueue).
+struct CameraSettingsSnapshot: Equatable {
+    let selectedLens: CameraLensOption
+    let frameRate: VideoFrameRate
+    let bitratePreset: VideoBitratePreset
+    let rearStabilization: RearStabilizationMode
+    let antiFlicker50Hz: Bool
+    let lockISO: Bool
+    let lockExposureAndWBDuringRecording: Bool
+    let externalMicNoSignalAlert: Bool
+    let frontVideoStabilization: Bool
+    let lockPortraitOrientation: Bool
+    let allowBluetoothHFPAuto: Bool
+    let exposureBias: Float
+    let wbMode: WhiteBalanceModeSetting
+    let wbKelvin: Float
+    let wbTint: Float
+    let mirrorRecordedVideo: Bool
+}
+
 final class CameraSettings: ObservableObject {
     private let defaults = UserDefaults.standard
 
@@ -140,7 +278,15 @@ final class CameraSettings: ObservableObject {
     @Published var frameRate: VideoFrameRate {
         didSet { defaults.set(frameRate.rawValue, forKey: Keys.frameRate) }
     }
-    /// 50Hz anti-flicker (locks shutter to 1/100s at 60/50fps or 1/50s at 30fps with smooth Auto-ISO)
+    /// Target HEVC bitrate preset (standard 45M / high 65M / cinema 88M for 4K60)
+    @Published var bitratePreset: VideoBitratePreset {
+        didSet { defaults.set(bitratePreset.rawValue, forKey: Keys.bitratePreset) }
+    }
+    /// Rear camera EIS stabilization mode (off / standard / cinematicExtended)
+    @Published var rearStabilization: RearStabilizationMode {
+        didSet { defaults.set(rearStabilization.rawValue, forKey: Keys.rearStabilization) }
+    }
+    /// 50Hz anti-flicker (locks shutter to 1/100s at 60/50fps or 1/50s at 30/25fps with smooth Auto-ISO)
     @Published var antiFlicker50Hz: Bool {
         didSet { defaults.set(antiFlicker50Hz, forKey: Keys.antiFlicker50Hz) }
     }
@@ -152,7 +298,7 @@ final class CameraSettings: ObservableObject {
     @Published var lockExposureAndWBDuringRecording: Bool {
         didSet { defaults.set(lockExposureAndWBDuringRecording, forKey: Keys.lockExposureAndWBDuringRecording) }
     }
-    /// Strong visual + haptic alert when an external mic receiver (e.g. DJI Mic RX) is connected but audio level has no fluctuation
+    /// Strong visual alert when an external mic receiver (e.g. DJI Mic RX) is connected but audio level has no fluctuation
     @Published var externalMicNoSignalAlert: Bool {
         didSet { defaults.set(externalMicNoSignalAlert, forKey: Keys.externalMicNoSignalAlert) }
     }
@@ -163,6 +309,22 @@ final class CameraSettings: ObservableObject {
     /// Dual-axis electronic spirit level HUD (pre-record rigid haptic + silent ghost mode while recording)
     @Published var showSpiritLevel: Bool {
         didSet { defaults.set(showSpiritLevel, forKey: Keys.showSpiritLevel) }
+    }
+    /// Rule-of-thirds composition grid overlay (preview only, never baked into recorded video)
+    @Published var showGrid: Bool {
+        didSet { defaults.set(showGrid, forKey: Keys.showGrid) }
+    }
+    /// Social platform safe-area overlay guide (Douyin / Xiaohongshu; preview only)
+    @Published var safetyGuideMode: SafetyGuideMode {
+        didSet { defaults.set(safetyGuideMode.rawValue, forKey: Keys.safetyGuideMode) }
+    }
+    /// Lock recorded video orientation to portrait (prevents accidental sideways clips when tripod tilts slightly)
+    @Published var lockPortraitOrientation: Bool {
+        didSet { defaults.set(lockPortraitOrientation, forKey: Keys.lockPortraitOrientation) }
+    }
+    /// Whether Auto mic priority may automatically pick Bluetooth HFP (16kHz); default false to prevent silent quality drop
+    @Published var allowBluetoothHFPAuto: Bool {
+        didSet { defaults.set(allowBluetoothHFPAuto, forKey: Keys.allowBluetoothHFPAuto) }
     }
     /// Exposure compensation in EV (-2.0 ... +2.0)
     @Published var exposureBias: Float {
@@ -202,11 +364,22 @@ final class CameraSettings: ObservableObject {
     @Published var prompterHeight: Double {
         didSet { defaults.set(prompterHeight, forKey: Keys.prompterHeight) }
     }
-    /// Highlight the first paragraph (3-second hook) in warm yellow
+    /// Centered narrow column width ratio (0.55 ... 1.0) to keep actor eye-line tightly anchored under front lens
+    @Published var prompterWidthRatio: Double {
+        didSet {
+            let clamped = min(max(prompterWidthRatio, 0.55), 1.0)
+            if clamped != prompterWidthRatio {
+                prompterWidthRatio = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.prompterWidthRatio)
+        }
+    }
+    /// Highlight the first spoken hook sentence/paragraph in warm yellow
     @Published var highlightHook: Bool {
         didSet { defaults.set(highlightHook, forKey: Keys.highlightHook) }
     }
-    /// Auto reset teleprompter scroll to top when starting a new take or deleting the last take
+    /// Auto reset teleprompter scroll to top when starting a new take (default false for jump-cut workflow)
     @Published var autoResetOnNewTake: Bool {
         didSet { defaults.set(autoResetOnNewTake, forKey: Keys.autoResetOnNewTake) }
     }
@@ -214,12 +387,18 @@ final class CameraSettings: ObservableObject {
     private enum Keys {
         static let selectedLens = "pp_selectedLens"
         static let frameRate = "pp_frameRate"
+        static let bitratePreset = "pp_bitratePreset"
+        static let rearStabilization = "pp_rearStabilization"
         static let antiFlicker50Hz = "pp_antiFlicker50Hz"
         static let lockISO = "pp_lockISO"
         static let lockExposureAndWBDuringRecording = "pp_lockExposureAndWBDuringRecording"
         static let externalMicNoSignalAlert = "pp_externalMicNoSignalAlert"
         static let frontVideoStabilization = "pp_frontVideoStabilization"
         static let showSpiritLevel = "pp_showSpiritLevel"
+        static let showGrid = "pp_showGrid"
+        static let safetyGuideMode = "pp_safetyGuideMode"
+        static let lockPortraitOrientation = "pp_lockPortraitOrientation"
+        static let allowBluetoothHFPAuto = "pp_allowBluetoothHFPAuto"
         static let exposureBias = "pp_exposureBias"
         static let wbMode = "pp_wbMode"
         static let wbKelvin = "pp_wbKelvin"
@@ -230,6 +409,7 @@ final class CameraSettings: ObservableObject {
         static let lineSpacing = "pp_lineSpacing"
         static let overlayOpacity = "pp_overlayOpacity"
         static let prompterHeight = "pp_prompterHeight"
+        static let prompterWidthRatio = "pp_prompterWidthRatio"
         static let highlightHook = "pp_highlightHook"
         static let autoResetOnNewTake = "pp_autoResetOnNewTake_v2"
     }
@@ -241,12 +421,25 @@ final class CameraSettings: ObservableObject {
         let savedFPS = defaults.integer(forKey: Keys.frameRate)
         self.frameRate = VideoFrameRate(rawValue: savedFPS) ?? .fps60
 
+        let savedBitrate = defaults.string(forKey: Keys.bitratePreset) ?? VideoBitratePreset.high.rawValue
+        self.bitratePreset = VideoBitratePreset(rawValue: savedBitrate) ?? .high
+
+        let savedRearStab = defaults.string(forKey: Keys.rearStabilization) ?? RearStabilizationMode.standard.rawValue
+        self.rearStabilization = RearStabilizationMode(rawValue: savedRearStab) ?? .standard
+
         self.antiFlicker50Hz = defaults.object(forKey: Keys.antiFlicker50Hz) as? Bool ?? true
         self.lockISO = defaults.object(forKey: Keys.lockISO) as? Bool ?? false
         self.lockExposureAndWBDuringRecording = defaults.object(forKey: Keys.lockExposureAndWBDuringRecording) as? Bool ?? true
         self.externalMicNoSignalAlert = defaults.object(forKey: Keys.externalMicNoSignalAlert) as? Bool ?? true
         self.frontVideoStabilization = defaults.object(forKey: Keys.frontVideoStabilization) as? Bool ?? false
         self.showSpiritLevel = defaults.object(forKey: Keys.showSpiritLevel) as? Bool ?? true
+        self.showGrid = defaults.object(forKey: Keys.showGrid) as? Bool ?? false
+
+        let savedGuide = defaults.string(forKey: Keys.safetyGuideMode) ?? SafetyGuideMode.none.rawValue
+        self.safetyGuideMode = SafetyGuideMode(rawValue: savedGuide) ?? .none
+
+        self.lockPortraitOrientation = defaults.object(forKey: Keys.lockPortraitOrientation) as? Bool ?? true
+        self.allowBluetoothHFPAuto = defaults.object(forKey: Keys.allowBluetoothHFPAuto) as? Bool ?? false
         self.exposureBias = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
 
         let savedWB = defaults.string(forKey: Keys.wbMode) ?? WhiteBalanceModeSetting.auto.rawValue
@@ -262,8 +455,31 @@ final class CameraSettings: ObservableObject {
         self.lineSpacing = defaults.object(forKey: Keys.lineSpacing) as? Double ?? 10.0
         self.overlayOpacity = defaults.object(forKey: Keys.overlayOpacity) as? Double ?? 0.52
         self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 240.0
+        let savedWidth = defaults.object(forKey: Keys.prompterWidthRatio) as? Double ?? 0.84
+        self.prompterWidthRatio = min(max(savedWidth, 0.55), 1.0)
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
         self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false
+    }
+
+    func snapshot() -> CameraSettingsSnapshot {
+        CameraSettingsSnapshot(
+            selectedLens: selectedLens,
+            frameRate: frameRate,
+            bitratePreset: bitratePreset,
+            rearStabilization: rearStabilization,
+            antiFlicker50Hz: antiFlicker50Hz,
+            lockISO: lockISO,
+            lockExposureAndWBDuringRecording: lockExposureAndWBDuringRecording,
+            externalMicNoSignalAlert: externalMicNoSignalAlert,
+            frontVideoStabilization: frontVideoStabilization,
+            lockPortraitOrientation: lockPortraitOrientation,
+            allowBluetoothHFPAuto: allowBluetoothHFPAuto,
+            exposureBias: exposureBias,
+            wbMode: wbMode,
+            wbKelvin: wbKelvin,
+            wbTint: wbTint,
+            mirrorRecordedVideo: mirrorRecordedVideo
+        )
     }
 
     func adjustSpeed(by delta: Double) {
