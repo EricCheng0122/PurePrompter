@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.0.1",
+          "buildVersion": "30",
+          "date": "2026-12-17T20:17:25+08:00",
+          "localizedDescription": "v2.0.1 紧急真机修复：1. 根治 4K60 按录制瞬闪（移除非可用 .h264 编解码查询引发的 ObjC 异常）；2. 修复 1080P60 无法录制（4 档真首帧 append 验证兜底、剥离音频 VBR 冲突字段、消除 35ms debounce 格式漏切）；3. 提词文字拉回紧贴前置摄像头正下方（上移 ~123pt）；4. 彻底移除局域网传稿功能；5. 彻底移除电量标志，剩余可录时间移至画面右下角。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.0.1/PurePrompter.ipa",
+          "size": 1131900,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.0.0",
           "buildVersion": "28",
           "date": "2026-12-17T19:40:00+08:00",
