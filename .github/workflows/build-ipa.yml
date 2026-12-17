@@ -3,14 +3,29 @@ name: Build PurePrompter iOS IPA
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
     paths-ignore:
       - 'docs/**'
       - 'README.md'
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: '可选：发布版本号（如 v2.0.0）；留空则仅编译校验不发 Release'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: '可选：GitHub Release 与 SideStore apps.json 更新说明'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build-ipa:
@@ -18,6 +33,54 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          RELEASE_TAG=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            case "$INPUT_VERSION" in
+              v*) RELEASE_TAG="$INPUT_VERSION" ;;
+              *)  RELEASE_TAG="v$INPUT_VERSION" ;;
+            esac
+          fi
+
+          APP_VERSION=""
+          if [ -n "$RELEASE_TAG" ]; then
+            APP_VERSION="${RELEASE_TAG#v}"
+          fi
+
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_NOTES" ]; then
+            NOTES="$INPUT_NOTES"
+          elif [ -n "$RELEASE_TAG" ]; then
+            TAG_MSG="$(git tag -l --format='%(contents)' "$RELEASE_TAG" 2>/dev/null || true)"
+            if [ -n "$TAG_MSG" ]; then
+              NOTES="$TAG_MSG"
+            else
+              NOTES="$(git log -1 --pretty=%B)"
+            fi
+          else
+            NOTES=""
+          fi
+
+          {
+            echo "release_notes<<EOF_RELEASE_NOTES"
+            printf '%s\n' "$NOTES"
+            echo "EOF_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved RELEASE_TAG='$RELEASE_TAG' APP_VERSION='$APP_VERSION' BUILD='${{ github.run_number }}'"
 
       - name: Check Xcode environment
         run: |
@@ -31,7 +94,14 @@ jobs:
         run: xcodegen generate
 
       - name: Build unsigned Release .app for iOS (arm64)
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
+          EXTRA_ARGS=()
+          if [ -n "$APP_VERSION" ]; then
+            EXTRA_ARGS+=("MARKETING_VERSION=$APP_VERSION")
+          fi
           xcodebuild \
             -project PurePrompter.xcodeproj \
             -scheme PurePrompter \
@@ -43,16 +113,22 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            "${EXTRA_ARGS[@]}" \
             build
 
       - name: Package PurePrompter.ipa (for SideStore / Sideloadly)
+        id: package
         run: |
           mkdir -p build/ipa/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/PurePrompter.app build/ipa/Payload/
           cd build/ipa
           zip -r -y ../PurePrompter.ipa Payload
-          ls -lh ../PurePrompter.ipa
+          cd ../..
+          IPA_SIZE="$(stat -f%z build/PurePrompter.ipa)"
+          echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
+          ls -lh build/PurePrompter.ipa
+          echo "Exact IPA size: $IPA_SIZE bytes"
 
       - name: Upload PurePrompter.ipa Artifact
         uses: actions/upload-artifact@v4
@@ -60,3 +136,81 @@ jobs:
           name: PurePrompter-iOS-IPA
           path: build/PurePrompter.ipa
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.release_notes }}
+        run: |
+          TITLE="PurePrompter ${RELEASE_TAG} (Build ${BUILD_NUMBER})"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" build/PurePrompter.ipa --clobber
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
+          else
+            gh release create "$RELEASE_TAG" build/PurePrompter.ipa \
+              --title "$TITLE" \
+              --notes "$RELEASE_NOTES"
+          fi
+
+      - name: Update SideStore docs/apps.json and push to main
+        if: steps.meta.outputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          IPA_SIZE: ${{ steps.package.outputs.ipa_size }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.release_notes }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+
+          python3 - <<'PYEOF'
+          import datetime
+          import json
+          import os
+
+          path = "docs/apps.json"
+          with open(path, "r", encoding="utf-8") as fp:
+              feed = json.load(fp)
+
+          release_tag = os.environ["RELEASE_TAG"]
+          app_version = os.environ["APP_VERSION"]
+          build_number = os.environ["BUILD_NUMBER"]
+          ipa_size = int(os.environ["IPA_SIZE"])
+          release_notes = os.environ.get("RELEASE_NOTES", "").strip() or f"PurePrompter {release_tag}"
+          repo_full = os.environ["REPO_FULL"]
+
+          tz_cn = datetime.timezone(datetime.timedelta(hours=8))
+          now_iso = datetime.datetime.now(tz_cn).replace(microsecond=0).isoformat()
+
+          entry = {
+              "version": app_version,
+              "buildVersion": str(build_number),
+              "date": now_iso,
+              "localizedDescription": release_notes,
+              "downloadURL": f"https://github.com/{repo_full}/releases/download/{release_tag}/PurePrompter.ipa",
+              "size": ipa_size,
+              "minOSVersion": "17.0",
+          }
+
+          app = feed["apps"][0]
+          versions = [v for v in app.get("versions", []) if v.get("version") != app_version]
+          versions.insert(0, entry)
+          app["versions"] = versions[:10]
+
+          with open(path, "w", encoding="utf-8") as fp:
+              json.dump(feed, fp, ensure_ascii=False, indent=2)
+              fp.write("\n")
+          PYEOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/apps.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): update SideStore apps.json for ${RELEASE_TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
