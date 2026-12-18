@@ -767,7 +767,20 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Playback Mode (Cools Camera & Forces Built-in Speaker over DJI Mic USB-C!)
+    // MARK: - Playback Mode (Cools Camera, Preserves Optical Snapshot & Forces Built-in Speaker over DJI Mic USB-C!)
+    private struct PrePlaybackOpticalState {
+        let deviceUniqueID: String
+        let iso: Float
+        let exposureDuration: CMTime
+        let exposureMode: AVCaptureDevice.ExposureMode
+        let exposurePointOfInterest: CGPoint?
+        let focusPointOfInterest: CGPoint?
+        let wbGains: AVCaptureDevice.WhiteBalanceGains?
+        let zoomFactor: CGFloat
+        let wasUserAEAFLocked: Bool
+    }
+    private var prePlaybackOpticalState: PrePlaybackOpticalState?
+
     func enterPlaybackMode() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -775,6 +788,27 @@ final class CameraManager: NSObject, ObservableObject {
             self.isInPlaybackModeOnSessionQueue = true
             self.stopAutoISOLoop()
             self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
+
+            // Snapshot converged hardware optical state BEFORE stopping the sensor so returning from review
+            // restores the exact same brightness, metering point, zoom, WB & AE/AF lock (zero dark shift!).
+            if let device = self.videoDevice {
+                let capturedGains: AVCaptureDevice.WhiteBalanceGains? = device.isWhiteBalanceModeSupported(.locked)
+                    ? self.clampedGains(device.deviceWhiteBalanceGains, maxGain: device.maxWhiteBalanceGain)
+                    : nil
+                self.prePlaybackOpticalState = PrePlaybackOpticalState(
+                    deviceUniqueID: device.uniqueID,
+                    iso: device.iso,
+                    exposureDuration: device.exposureDuration,
+                    exposureMode: device.exposureMode,
+                    exposurePointOfInterest: device.isExposurePointOfInterestSupported ? device.exposurePointOfInterest : nil,
+                    focusPointOfInterest: device.isFocusPointOfInterestSupported ? device.focusPointOfInterest : nil,
+                    wbGains: capturedGains,
+                    zoomFactor: device.videoZoomFactor,
+                    wasUserAEAFLocked: self.isUserAEAFLockedOnSessionQueue
+                )
+            } else {
+                self.prePlaybackOpticalState = nil
+            }
 
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -828,9 +862,19 @@ final class CameraManager: NSObject, ObservableObject {
             if running {
                 self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
                 let latest = self.currentSnapshot()
-                if !self.isUserAEAFLockedOnSessionQueue {
-                    self.applyWhiteBalance(snapshot: latest)
-                    self.applyExposure(snapshot: latest)
+                let saved = self.prePlaybackOpticalState
+                self.prePlaybackOpticalState = nil
+
+                if let device = self.videoDevice, let saved, saved.deviceUniqueID == device.uniqueID {
+                    self.restorePrePlaybackOpticalState(saved, on: device, snapshot: latest)
+                } else if !self.isUserAEAFLockedOnSessionQueue {
+                    // No saved snapshot: wait briefly for ISP warm-up before reading exposureDuration
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        guard let self, self.session.isRunning, !self.isRecordingOnSessionQueue, !self.isInPlaybackModeOnSessionQueue else { return }
+                        let snap = self.currentSnapshot()
+                        self.applyWhiteBalance(snapshot: snap)
+                        self.applyExposure(snapshot: snap)
+                    }
                 }
             }
 
@@ -841,6 +885,84 @@ final class CameraManager: NSObject, ObservableObject {
                     self.refreshAudioRouteInfo()
                 }
             }
+        }
+    }
+
+    private func restorePrePlaybackOpticalState(
+        _ saved: PrePlaybackOpticalState,
+        on device: AVCaptureDevice,
+        snapshot: CameraSettingsSnapshot
+    ) {
+        let minISO = device.activeFormat.minISO
+        let maxISO = device.activeFormat.maxISO
+        let restoredISO = min(max(saved.iso, minISO), maxISO)
+
+        // 1. Restore exact zoom + focus/exposure points of interest first (stopRunning resets POI to 0.5, 0.5!)
+        do {
+            try device.lockForConfiguration()
+            let clampedZoom = min(max(saved.zoomFactor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+            device.videoZoomFactor = clampedZoom
+            if let fPOI = saved.focusPointOfInterest, device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = fPOI
+            }
+            if let ePOI = saved.exposurePointOfInterest, device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = ePOI
+            }
+            // Prime auto WB from saved gains to prevent cold-boot color shift before handing back to continuousAutoWhiteBalance
+            if snapshot.wbMode == .auto, let gains = saved.wbGains, device.isWhiteBalanceModeSupported(.locked) {
+                device.setWhiteBalanceModeLocked(with: clampedGains(gains, maxGain: device.maxWhiteBalanceGain), completionHandler: nil)
+            }
+            device.unlockForConfiguration()
+            stateLock.lock()
+            cachedCurrentZoom = clampedZoom
+            stateLock.unlock()
+        } catch {}
+
+        // 2. Restore White Balance according to user settings (manual/locked re-locks exact Kelvin; auto resumes smoothly)
+        applyWhiteBalance(snapshot: snapshot)
+
+        // 3. Restore Exposure & AE/AF Lock with exact pre-playback ISO/shutter (NEVER multiply by cold-boot exposureDuration!)
+        if saved.wasUserAEAFLocked && isUserAEAFLockedOnSessionQueue {
+            stopAutoISOLoop()
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                } else if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                }
+                if device.isExposureModeSupported(.custom) {
+                    let targetDuration: CMTime
+                    if snapshot.antiFlicker50Hz {
+                        targetDuration = clampedDuration(CMTime(value: 1, timescale: snapshot.frameRate.antiFlickerShutterDenominator), device: device)
+                    } else {
+                        targetDuration = clampedDuration(saved.exposureDuration, device: device)
+                    }
+                    device.setExposureModeCustom(duration: targetDuration, iso: restoredISO, completionHandler: nil)
+                } else if device.isExposureModeSupported(.locked) {
+                    device.exposureMode = .locked
+                }
+                device.unlockForConfiguration()
+            } catch {}
+
+            let lockedISOInt = Int(restoredISO)
+            DispatchQueue.main.async {
+                self.recordingStatus.isAEAFLocked = true
+                if snapshot.antiFlicker50Hz {
+                    self.activeShutterLabel = "1/\(snapshot.frameRate.antiFlickerShutterDenominator)s"
+                    self.activeISOLabel = "ISO \(lockedISOInt) 锁"
+                } else {
+                    self.activeISOLabel = "AE/AF锁"
+                }
+            }
+            return
+        }
+
+        if snapshot.antiFlicker50Hz {
+            // Directly restore exact pre-playback ISO (bypass cold-boot duration scaling!) and give ISP 0.25s grace before Auto-ISO ticks
+            applyExposure(snapshot: snapshot, preferredInitialISO: restoredISO, autoISOStartDelay: 0.28)
+        } else {
+            applyExposure(snapshot: snapshot)
         }
     }
 
@@ -2455,7 +2577,11 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - Exposure & Anti-Breathing 50Hz Shutter Priority (Proportional ISO Scaling)
-    private func applyExposure(snapshot: CameraSettingsSnapshot) {
+    private func applyExposure(
+        snapshot: CameraSettingsSnapshot,
+        preferredInitialISO: Float? = nil,
+        autoISOStartDelay: TimeInterval = 0.12
+    ) {
         guard let device = videoDevice else { return }
         filteredErrorEV = 0.0
         isActivelyAdjustingISO = false
@@ -2466,16 +2592,21 @@ final class CameraManager: NSObject, ObservableObject {
             let minISO = device.activeFormat.minISO
             let maxISO = device.activeFormat.maxISO
 
-            // Proportionally scale initial ISO by (oldDuration / newDuration) so switching from 1/500s -> 1/100s
-            // NEVER produces a +2.3 EV bright flash!
-            let oldDurSec = device.exposureDuration.seconds
-            let newDurSec = targetDuration.seconds
-            let currentISO = device.iso > 0 ? device.iso : min(max(200, minISO), maxISO)
             let scaledISO: Float
-            if oldDurSec.isFinite && oldDurSec > 0 && newDurSec.isFinite && newDurSec > 0 {
-                scaledISO = currentISO * Float(oldDurSec / newDurSec)
+            if let preferred = preferredInitialISO, preferred.isFinite && preferred > 0 {
+                // Direct 1:1 restore (e.g. returning from playback) — never use cold-boot exposureDuration!
+                scaledISO = preferred
             } else {
-                scaledISO = currentISO
+                // Proportionally scale initial ISO by (oldDuration / newDuration) so switching from 1/500s -> 1/100s
+                // NEVER produces a +2.3 EV bright flash!
+                let oldDurSec = device.exposureDuration.seconds
+                let newDurSec = targetDuration.seconds
+                let currentISO = device.iso > 0 ? device.iso : min(max(200, minISO), maxISO)
+                if oldDurSec.isFinite && oldDurSec > 0 && newDurSec.isFinite && newDurSec > 0 {
+                    scaledISO = currentISO * Float(oldDurSec / newDurSec)
+                } else {
+                    scaledISO = currentISO
+                }
             }
             let safeISO = min(max(scaledISO, minISO), maxISO)
 
@@ -2497,7 +2628,7 @@ final class CameraManager: NSObject, ObservableObject {
             if snapshot.lockISO {
                 stopAutoISOLoop()
             } else {
-                startAutoISOLoop(shutterDenominator: denom)
+                startAutoISOLoop(shutterDenominator: denom, initialDelay: autoISOStartDelay)
             }
         } else {
             stopAutoISOLoop()
@@ -2529,10 +2660,10 @@ final class CameraManager: NSObject, ObservableObject {
         return desired
     }
 
-    private func startAutoISOLoop(shutterDenominator: Int32) {
+    private func startAutoISOLoop(shutterDenominator: Int32, initialDelay: TimeInterval = 0.12) {
         stopAutoISOLoop()
         let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
-        timer.schedule(deadline: .now() + 0.12, repeating: 0.12)
+        timer.schedule(deadline: .now() + max(0.05, initialDelay), repeating: 0.12)
         timer.setEventHandler { [weak self] in
             guard let self, let device = self.videoDevice else { return }
             let snap = self.currentSnapshot()
@@ -2568,11 +2699,17 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            let stepEV = min(max(-self.filteredErrorEV * 0.18, -0.06), 0.06)
+            // Adaptive step: converges promptly on large brightness jumps while remaining silky smooth near target
+            let absError = abs(self.filteredErrorEV)
+            let maxStepEV: Float = absError > 0.6 ? 0.18 : 0.07
+            let gainScale: Float = absError > 0.6 ? 0.30 : 0.20
+            let stepEV = min(max(-self.filteredErrorEV * gainScale, -maxStepEV), maxStepEV)
             let factor = pow(2.0, stepEV)
             let nextISO = min(max(currentISO * factor, minISO), maxISO)
 
-            guard abs(nextISO - currentISO) >= 2.0 else { return }
+            // Relative threshold (1% or >= 0.5 ISO) fixes permanent deadlock when currentISO < 47 (iPhone 17 Pro Max minISO ~23-45)!
+            let minDeltaISO = max(0.5, currentISO * 0.01)
+            guard abs(nextISO - currentISO) >= minDeltaISO else { return }
 
             let targetDuration = self.clampedDuration(CMTime(value: 1, timescale: shutterDenominator), device: device)
             do {

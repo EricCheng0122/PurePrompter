@@ -122,11 +122,13 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
+        tap.delegate = self
         addGestureRecognizer(tap)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = 0.45
         longPress.allowableMovement = 14
+        longPress.delegate = self
         addGestureRecognizer(longPress)
 
         tap.require(toFail: longPress)
@@ -162,10 +164,19 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         isAEAFLockedState = locked
     }
 
+    // MARK: - Focus Safe-Zone Guard (Prevents Accidental Focus Taps Near Record Dock & Top Bar!)
+    private func isPointInFocusAllowedZone(_ point: CGPoint) -> Bool {
+        let topExclusion = safeAreaInsets.top + 48.0
+        // Generous bottom exclusion covering the record button, surrounding thumb gaps, lens bar & review pill
+        let bottomExclusion = safeAreaInsets.bottom + (isRecording ? 136.0 : 184.0)
+        return point.y > topExclusion && point.y < (bounds.height - bottomExclusion)
+    }
+
     // MARK: - Gesture Handlers
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended else { return }
         let pointInView = gesture.location(in: self)
+        guard isPointInFocusAllowedZone(pointInView) else { return }
         let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: pointInView)
 
         let accepted = onTapToFocus?(devicePoint) ?? false
@@ -181,6 +192,7 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began else { return }
         let pointInView = gesture.location(in: self)
+        guard isPointInFocusAllowedZone(pointInView) else { return }
         let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: pointInView)
 
         let locked = onLongPressToLock?(devicePoint) ?? false
@@ -242,6 +254,10 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - UIGestureRecognizerDelegate
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UITapGestureRecognizer || gestureRecognizer is UILongPressGestureRecognizer {
+            let point = gestureRecognizer.location(in: self)
+            return isPointInFocusAllowedZone(point)
+        }
         if let pan = gestureRecognizer as? UIPanGestureRecognizer {
             guard activeFocusContainer != nil else { return false }
             let vel = pan.velocity(in: self)

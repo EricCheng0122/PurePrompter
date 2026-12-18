@@ -901,7 +901,7 @@ struct MainCameraView: View {
 
             Spacer()
 
-            // Center Big Record / Stop Button (Zero countdown — instant response!)
+            // Center Big Record / Stop Button (Zero countdown — instant response + generous 92x92 hit area!)
             Button {
                 handleRecordButtonTap()
             } label: {
@@ -921,6 +921,8 @@ struct MainCameraView: View {
                             .frame(width: 64, height: 64)
                     }
                 }
+                .frame(width: 92, height: 92)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(cameraManager.isStartingRecording)
