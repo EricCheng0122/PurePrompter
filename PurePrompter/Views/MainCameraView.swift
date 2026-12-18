@@ -23,6 +23,7 @@ struct MainCameraView: View {
     @StateObject private var hardwareSync = CameraHardwareSyncCoordinator()
 
     @State private var prompterTotalHeight: CGFloat = 260
+    @State private var isPrompterHiddenForFraming: Bool = false
     @State private var showScriptsSheet = false
     @State private var showSettingsPanel = false
     @State private var settingsPanelTab: ProPanelTab = .whiteBalance
@@ -43,9 +44,19 @@ struct MainCameraView: View {
     @State private var showExternalMicNoSignalAlert: Bool = false
     @State private var externalMicNoSignalName: String = "外接麦克风"
 
-    /// Strictly honors user habit: teleprompter is front-camera only (never shown on rear lenses).
+    /// Strictly honors user habit: teleprompter is front-camera only (never shown on rear lenses),
+    /// and can be 1-tap hidden while inspecting actor framing.
     private var isPrompterVisible: Bool {
-        settings.selectedLens.isFront && (!showSettingsPanel || settingsPanelTab == .prompter)
+        settings.selectedLens.isFront
+            && !isPrompterHiddenForFraming
+            && (!showSettingsPanel || settingsPanelTab == .prompter)
+    }
+
+    /// Shows a tiny corner restore pill when the user hid the prompter to check framing.
+    private var showRestorePrompterPill: Bool {
+        settings.selectedLens.isFront
+            && isPrompterHiddenForFraming
+            && (!showSettingsPanel || settingsPanelTab == .prompter)
     }
 
     private var isRecordEngaged: Bool {
@@ -120,8 +131,12 @@ struct MainCameraView: View {
                     }
 
                     // Middle Preview & Teleprompter Area
-                    // Keeps TeleprompterOverlayView mounted across lens switches so scroll position is never lost.
-                    ZStack(alignment: .top) {
+                    // Keeps TeleprompterOverlayView mounted across lens switches & framing-hide so scroll position is never lost.
+                    let maxPrompterOffsetY = max(
+                        0,
+                        screenH - safeTop - safeBottom - 36 - CGFloat(settings.prompterHeight) - 180
+                    )
+                    ZStack(alignment: .topLeading) {
                         TeleprompterOverlayView(
                             script: scriptStore.activeScript,
                             scriptOrderBadge: currentScriptOrderBadge,
@@ -130,6 +145,7 @@ struct MainCameraView: View {
                             runtimeState: prompterRuntime,
                             voiceFollowEngine: voiceFollowEngine,
                             isRecording: isRecordEngaged,
+                            maxVerticalOffset: maxPrompterOffsetY,
                             onOpenScriptList: { showScriptsSheet = true },
                             onPreviousScript: {
                                 if let prev = scriptStore.selectPreviousScript() {
@@ -144,11 +160,18 @@ struct MainCameraView: View {
                             onToggleVoiceFollow: {
                                 let nextEnabled = !voiceFollowEngine.state.isEnabled
                                 if nextEnabled {
+                                    settings.staticPrompterOnRecord = false
                                     prompterRuntime.isAutoScrolling = false
                                     prompterRuntime.isPausedByUser = false
                                     voiceFollowEngine.setPaused(false)
                                 }
                                 voiceFollowEngine.setEnabled(nextEnabled, script: scriptStore.activeScript)
+                            },
+                            onHidePrompter: {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isPrompterHiddenForFraming = true
+                                    prompterRuntime.pauseAll()
+                                }
                             },
                             onTotalHeightChange: { height in
                                 if abs(prompterTotalHeight - height) > 1.0 {
@@ -160,9 +183,35 @@ struct MainCameraView: View {
                         .opacity(isPrompterVisible ? 1 : 0)
                         .allowsHitTesting(isPrompterVisible)
                         .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
+
+                        // Tiny corner restore pill when prompter is hidden for framing check (never blocks actor face!)
+                        if showRestorePrompterPill {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isPrompterHiddenForFraming = false
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "eye.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(.yellow)
+                                    Text("显示提词")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.white)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(Color.black.opacity(isRecordEngaged ? 0.45 : 0.62))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color.yellow.opacity(0.55), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 8)
+                            .padding(.leading, 12)
+                            .transition(.opacity)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .allowsHitTesting(isPrompterVisible)
 
                     // Interactive Camera Startup & Diagnostics Card (auto-hides once preview is live)
                     if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
@@ -226,8 +275,8 @@ struct MainCameraView: View {
                         )
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else {
-                        // Standby Quick Review Pill (no dangerous thumb-zone red delete button!)
-                        if !isRecordEngaged, let clip = photoManager.lastClip {
+                        // Standby Quick Review Pill (auto-hides during framing inspection when prompter is hidden!)
+                        if !isRecordEngaged && !isPrompterHiddenForFraming, let clip = photoManager.lastClip {
                             lastClipReviewPill(clip: clip)
                                 .padding(.horizontal, 14)
                                 .padding(.bottom, 10)
@@ -412,8 +461,14 @@ struct MainCameraView: View {
     // MARK: - Dynamic Spirit Level Avoidance
     private func computedLevelHUDOffsetY(screenHeight: CGFloat, safeTop: CGFloat, safeBottom: CGFloat) -> CGFloat {
         guard isPrompterVisible else { return 0 }
-        let topBarEstimate: CGFloat = isRecordEngaged ? 34 : 29
-        let topOccupiedEnd = safeTop + topBarEstimate + prompterTotalHeight + 10
+        let userOffsetY = CGFloat(settings.prompterOffsetY)
+        // If user dragged the prompter into the lower half, move the spirit level cleanly into the clear upper area
+        if userOffsetY > 140 {
+            let clearTopCenter = safeTop + 38 + (userOffsetY * 0.5)
+            return min(max(clearTopCenter - (screenHeight * 0.5), -screenHeight * 0.28), -36)
+        }
+        let topBarEstimate: CGFloat = 36
+        let topOccupiedEnd = safeTop + topBarEstimate + userOffsetY + prompterTotalHeight + 10
         let bottomReserved: CGFloat = safeBottom + (isRecordEngaged ? 138 : (photoManager.lastClip != nil ? 234 : 180))
         let freeBottom = max(topOccupiedEnd + 64, screenHeight - bottomReserved)
         let targetCenterY = (topOccupiedEnd + freeBottom) * 0.5

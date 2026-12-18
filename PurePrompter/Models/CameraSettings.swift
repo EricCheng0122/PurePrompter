@@ -387,6 +387,17 @@ final class CameraSettings: ObservableObject {
     @Published var staticPrompterOnRecord: Bool {
         didSet { defaults.set(staticPrompterOnRecord, forKey: Keys.staticPrompterOnRecord) }
     }
+    /// Vertical offset (points from default v1.5.2 top position) so user can drag prompter out of actor framing zone
+    @Published var prompterOffsetY: Double {
+        didSet {
+            let clamped = max(0.0, prompterOffsetY)
+            if clamped != prompterOffsetY {
+                prompterOffsetY = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.prompterOffsetY)
+        }
+    }
 
     private enum Keys {
         static let selectedLens = "pp_selectedLens"
@@ -417,6 +428,7 @@ final class CameraSettings: ObservableObject {
         static let highlightHook = "pp_highlightHook"
         static let autoResetOnNewTake = "pp_autoResetOnNewTake_v2"
         static let staticPrompterOnRecord = "pp_staticPrompterOnRecord"
+        static let prompterOffsetY = "pp_prompterOffsetY"
     }
 
     init() {
@@ -464,6 +476,7 @@ final class CameraSettings: ObservableObject {
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
         self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false
         self.staticPrompterOnRecord = defaults.object(forKey: Keys.staticPrompterOnRecord) as? Bool ?? false
+        self.prompterOffsetY = max(0.0, defaults.object(forKey: Keys.prompterOffsetY) as? Double ?? 0.0)
     }
 
     func snapshot() -> CameraSettingsSnapshot {

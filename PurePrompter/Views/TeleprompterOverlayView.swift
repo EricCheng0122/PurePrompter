@@ -421,14 +421,18 @@ struct TeleprompterOverlayView: View {
     @ObservedObject var voiceFollowEngine: VoiceFollowEngine
     @ObservedObject private var voiceState: VoiceFollowState
     let isRecording: Bool
+    let maxVerticalOffset: CGFloat
     let onOpenScriptList: () -> Void
     let onPreviousScript: () -> Void
     let onNextScript: () -> Void
     let onToggleVoiceFollow: () -> Void
+    let onHidePrompter: () -> Void
     let onTotalHeightChange: ((CGFloat) -> Void)?
 
     @State private var dragStartHeight: Double? = nil
     @State private var liveDragHeight: Double? = nil
+    @State private var dragStartOffsetY: Double? = nil
+    @State private var liveDragOffsetY: Double? = nil
     @State private var containerWidth: CGFloat = UIScreen.main.bounds.width
     @State private var lastReportedTotalHeight: CGFloat = 0
 
@@ -440,10 +444,12 @@ struct TeleprompterOverlayView: View {
         runtimeState: PrompterRuntimeState,
         voiceFollowEngine: VoiceFollowEngine,
         isRecording: Bool,
+        maxVerticalOffset: CGFloat = 320,
         onOpenScriptList: @escaping () -> Void,
         onPreviousScript: @escaping () -> Void,
         onNextScript: @escaping () -> Void,
         onToggleVoiceFollow: @escaping () -> Void,
+        onHidePrompter: @escaping () -> Void,
         onTotalHeightChange: ((CGFloat) -> Void)? = nil
     ) {
         self.script = script
@@ -454,15 +460,22 @@ struct TeleprompterOverlayView: View {
         self.voiceFollowEngine = voiceFollowEngine
         self._voiceState = ObservedObject(wrappedValue: voiceFollowEngine.state)
         self.isRecording = isRecording
+        self.maxVerticalOffset = maxVerticalOffset
         self.onOpenScriptList = onOpenScriptList
         self.onPreviousScript = onPreviousScript
         self.onNextScript = onNextScript
         self.onToggleVoiceFollow = onToggleVoiceFollow
+        self.onHidePrompter = onHidePrompter
         self.onTotalHeightChange = onTotalHeightChange
     }
 
     private var activePrompterHeight: CGFloat {
         CGFloat(liveDragHeight ?? settings.prompterHeight)
+    }
+
+    private var activeOffsetY: CGFloat {
+        let raw = CGFloat(liveDragOffsetY ?? settings.prompterOffsetY)
+        return min(max(raw, 0), max(0, maxVerticalOffset))
     }
 
     /// Full width matching v1.5.2 (zero narrow-column shrinking so maximum characters fit on each line).
@@ -548,7 +561,7 @@ struct TeleprompterOverlayView: View {
                     .allowsHitTesting(false)
             }
 
-            // 3. Standby Resize Handle + Shoot-Queue Switcher + Precision Controls (auto-hidden in Recording Pure Mode!)
+            // 3. Standby Move/Resize/Hide Bar + Shoot-Queue Switcher + Precision Controls (auto-hidden in Recording Pure Mode!)
             if !isRecording {
                 standbyControlsSection
                     .transition(.opacity)
@@ -566,6 +579,7 @@ struct TeleprompterOverlayView: View {
                     }
             }
         )
+        .padding(.top, activeOffsetY)
         .animation(.easeInOut(duration: 0.18), value: isRecording)
     }
 
@@ -642,34 +656,121 @@ struct TeleprompterOverlayView: View {
 
     private var standbyControlsSection: some View {
         VStack(spacing: 7) {
-            // Wide easy-to-grab resize strip (persists to UserDefaults ONLY on drag end!)
-            HStack {
-                Spacer()
-                Capsule()
-                    .fill(Color.white.opacity(liveDragHeight != nil ? 0.9 : 0.55))
-                    .frame(width: 48, height: 5)
-                Spacer()
-            }
-            .frame(width: activeWindowWidth, height: 18)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { value in
-                        if dragStartHeight == nil {
-                            dragStartHeight = settings.prompterHeight
+            // Move / Resize / Hide Handle Strip (left: drag to move entire prompter+controls; center: drag to resize height; right: 1-tap hide for framing)
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    // Drag handle to move the entire prompter & prompt controls vertically
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "arrow.up.and.down")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text(liveDragOffsetY != nil ? "拖动中" : "移动")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(liveDragOffsetY != nil ? .black : .white.opacity(0.92))
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(liveDragOffsetY != nil ? Color.yellow : Color.black.opacity(0.58))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            liveDragOffsetY != nil ? Color.yellow : Color.white.opacity(0.2),
+                            lineWidth: 1
+                        )
+                    )
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                            .onChanged { value in
+                                if dragStartOffsetY == nil {
+                                    dragStartOffsetY = Double(activeOffsetY)
+                                }
+                                let base = dragStartOffsetY ?? Double(activeOffsetY)
+                                let upper = Double(max(0, maxVerticalOffset))
+                                liveDragOffsetY = min(max(base + Double(value.translation.height), 0), upper)
+                            }
+                            .onEnded { value in
+                                let base = dragStartOffsetY ?? Double(activeOffsetY)
+                                let upper = Double(max(0, maxVerticalOffset))
+                                let finalY = min(max(base + Double(value.translation.height), 0), upper)
+                                settings.prompterOffsetY = finalY
+                                dragStartOffsetY = nil
+                                liveDragOffsetY = nil
+                            }
+                    )
+
+                    if activeOffsetY > 2.0 {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                settings.prompterOffsetY = 0
+                                liveDragOffsetY = nil
+                            }
+                        } label: {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "arrow.uturn.up")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("归位")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundColor(.yellow)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(Color.black.opacity(0.58))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.yellow.opacity(0.5), lineWidth: 1))
                         }
-                        let base = dragStartHeight ?? settings.prompterHeight
-                        let next = min(max(base + Double(value.translation.height), 130), 420)
-                        liveDragHeight = next
+                        .buttonStyle(.plain)
                     }
-                    .onEnded { value in
-                        let base = dragStartHeight ?? settings.prompterHeight
-                        let finalHeight = min(max(base + Double(value.translation.height), 130), 420)
-                        settings.prompterHeight = finalHeight
-                        dragStartHeight = nil
-                        liveDragHeight = nil
+                }
+
+                Spacer(minLength: 4)
+
+                // Center resize strip (drag vertically to adjust prompter box height)
+                VStack(spacing: 0) {
+                    Capsule()
+                        .fill(Color.white.opacity(liveDragHeight != nil ? 0.95 : 0.6))
+                        .frame(width: 48, height: 5)
+                }
+                .frame(width: 72, height: 28)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                        .onChanged { value in
+                            if dragStartHeight == nil {
+                                dragStartHeight = settings.prompterHeight
+                            }
+                            let base = dragStartHeight ?? settings.prompterHeight
+                            let next = min(max(base + Double(value.translation.height), 130), 420)
+                            liveDragHeight = next
+                        }
+                        .onEnded { value in
+                            let base = dragStartHeight ?? settings.prompterHeight
+                            let finalHeight = min(max(base + Double(value.translation.height), 130), 420)
+                            settings.prompterHeight = finalHeight
+                            dragStartHeight = nil
+                            liveDragHeight = nil
+                        }
+                )
+
+                Spacer(minLength: 4)
+
+                // Right 1-tap Hide button (clears entire prompter & prompt controls to inspect actor framing)
+                Button(action: onHidePrompter) {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("隐藏")
+                            .font(.system(size: 11, weight: .semibold))
                     }
-            )
+                    .foregroundColor(.white.opacity(0.92))
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(Color.black.opacity(0.58))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 5)
 
             // Compact Shoot-Queue Switcher moved BELOW prompt window (standby only, never pushes text away from front camera!)
             standbyShootQueueBar
