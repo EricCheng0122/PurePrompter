@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.0.2",
+          "buildVersion": "31",
+          "date": "2026-12-18T09:16:23+08:00",
+          "localizedDescription": "v2.0.2 晨拍紧急修复：1. 根治提词框默认偏低且一按录制就下移的布局 Bug（修复 SwiftUI ZStack 缺 alignment:.top 导致居中与开录下沉，并锁死顶栏 32pt 高度），完全恢复 v1.5.2 全宽、贴顶位置与单行字数；2. 新增「不滚动」一键开关（及提词设置同步项），短稿拍摄时保持提词完全静止；3. 回看页底部移除「过稿→下一条」，保留清爽两键「删并重拍 / 保留并继续」；4. 提词框下方按钮行移除重复的「换稿」按钮。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.0.2/PurePrompter.ipa",
+          "size": 1132240,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.0.1",
           "buildVersion": "30",
           "date": "2026-12-17T20:17:25+08:00",
