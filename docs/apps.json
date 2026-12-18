@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.0.4",
+          "buildVersion": "33",
+          "date": "2026-12-18T12:09:33+08:00",
+          "localizedDescription": "v2.0.4 曝光与防误触修复：1. 根治回看返回后画面变暗/偏色问题（进回看前完整记录 ISO/快门/白平衡增益/测光点/变焦/AE-AF锁，返回后 1:1 精准复原，不再用冷启动快门把 ISO 算崩）；2. 解除 50Hz 防频闪低 ISO（<47）永久卡死变暗的数学死锁（改为 1% 相对步进阈值与自适应追平）；3. 新增录制键及底部控制区/顶栏对焦防误触禁区（底部 184pt 待机 / 136pt 录制中禁触对焦与长按锁焦），并将录制键触控热区扩大至 92x92。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.0.4/PurePrompter.ipa",
+          "size": 1156418,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.0.3",
           "buildVersion": "32",
           "date": "2026-12-18T10:27:56+08:00",
