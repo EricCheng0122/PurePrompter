@@ -10,13 +10,11 @@ import AVFoundation
 struct LastClipPlayerView: View {
     let clip: RecordedClipInfo
     let scriptTitle: String?
-    let hasNextScript: Bool
     let fetchAsset: () async -> AVAsset?
     let onEnterPlayback: () -> Void
     let onExitPlayback: () -> Void
     /// Returns `true` ONLY when the clip was actually deleted from Photos.
     let onDelete: () async -> Bool
-    let onPassAndNextScript: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
@@ -326,15 +324,15 @@ struct LastClipPlayerView: View {
             .buttonStyle(.plain)
             .disabled(isDeleting)
 
-            // 2. Keep & Shoot Another Take on Current Script
+            // 2. Keep & Continue Shooting
             Button {
                 stopPlaybackAndDismiss()
             } label: {
                 VStack(spacing: 3) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 15, weight: .bold))
-                    Text("保留再拍一条")
-                        .font(.system(size: 12, weight: .bold))
+                    Text("保留并继续")
+                        .font(.system(size: 13, weight: .bold))
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 54)
@@ -347,29 +345,6 @@ struct LastClipPlayerView: View {
                 )
             }
             .buttonStyle(.plain)
-
-            // 3. Pass Script & Advance to Next Script
-            if let onPassAndNextScript {
-                Button {
-                    player?.pause()
-                    isPlaying = false
-                    onPassAndNextScript()
-                    dismiss()
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: hasNextScript ? "arrow.right.circle.fill" : "checkmark.seal.fill")
-                            .font(.system(size: 15, weight: .bold))
-                        Text(hasNextScript ? "过稿→下一条" : "标记过稿")
-                            .font(.system(size: 12, weight: .heavy))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 54)
-                    .background(Color.yellow)
-                    .foregroundColor(.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
         }
     }
 

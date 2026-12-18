@@ -383,6 +383,10 @@ final class CameraSettings: ObservableObject {
     @Published var autoResetOnNewTake: Bool {
         didSet { defaults.set(autoResetOnNewTake, forKey: Keys.autoResetOnNewTake) }
     }
+    /// Keep teleprompter completely stationary during recording (ideal for short scripts that fit on screen)
+    @Published var staticPrompterOnRecord: Bool {
+        didSet { defaults.set(staticPrompterOnRecord, forKey: Keys.staticPrompterOnRecord) }
+    }
 
     private enum Keys {
         static let selectedLens = "pp_selectedLens"
@@ -412,6 +416,7 @@ final class CameraSettings: ObservableObject {
         static let prompterWidthRatio = "pp_prompterWidthRatio"
         static let highlightHook = "pp_highlightHook"
         static let autoResetOnNewTake = "pp_autoResetOnNewTake_v2"
+        static let staticPrompterOnRecord = "pp_staticPrompterOnRecord"
     }
 
     init() {
@@ -455,10 +460,10 @@ final class CameraSettings: ObservableObject {
         self.lineSpacing = defaults.object(forKey: Keys.lineSpacing) as? Double ?? 10.0
         self.overlayOpacity = defaults.object(forKey: Keys.overlayOpacity) as? Double ?? 0.52
         self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 240.0
-        let savedWidth = defaults.object(forKey: Keys.prompterWidthRatio) as? Double ?? 0.84
-        self.prompterWidthRatio = min(max(savedWidth, 0.55), 1.0)
+        self.prompterWidthRatio = 1.0
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
         self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false
+        self.staticPrompterOnRecord = defaults.object(forKey: Keys.staticPrompterOnRecord) as? Bool ?? false
     }
 
     func snapshot() -> CameraSettingsSnapshot {

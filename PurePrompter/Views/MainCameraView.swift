@@ -60,11 +60,6 @@ struct MainCameraView: View {
         return String(format: "#%02d/%d", idx + 1, scriptStore.scripts.count)
     }
 
-    private var hasNextScriptInQueue: Bool {
-        guard let idx = scriptStore.currentIndex(of: scriptStore.activeScript?.id) else { return false }
-        return idx + 1 < scriptStore.scripts.count
-    }
-
     var body: some View {
         GeometryReader { screenProxy in
             let screenH = screenProxy.size.height
@@ -104,9 +99,10 @@ struct MainCameraView: View {
 
                 // 2. Main Interactive Overlay Stack
                 VStack(spacing: 0) {
-                    // Top Status Bar (Ultra-slim single row so teleprompter sits tightly under the Dynamic Island / front camera)
+                    // Top Status Bar (Strict fixed 32pt height matching v1.5.2 — ZERO vertical jump when pressing Record!)
                     topBarContainer
-                        .padding(.top, 1)
+                        .frame(height: 32)
+                        .padding(.top, 4)
                         .padding(.horizontal, 12)
 
                     // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
@@ -160,12 +156,12 @@ struct MainCameraView: View {
                                 }
                             }
                         )
-                        .padding(.top, 3)
+                        .padding(.top, 6)
                         .opacity(isPrompterVisible ? 1 : 0)
                         .allowsHitTesting(isPrompterVisible)
                         .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .allowsHitTesting(isPrompterVisible)
 
                     // Interactive Camera Startup & Diagnostics Card (auto-hides once preview is live)
@@ -359,7 +355,6 @@ struct MainCameraView: View {
                 LastClipPlayerView(
                     clip: clip,
                     scriptTitle: scriptStore.activeScript?.title,
-                    hasNextScript: hasNextScriptInQueue,
                     fetchAsset: { await photoManager.fetchLastClipAVAsset() },
                     onEnterPlayback: {
                         prompterRuntime.pauseAll()
@@ -371,10 +366,7 @@ struct MainCameraView: View {
                         cameraManager.exitPlaybackMode()
                         levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
                     },
-                    onDelete: { await performDeleteLastClip() },
-                    onPassAndNextScript: scriptStore.activeScript != nil ? {
-                        handlePassAndAdvanceScript()
-                    } : nil
+                    onDelete: { await performDeleteLastClip() }
                 )
             }
         }
@@ -1012,26 +1004,21 @@ struct MainCameraView: View {
                 prompterRuntime.triggerResetToTop()
                 voiceFollowEngine.resetToTop()
             }
-            prompterRuntime.isPausedByUser = false
-            if voiceFollowEngine.state.isEnabled {
-                voiceFollowEngine.setPaused(false)
-                prompterRuntime.isAutoScrolling = false
+            if settings.staticPrompterOnRecord {
+                // Short-script static mode: keep teleprompter completely still during recording
+                prompterRuntime.pauseAll()
+                voiceFollowEngine.setPaused(true)
             } else {
-                prompterRuntime.resumeAutoScroll()
+                prompterRuntime.isPausedByUser = false
+                if voiceFollowEngine.state.isEnabled {
+                    voiceFollowEngine.setPaused(false)
+                    prompterRuntime.isAutoScrolling = false
+                } else {
+                    prompterRuntime.resumeAutoScroll()
+                }
             }
         }
         cameraManager.startRecording(settings: settings)
-    }
-
-    private func handlePassAndAdvanceScript() {
-        guard let current = scriptStore.activeScript else { return }
-        scriptStore.setDone(id: current.id, isDone: true)
-        if let next = scriptStore.selectNextScript() {
-            voiceFollowEngine.loadScript(next)
-            showToast("✓ 已过稿，切至下一条：\(next.title)", isError: false)
-        } else {
-            showToast("🎉 当前队列全部口播已过稿！", isError: false)
-        }
     }
 
     private func triggerStandbyHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
@@ -1364,17 +1351,17 @@ private struct RecordingTimerPillView: View {
                 .opacity(dotPulse ? 1.0 : 0.35)
 
             Text(status.formattedDuration)
-                .font(.system(size: 18, weight: .heavy, design: .monospaced))
+                .font(.system(size: 15, weight: .heavy, design: .monospaced))
                 .foregroundColor(.white)
 
             if status.isThermalWarning {
                 Image(systemName: "thermometer.high")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.orange)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5.5)
+        .padding(.horizontal, 11)
+        .frame(height: 30)
         .background(Color.black.opacity(0.72))
         .clipShape(Capsule())
         .overlay(Capsule().stroke(Color.red.opacity(0.75), lineWidth: 1.4))
@@ -1686,8 +1673,8 @@ struct AudioMeterBadgeView: View {
                         .foregroundColor(.white.opacity(0.65))
                 }
             }
-            .padding(.horizontal, isRecording ? 11 : 9)
-            .padding(.vertical, isRecording ? 5.5 : 4.5)
+            .padding(.horizontal, isRecording ? 10 : 9)
+            .frame(height: 30)
             .background(isExternalWarning ? Color.red.opacity(0.9) : Color.black.opacity(isRecording ? 0.72 : 0.58))
             .clipShape(Capsule())
             .overlay(

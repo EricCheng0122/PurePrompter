@@ -524,23 +524,19 @@ struct CameraSettingsSheet: View {
         }
     }
 
-    // MARK: - Tab 4: Teleprompter Layout & Eye-Line Column Width
+    // MARK: - Tab 4: Teleprompter Layout & Behavior
     private var prompterStyleControls: some View {
         VStack(spacing: 10) {
-            // Eye-Line Narrow Column Width (55% ... 100%)
-            VStack(spacing: 4) {
-                HStack {
-                    Text("视线列宽（居中贴近镜头）")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.82))
-                    Spacer()
-                    Text("\(Int((settings.prompterWidthRatio * 100).rounded()))%")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundColor(.yellow)
+            Toggle(isOn: $settings.staticPrompterOnRecord) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("拍摄时提词不滚动（短稿静止）")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("开启后开拍不自动滚动，适合短台词直接一屏念完")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
                 }
-                Slider(value: $settings.prompterWidthRatio, in: 0.55...1.0, step: 0.05)
-                    .tint(.yellow)
             }
+            .tint(.orange)
 
             VStack(spacing: 4) {
                 HStack {

@@ -38,7 +38,8 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         textView.showsVerticalScrollIndicator = true
         textView.indicatorStyle = .white
         textView.alwaysBounceVertical = true
-        textView.textContainerInset = UIEdgeInsets(top: guideTopPadding + 2, left: 14, bottom: 180, right: 14)
+        // Exact v1.5.2 inset so full-width text sits right at the top and never feels cramped
+        textView.textContainerInset = UIEdgeInsets(top: 18, left: 16, bottom: 180, right: 16)
         textView.textContainer.lineFragmentPadding = 0
         textView.delegate = context.coordinator
 
@@ -51,7 +52,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         coordinator.guideTopPadding = guideTopPadding
         coordinator.guideHeight = guideHeight
 
-        let desiredTopInset = guideTopPadding + 2
+        let desiredTopInset: CGFloat = 18
         let desiredBottomInset = max(140, uiView.bounds.height * 0.72)
         let insetsChanged = abs(uiView.textContainerInset.top - desiredTopInset) > 1.0
             || abs(uiView.textContainerInset.bottom - desiredBottomInset) > 10.0
@@ -273,7 +274,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let caretRect = tv.caretRect(for: pos)
             guard caretRect.origin.y.isFinite else { return }
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
-            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 2), 0), maxOffsetY)
+            let desiredY = min(max(caretRect.origin.y - guideTopPadding, 0), maxOffsetY)
             tv.setContentOffset(CGPoint(x: 0, y: desiredY), animated: false)
         }
 
@@ -285,10 +286,8 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let caretRect = tv.caretRect(for: pos)
             guard caretRect.origin.y.isFinite else { return }
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
-            // Exact eye-line alignment: caret Y includes `textContainerInset.top == guideTopPadding + 2`,
-            // so subtracting `(guideTopPadding + 2)` pins the active spoken line directly into the top yellow guide band
-            // right underneath the Dynamic Island / front camera lens.
-            let desiredY = min(max(caretRect.origin.y - (guideTopPadding + 2), 0), maxOffsetY)
+            // Exact v1.5.2 Line-2 safety zone: keeps Line 1 visible above as a full-line "just-read" buffer!
+            let desiredY = min(max(caretRect.origin.y - guideTopPadding, 0), maxOffsetY)
             voiceTargetOffsetY = desiredY
         }
 
@@ -466,36 +465,37 @@ struct TeleprompterOverlayView: View {
         CGFloat(liveDragHeight ?? settings.prompterHeight)
     }
 
+    /// Full width matching v1.5.2 (zero narrow-column shrinking so maximum characters fit on each line).
     private var activeWindowWidth: CGFloat {
-        let ratio = CGFloat(min(max(settings.prompterWidthRatio, 0.55), 1.0))
-        return max(200, (containerWidth - 20) * ratio)
+        max(260, containerWidth - 20)
     }
 
-    /// Tight top-line eye-line guide right under the front camera lens (zero wasted top void).
+    /// Exact v1.5.2 Line-2 reading guide band (keeps Line 1 visible above as a full-line "just-read" buffer).
     private var guideTopPadding: CGFloat {
-        10
+        let approxLineH = CGFloat(settings.fontSize) * 1.28 + CGFloat(settings.lineSpacing)
+        return 14 + approxLineH
     }
 
     private var guideHeight: CGFloat {
-        max(32, CGFloat(settings.fontSize) * 1.32)
+        max(34, CGFloat(settings.fontSize) * 1.38)
     }
 
     var body: some View {
-        VStack(spacing: 4) {
-            // 1. Centered Eye-Line Narrow-Column Prompt Window (pinned tightly right below front camera lens!)
+        VStack(spacing: 0) {
+            // 1. Full-Width Prompt Window (exact v1.5.2 geometry & position right below top status bar)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(Color.black.opacity(settings.overlayOpacity))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .stroke(
-                                isRecording ? Color.white.opacity(0.12) : Color.white.opacity(0.18),
+                                isRecording ? Color.white.opacity(0.12) : Color.white.opacity(0.16),
                                 lineWidth: 1
                             )
                     )
 
-                // Top-line eye-line reading guide band (Line 1 starts squarely INSIDE this band right below the front camera!)
-                HStack(spacing: 5) {
+                // Line-2 reading guide band (exact v1.5.2)
+                HStack(spacing: 6) {
                     Image(systemName: "arrowtriangle.right.fill")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.yellow)
@@ -504,7 +504,7 @@ struct TeleprompterOverlayView: View {
                         .frame(height: guideHeight)
                         .cornerRadius(6)
                 }
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 6)
                 .padding(.top, guideTopPadding)
                 .allowsHitTesting(false)
 
@@ -532,7 +532,8 @@ struct TeleprompterOverlayView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            .frame(width: activeWindowWidth, height: activePrompterHeight)
+            .frame(height: activePrompterHeight)
+            .padding(.horizontal, 10)
 
             // 2. Honest Voice Error/Fallback Pill during recording (only if an actual issue occurs)
             if isRecording, let statusMsg = voiceState.statusMessage, !statusMsg.isEmpty {
@@ -705,9 +706,14 @@ struct TeleprompterOverlayView: View {
                     .clipShape(Capsule())
             }
 
-            // Row 1: Voice Follow + Auto Scroll Toggle + Reset to Top + Change Script
+            // Row 1: Voice Follow + Auto Scroll Toggle + Static (No-Scroll on Record) + Reset to Top (removed duplicate "换稿")
             HStack(spacing: 7) {
-                Button(action: onToggleVoiceFollow) {
+                Button {
+                    if !voiceState.isEnabled {
+                        settings.staticPrompterOnRecord = false
+                    }
+                    onToggleVoiceFollow()
+                } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "waveform")
                             .font(.system(size: 12, weight: .bold))
@@ -715,7 +721,7 @@ struct TeleprompterOverlayView: View {
                             .font(.system(size: 12, weight: .bold))
                     }
                     .foregroundColor(voiceState.isEnabled ? .black : .cyan)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 11)
                     .frame(height: 36)
                     .background(voiceState.isEnabled ? Color.cyan : Color.black.opacity(0.58))
                     .clipShape(Capsule())
@@ -729,6 +735,7 @@ struct TeleprompterOverlayView: View {
                     if runtimeState.isAutoScrolling && !runtimeState.isPausedByUser {
                         runtimeState.pauseAll()
                     } else {
+                        settings.staticPrompterOnRecord = false
                         runtimeState.resumeAutoScroll()
                     }
                 } label: {
@@ -740,11 +747,40 @@ struct TeleprompterOverlayView: View {
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .foregroundColor(isRunningAuto ? .black : .white)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 11)
                     .frame(height: 36)
                     .background(isRunningAuto ? Color.yellow : Color.black.opacity(0.55))
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                }
+
+                Button {
+                    let nextStatic = !settings.staticPrompterOnRecord
+                    settings.staticPrompterOnRecord = nextStatic
+                    if nextStatic {
+                        runtimeState.pauseAll()
+                        if voiceState.isEnabled {
+                            onToggleVoiceFollow()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: settings.staticPrompterOnRecord ? "pin.fill" : "pin")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("不滚动")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(settings.staticPrompterOnRecord ? .black : .white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .background(settings.staticPrompterOnRecord ? Color.orange : Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            settings.staticPrompterOnRecord ? Color.orange : Color.white.opacity(0.2),
+                            lineWidth: 1
+                        )
+                    )
                 }
 
                 Button {
@@ -755,21 +791,6 @@ struct TeleprompterOverlayView: View {
                         Image(systemName: "arrow.up.to.line")
                             .font(.system(size: 12, weight: .bold))
                         Text("回顶")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 36)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                }
-
-                Button(action: onOpenScriptList) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("换稿")
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .foregroundColor(.white)
