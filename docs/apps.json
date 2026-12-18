@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.0.3",
+          "buildVersion": "32",
+          "date": "2026-12-18T10:27:56+08:00",
+          "localizedDescription": "v2.0.3 构图查看优化：1. 提词框下方把手条左侧新增「移动」拖动把手（按住可上下自由拖动整块提词框与下方提示/控制区，挪开脸部或头顶看构图，开拍后纹丝不动留在原位；拖离默认位置后自动显示「归位」一键弹回顶部贴镜头）；2. 把手条右侧新增「隐藏」一键清屏（连同提词框、下方控制提示区与刚拍回看条一起隐藏，方便 100% 全屏看演员构图与水平仪；左上角留极小「显示提词」胶囊 1 秒恢复且保留当前滚词进度）。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.0.3/PurePrompter.ipa",
+          "size": 1149058,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.0.2",
           "buildVersion": "31",
           "date": "2026-12-18T09:16:23+08:00",
