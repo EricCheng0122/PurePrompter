@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.1.0",
+          "buildVersion": "38",
+          "date": "2026-12-21T15:03:38+08:00",
+          "localizedDescription": "chore(release): prepare v2.1.0 production bundle ID, display name 原感相机, and remove startup diagnostics card",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.1.0/PurePrompter.ipa",
+          "size": 1191514,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.0.4",
           "buildVersion": "33",
           "date": "2026-12-18T12:09:33+08:00",
