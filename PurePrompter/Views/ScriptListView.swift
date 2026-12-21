@@ -96,125 +96,17 @@ struct ScriptListView: View {
     }
 
     var body: some View {
-        let filteredScripts = indexedFilteredScripts
+        NavigationStack {
+            attachAlertsAndObservers(to: attachSheetsAndToolbar(to: mainContent))
+        }
+        .preferredColorScheme(.dark)
+    }
 
-        return NavigationStack {
-            VStack(spacing: 0) {
-                // 1. Top 3 Quick Entry Actions (File / Clipboard / New)
-                quickActionStrip
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                    .padding(.bottom, 8)
-
-                // 2. Storage Error Banner (if any)
-                if let storageError = store.storageErrorMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                        Text(storageError)
-                            .font(.caption)
-                            .multilineTextAlignment(.leading)
-                        Spacer()
-                        Button {
-                            store.storageErrorMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.bold())
-                        }
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.red.opacity(0.85))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-                }
-
-                // 3. Inline Search + Progress + Undone Filter + Reorder Toggle
-                searchAndFilterBar
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-
-                // 4. Optional Session Date Filter Strip
-                if !store.allSessionDates.isEmpty {
-                    sessionDateStrip
-                        .padding(.bottom, 6)
-                }
-
-                // 5. Dynamic Product Category Filter Strip
-                categoryFilterStrip
-                    .padding(.bottom, 8)
-
-                Divider()
-                    .background(Color.white.opacity(0.12))
-
-                // 6. Shoot-Order Script Queue
-                if filteredScripts.isEmpty {
-                    emptyStateView
-                } else {
-                    List {
-                        ForEach(filteredScripts, id: \.item.id) { entry in
-                            scriptRow(item: entry.item, fullIndex: entry.fullIndex)
-                                .listRowBackground(
-                                    activeSelectedID == entry.item.id
-                                    ? Color.yellow.opacity(0.09)
-                                    : Color.clear
-                                )
-                                .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                                .moveDisabled(isFiltered)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button(role: .destructive) {
-                                        pendingDeleteScript = entry.item
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                }
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    Button {
-                                        store.toggleDone(id: entry.item.id)
-                                    } label: {
-                                        Label(
-                                            entry.item.isDone ? "标未拍" : "标已拍",
-                                            systemImage: entry.item.isDone ? "arrow.uturn.backward.circle" : "checkmark.circle.fill"
-                                        )
-                                    }
-                                    .tint(entry.item.isDone ? .orange : .green)
-                                }
-                        }
-                        .onMove { offsets, destination in
-                            guard !isFiltered else { return }
-                            store.moveScripts(fromOffsets: offsets, toOffset: destination)
-                        }
-                    }
-                    .listStyle(.plain)
-                    .environment(\.editMode, $editMode)
-                }
-            }
+    private func attachSheetsAndToolbar<Content: View>(to content: Content) -> some View {
+        content
             .navigationTitle("口播拍摄队列")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !isFiltered && store.scripts.count >= 2 {
-                        Button(editMode == .active ? "完成" : "调序") {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                editMode = (editMode == .active) ? .inactive : .active
-                            }
-                        }
-                        .fontWeight(editMode == .active ? .bold : .regular)
-                        .foregroundColor(editMode == .active ? .yellow : .white)
-                    }
-                    Button {
-                        isCreatingNew = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .fontWeight(.bold)
-                    }
-                }
-            }
+            .toolbar { toolbarContent }
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [.json, .plainText],
@@ -223,39 +115,15 @@ struct ScriptListView: View {
                 handleFileImportResult(result)
             }
             .sheet(item: $editingScript) { item in
-                ScriptEditorView(
-                    existing: item,
-                    availableCategories: store.allCategories,
-                    defaultCategory: item.category,
-                    onSave: { title, category, content in
-                        var updated = item
-                        updated.title = title
-                        updated.category = category
-                        updated.content = content
-                        store.updateScript(updated)
-                        setSelectedScriptID(updated.id)
-                        onSelect?(updated)
-                    }
-                )
+                editScriptSheet(for: item)
             }
             .sheet(isPresented: $isCreatingNew) {
-                ScriptEditorView(
-                    existing: nil,
-                    availableCategories: store.allCategories,
-                    defaultCategory: selectedCategory == "全部" ? ScriptItem.defaultCategory : selectedCategory,
-                    onSave: { title, category, content in
-                        let created = store.addScript(
-                            title: title,
-                            category: category,
-                            content: content,
-                            sessionDate: selectedSessionDate
-                        )
-                        setSelectedScriptID(created.id)
-                        onSelect?(created)
-                        dismiss()
-                    }
-                )
+                createScriptSheet
             }
+    }
+
+    private func attachAlertsAndObservers<Content: View>(to content: Content) -> some View {
+        content
             .alert(
                 "确认删除这条脚本？",
                 isPresented: Binding(
@@ -325,8 +193,170 @@ struct ScriptListView: View {
                     editMode = .inactive
                 }
             }
+    }
+
+    private var mainContent: some View {
+        let filteredScripts = indexedFilteredScripts
+        return VStack(spacing: 0) {
+            // 1. Top 3 Quick Entry Actions (File / Clipboard / New)
+            quickActionStrip
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+            // 2. Storage Error Banner (if any)
+            if let storageError = store.storageErrorMessage {
+                storageErrorBanner(storageError)
+            }
+
+            // 3. Inline Search + Progress + Undone Filter + Reorder Toggle
+            searchAndFilterBar
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+
+            // 4. Optional Session Date Filter Strip
+            if !store.allSessionDates.isEmpty {
+                sessionDateStrip
+                    .padding(.bottom, 6)
+            }
+
+            // 5. Dynamic Product Category Filter Strip
+            categoryFilterStrip
+                .padding(.bottom, 8)
+
+            Divider()
+                .background(Color.white.opacity(0.12))
+
+            // 6. Shoot-Order Script Queue
+            if filteredScripts.isEmpty {
+                emptyStateView
+            } else {
+                scriptQueueList(filteredScripts: filteredScripts)
+            }
         }
-        .preferredColorScheme(.dark)
+    }
+
+    private func storageErrorBanner(_ storageError: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+            Text(storageError)
+                .font(.caption)
+                .multilineTextAlignment(.leading)
+            Spacer()
+            Button {
+                store.storageErrorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.85))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+    }
+
+    private func scriptQueueList(filteredScripts: [(fullIndex: Int, item: ScriptItem)]) -> some View {
+        List {
+            ForEach(filteredScripts, id: \.item.id) { entry in
+                scriptRow(item: entry.item, fullIndex: entry.fullIndex)
+                    .listRowBackground(
+                        activeSelectedID == entry.item.id
+                        ? Color.yellow.opacity(0.09)
+                        : Color.clear
+                    )
+                    .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                    .moveDisabled(isFiltered)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            pendingDeleteScript = entry.item
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        Button {
+                            store.toggleDone(id: entry.item.id)
+                        } label: {
+                            Label(
+                                entry.item.isDone ? "标未拍" : "标已拍",
+                                systemImage: entry.item.isDone ? "arrow.uturn.backward.circle" : "checkmark.circle.fill"
+                            )
+                        }
+                        .tint(entry.item.isDone ? .orange : .green)
+                    }
+            }
+            .onMove { offsets, destination in
+                guard !isFiltered else { return }
+                store.moveScripts(fromOffsets: offsets, toOffset: destination)
+            }
+        }
+        .listStyle(.plain)
+        .environment(\.editMode, $editMode)
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button("关闭") { dismiss() }
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if !isFiltered && store.scripts.count >= 2 {
+                Button(editMode == .active ? "完成" : "调序") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        editMode = (editMode == .active) ? .inactive : .active
+                    }
+                }
+                .fontWeight(editMode == .active ? .bold : .regular)
+                .foregroundColor(editMode == .active ? .yellow : .white)
+            }
+            Button {
+                isCreatingNew = true
+            } label: {
+                Image(systemName: "plus")
+                    .fontWeight(.bold)
+            }
+        }
+    }
+
+    private func editScriptSheet(for item: ScriptItem) -> some View {
+        ScriptEditorView(
+            existing: item,
+            availableCategories: store.allCategories,
+            defaultCategory: item.category,
+            onSave: { title, category, content in
+                var updated = item
+                updated.title = title
+                updated.category = category
+                updated.content = content
+                store.updateScript(updated)
+                setSelectedScriptID(updated.id)
+                onSelect?(updated)
+            }
+        )
+    }
+
+    private var createScriptSheet: some View {
+        ScriptEditorView(
+            existing: nil,
+            availableCategories: store.allCategories,
+            defaultCategory: selectedCategory == "全部" ? ScriptItem.defaultCategory : selectedCategory,
+            onSave: { title, category, content in
+                let created = store.addScript(
+                    title: title,
+                    category: category,
+                    content: content,
+                    sessionDate: selectedSessionDate
+                )
+                setSelectedScriptID(created.id)
+                onSelect?(created)
+                dismiss()
+            }
+        )
     }
 
     // MARK: - Top 3 Action Buttons
