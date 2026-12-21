@@ -18,16 +18,46 @@ enum ProPanelTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// Reusable toggle row shared across `CameraSettingsSheet` and `PreferencesSheet`.
+struct SettingsToggleRow: View {
+    let title: String
+    let subtitle: String
+    @Binding var isOn: Bool
+    var tint: Color = .yellow
+    var compact: Bool = true
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            VStack(alignment: .leading, spacing: compact ? 1 : 2) {
+                Text(title)
+                    .font(.system(size: compact ? 13 : 15, weight: .medium))
+                Text(subtitle)
+                    .font(compact ? .system(size: 10) : .caption)
+                    .foregroundColor(compact ? .white.opacity(0.6) : .secondary)
+            }
+        }
+        .tint(tint)
+    }
+}
+
 /// Compact frosted bottom cinema control drawer.
-/// Pure UI view: reads and writes `CameraSettings` only.
-/// All hardware synchronization is handled cleanly by `CameraHardwareSyncCoordinator`.
+/// Pure UI view: reads/writes `CameraSettings`, observes low-frequency `CameraTelemetryModel`,
+/// and delegates white balance hardware lock via `onLockCurrentWhiteBalance`.
+/// All other hardware synchronization is handled cleanly by `CameraHardwareSyncCoordinator`.
 struct CameraSettingsSheet: View {
     @ObservedObject var settings: CameraSettings
-    @ObservedObject var cameraManager: CameraManager
+    @ObservedObject var telemetry: CameraTelemetryModel
     @Binding var selectedTab: ProPanelTab
+    let onLockCurrentWhiteBalance: () -> Void
     let onClose: () -> Void
 
     @State private var showPreferencesSheet = false
+
+    private enum Constants {
+        static let swipeDismissMinDistance: CGFloat = 24
+        static let swipeDismissThresholdY: CGFloat = 48
+        static let swipeVerticalDominanceRatio: CGFloat = 1.5
+    }
 
     private let kelvinPresets: [(label: String, sub: String, value: Float)] = [
         ("4200K", "暖白", 4200),
@@ -38,62 +68,73 @@ struct CameraSettingsSheet: View {
 
     var body: some View {
         VStack(spacing: 11) {
-            // Subtle drag handle to swipe-down close
-            Capsule()
-                .fill(Color.white.opacity(0.32))
-                .frame(width: 36, height: 4)
-                .padding(.top, 2)
+            // Subtle drag handle + Header (swipe-down close requires vertical-dominant drag so Sliders never misfire)
+            VStack(spacing: 11) {
+                Capsule()
+                    .fill(Color.white.opacity(0.32))
+                    .frame(width: 36, height: 4)
+                    .padding(.top, 2)
 
-            // Header: Tabs + Gear + Done
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    ForEach(ProPanelTab.allCases) { tab in
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                selectedTab = tab
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach(ProPanelTab.allCases) { tab in
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    selectedTab = tab
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: tab.icon)
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(tab.rawValue)
+                                        .font(.system(size: 12, weight: .bold))
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: 32)
+                                .background(selectedTab == tab ? Color.yellow : Color.white.opacity(0.09))
+                                .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.88))
+                                .clipShape(Capsule())
                             }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: tab.icon)
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text(tab.rawValue)
-                                    .font(.system(size: 12, weight: .bold))
-                            }
-                            .padding(.horizontal, 8)
-                            .frame(height: 32)
-                            .background(selectedTab == tab ? Color.yellow : Color.white.opacity(0.09))
-                            .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.88))
-                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                }
 
-                Spacer(minLength: 2)
+                    Spacer(minLength: 2)
 
-                Button {
-                    showPreferencesSheet = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.9))
-                        .frame(width: 32, height: 32)
-                        .background(Color.white.opacity(0.14))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
+                    Button {
+                        showPreferencesSheet = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .frame(width: 32, height: 32)
+                            .background(Color.white.opacity(0.14))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
 
-                Button(action: onClose) {
-                    Text("完成")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(Color.white)
-                        .clipShape(Capsule())
+                    Button(action: onClose) {
+                        Text("完成")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(Color.white)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: Constants.swipeDismissMinDistance)
+                    .onEnded { value in
+                        if value.translation.height > Constants.swipeDismissThresholdY
+                            && abs(value.translation.height) > abs(value.translation.width) * Constants.swipeVerticalDominanceRatio {
+                            onClose()
+                        }
+                    }
+            )
 
             Divider()
                 .background(Color.white.opacity(0.14))
@@ -129,14 +170,6 @@ struct CameraSettingsSheet: View {
         )
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
-        .gesture(
-            DragGesture(minimumDistance: 24)
-                .onEnded { value in
-                    if value.translation.height > 48 {
-                        onClose()
-                    }
-                }
-        )
         .sheet(isPresented: $showPreferencesSheet) {
             PreferencesSheet(settings: settings)
         }
@@ -149,7 +182,7 @@ struct CameraSettingsSheet: View {
                 ForEach(WhiteBalanceModeSetting.allCases) { mode in
                     Button {
                         if mode == .lockedCurrent {
-                            cameraManager.lockCurrentWhiteBalance(into: settings)
+                            onLockCurrentWhiteBalance()
                         } else {
                             settings.wbMode = mode
                         }
@@ -222,7 +255,7 @@ struct CameraSettingsSheet: View {
                             get: { settings.wbKelvin },
                             set: { newVal in
                                 settings.wbKelvin = newVal
-                                if settings.wbMode == .auto && !cameraManager.isSyncingLockedWhiteBalanceFromHardware {
+                                if settings.wbMode == .auto {
                                     settings.wbMode = .manualKelvin
                                 }
                             }
@@ -252,7 +285,7 @@ struct CameraSettingsSheet: View {
                         get: { settings.wbTint },
                         set: { newVal in
                             settings.wbTint = newVal
-                            if settings.wbMode == .auto && !cameraManager.isSyncingLockedWhiteBalanceFromHardware {
+                            if settings.wbMode == .auto {
                                 settings.wbMode = .manualKelvin
                             }
                         }
@@ -367,7 +400,7 @@ struct CameraSettingsSheet: View {
                             Image(systemName: settings.lockISO ? "lock.fill" : "lock.open")
                                 .foregroundColor(settings.lockISO ? .orange : .white.opacity(0.45))
                         }
-                        Text(cameraManager.activeISOLabel)
+                        Text(telemetry.activeISOLabel)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.white.opacity(0.75))
                     }
@@ -386,7 +419,7 @@ struct CameraSettingsSheet: View {
                 .disabled(!settings.antiFlicker50Hz)
             }
 
-            if cameraManager.antiFlickerOverexposureWarning && settings.antiFlicker50Hz {
+            if telemetry.antiFlickerOverexposureWarning && settings.antiFlicker50Hz {
                 HStack(spacing: 6) {
                     Image(systemName: "sun.max.trianglebadge.exclamationmark.fill")
                         .font(.system(size: 12))
@@ -461,7 +494,6 @@ struct CameraSettingsSheet: View {
     // MARK: - Tab 3: Composition Guides, Spirit Level & Orientation Lock
     private var compositionControls: some View {
         VStack(spacing: 11) {
-            // Platform Safety Area Selector (Preview Only)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("平台安全区参考框（仅预览，不录进成片）")
@@ -489,54 +521,35 @@ struct CameraSettingsSheet: View {
                 }
             }
 
-            Toggle(isOn: $settings.showGrid) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("三分构图网格")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("经典九宫格辅助人像与产品构图")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
+            SettingsToggleRow(
+                title: "三分构图网格",
+                subtitle: "经典九宫格辅助人像与产品构图",
+                isOn: $settings.showGrid
+            )
 
-            Toggle(isOn: $settings.showSpiritLevel) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("双轴电子水平仪")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("待机微震调平，录影自动静默淡化")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
+            SettingsToggleRow(
+                title: "双轴电子水平仪",
+                subtitle: "待机微震调平，录影自动静默淡化",
+                isOn: $settings.showSpiritLevel
+            )
 
-            Toggle(isOn: $settings.lockPortraitOrientation) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("锁定竖屏采集方向")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("开启（推荐）：防三脚架微倾把竖屏拍成横屏")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
+            SettingsToggleRow(
+                title: "锁定竖屏采集方向",
+                subtitle: "开启（推荐）：防三脚架微倾把竖屏拍成横屏",
+                isOn: $settings.lockPortraitOrientation
+            )
         }
     }
 
     // MARK: - Tab 4: Teleprompter Layout & Behavior
     private var prompterStyleControls: some View {
         VStack(spacing: 10) {
-            Toggle(isOn: $settings.staticPrompterOnRecord) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("拍摄时提词不滚动（短稿静止）")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("开启后开拍不自动滚动，适合短台词直接一屏念完")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.orange)
+            SettingsToggleRow(
+                title: "拍摄时提词不滚动（短稿静止）",
+                subtitle: "开启后开拍不自动滚动，适合短台词直接一屏念完",
+                isOn: $settings.staticPrompterOnRecord,
+                tint: .orange
+            )
 
             VStack(spacing: 4) {
                 HStack {
@@ -587,16 +600,11 @@ struct CameraSettingsSheet: View {
                 }
             }
 
-            Toggle(isOn: $settings.highlightHook) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("首段钩子暖黄高亮")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("高亮前 3 秒开场金句，方便提词抓重点")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-            }
-            .tint(.yellow)
+            SettingsToggleRow(
+                title: "首段钩子暖黄高亮",
+                subtitle: "高亮前 3 秒开场金句，方便提词抓重点",
+                isOn: $settings.highlightHook
+            )
         }
     }
 }
@@ -610,51 +618,35 @@ struct PreferencesSheet: View {
         NavigationStack {
             Form {
                 Section("构图与方向") {
-                    Toggle(isOn: $settings.lockPortraitOrientation) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("锁定竖屏采集方向")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("开启（推荐）：锁定设备竖屏基准角，防机位微倾拍出横屏成片")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "锁定竖屏采集方向",
+                        subtitle: "开启（推荐）：锁定设备竖屏基准角，防机位微倾拍出横屏成片",
+                        isOn: $settings.lockPortraitOrientation,
+                        compact: false
+                    )
 
-                    Toggle(isOn: $settings.showSpiritLevel) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("电子水平仪")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("拍摄前双轴调平与轻震提醒，录制中自动静默并淡化为低存在感参考线")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "电子水平仪",
+                        subtitle: "拍摄前双轴调平与轻震提醒，录制中自动静默并淡化为低存在感参考线",
+                        isOn: $settings.showSpiritLevel,
+                        compact: false
+                    )
 
-                    Toggle(isOn: $settings.showGrid) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("三分构图网格")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("纯预览参考线，不会录进成片")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "三分构图网格",
+                        subtitle: "纯预览参考线，不会录进成片",
+                        isOn: $settings.showGrid,
+                        compact: false
+                    )
                 }
 
                 Section("拍摄与画质偏好") {
-                    Toggle(isOn: $settings.lockExposureAndWBDuringRecording) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("录制时自动锁曝光与色温")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "录制时自动锁曝光与色温",
+                        subtitle: "防曝光呼吸、防举产品时画面忽明忽暗或偏色（推荐开启）",
+                        isOn: $settings.lockExposureAndWBDuringRecording,
+                        compact: false
+                    )
 
                     Picker("后置视频防抖", selection: $settings.rearStabilization) {
                         ForEach(RearStabilizationMode.allCases) { mode in
@@ -662,62 +654,46 @@ struct PreferencesSheet: View {
                         }
                     }
 
-                    Toggle(isOn: $settings.frontVideoStabilization) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("前置视频防抖")
-                                .font(.system(size: 15, weight: .medium))
-                            Text(settings.frontVideoStabilization ? "已开启标准防抖（画面约裁切 10%）" : "已关闭（推荐）：无裁切还原原相机最宽视角")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "前置视频防抖",
+                        subtitle: settings.frontVideoStabilization
+                            ? "已开启标准防抖（画面约裁切 10%）"
+                            : "已关闭（推荐）：无裁切还原原相机最宽视角",
+                        isOn: $settings.frontVideoStabilization,
+                        compact: false
+                    )
 
-                    Toggle(isOn: $settings.mirrorRecordedVideo) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("保存成片保持镜像")
-                                .font(.system(size: 15, weight: .medium))
-                            Text(settings.mirrorRecordedVideo ? "开启：与自拍预览一致，瓶身文字反向" : "关闭（推荐）：成片自动翻正，包装文字为正")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "保存成片保持镜像",
+                        subtitle: settings.mirrorRecordedVideo
+                            ? "开启：与自拍预览一致，瓶身文字反向"
+                            : "关闭（推荐）：成片自动翻正，包装文字为正",
+                        isOn: $settings.mirrorRecordedVideo,
+                        compact: false
+                    )
                 }
 
                 Section("音频与提词偏好") {
-                    Toggle(isOn: $settings.allowBluetoothHFPAuto) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("允许蓝牙耳机自动切麦")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("关闭（推荐）：防止蓝牙耳机静默接管导致 16kHz 电话音质；仍可在顶部收音面板手动切换蓝牙麦")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "允许蓝牙耳机自动切麦",
+                        subtitle: "关闭（推荐）：防止蓝牙耳机静默接管导致 16kHz 电话音质；仍可在顶部收音面板手动切换蓝牙麦",
+                        isOn: $settings.allowBluetoothHFPAuto,
+                        compact: false
+                    )
 
-                    Toggle(isOn: $settings.externalMicNoSignalAlert) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("外接麦无波动强提醒")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("仅连大疆接收器但无电平波动时强提醒（防演员没带麦或麦没开）")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "外接麦无波动强提醒",
+                        subtitle: "仅连大疆接收器但无电平波动时强提醒（防演员没带麦或麦没开）",
+                        isOn: $settings.externalMicNoSignalAlert,
+                        compact: false
+                    )
 
-                    Toggle(isOn: $settings.autoResetOnNewTake) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("新片自动词回顶")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("关闭（推荐）：保持当前滚动位置，适配分段拍短句跳切")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(.yellow)
+                    SettingsToggleRow(
+                        title: "新片自动词回顶",
+                        subtitle: "关闭（推荐）：保持当前滚动位置，适配分段拍短句跳切",
+                        isOn: $settings.autoResetOnNewTake,
+                        compact: false
+                    )
                 }
             }
             .navigationTitle("偏好设置")
@@ -730,6 +706,34 @@ struct PreferencesSheet: View {
                     .bold()
                 }
             }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+#Preview("CameraSettingsSheet") {
+    CameraSettingsSheetPreviewHost()
+}
+
+private struct CameraSettingsSheetPreviewHost: View {
+    @State private var tab: ProPanelTab = .exposure
+    private let settings = CameraSettings(defaults: UserDefaults(suiteName: "preview.settings") ?? .standard)
+    private let telemetry: CameraTelemetryModel = {
+        let model = CameraTelemetryModel()
+        model.activeISOLabel = "ISO 125"
+        return model
+    }()
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.ignoresSafeArea()
+            CameraSettingsSheet(
+                settings: settings,
+                telemetry: telemetry,
+                selectedTab: $tab,
+                onLockCurrentWhiteBalance: {},
+                onClose: {}
+            )
         }
         .preferredColorScheme(.dark)
     }

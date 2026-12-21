@@ -2,64 +2,138 @@ name: Build PurePrompter iOS IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'beta/**' ]
     tags: [ 'v*' ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+  pull_request:
+    branches: [ main, master, 'beta/**' ]
     paths-ignore:
       - 'docs/**'
       - 'README.md'
   workflow_dispatch:
     inputs:
       release_version:
-        description: '可选：发布版本号（如 v2.0.0）；留空则仅编译校验不发 Release'
+        description: '可选：发布版本号（如 v2.1.0 或 v2.1.0-beta.1）；留空则仅编译与单测不发 Release'
         required: false
         default: ''
         type: string
       release_notes:
-        description: '可选：GitHub Release 与 SideStore apps.json 更新说明'
+        description: '可选：GitHub Release（及正式版 SideStore apps.json）更新说明'
         required: false
         default: ''
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
-  build-ipa:
+  build:
     runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      min_os_version: ${{ steps.meta.outputs.min_os_version }}
+      ipa_size: ${{ steps.package.outputs.ipa_size }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve release metadata
+      - name: Resolve release metadata & validate version
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.release_version }}
           INPUT_NOTES: ${{ inputs.release_notes }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+
           RELEASE_TAG=""
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            RELEASE_TAG="${{ github.ref_name }}"
-          elif [ -n "$INPUT_VERSION" ]; then
-            case "$INPUT_VERSION" in
-              v*) RELEASE_TAG="$INPUT_VERSION" ;;
-              *)  RELEASE_TAG="v$INPUT_VERSION" ;;
-            esac
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            if [ "$REF_TYPE" = "tag" ]; then
+              RELEASE_TAG="$REF_NAME"
+            elif [ -n "$INPUT_VERSION" ]; then
+              case "$INPUT_VERSION" in
+                v*) RELEASE_TAG="$INPUT_VERSION" ;;
+                *)  RELEASE_TAG="v$INPUT_VERSION" ;;
+              esac
+            fi
           fi
 
-          APP_VERSION=""
-          if [ -n "$RELEASE_TAG" ]; then
-            APP_VERSION="${RELEASE_TAG#v}"
-          fi
+          python3 - "$RELEASE_TAG" <<'PYEOF'
+          import os
+          import re
+          import sys
 
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
-          echo "build_number=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          release_tag = sys.argv[1].strip()
+
+          with open("project.yml", "r", encoding="utf-8") as fp:
+              yml = fp.read()
+
+          m_ver = re.search(r'^\s*MARKETING_VERSION:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?', yml, re.M)
+          if not m_ver:
+              sys.exit("ERROR: Could not parse MARKETING_VERSION from project.yml")
+          project_version = m_ver.group(1)
+
+          m_ios = re.search(r'^\s*iOS:\s*"?([0-9]+(?:\.[0-9]+)?)"?', yml, re.M)
+          min_os_version = m_ios.group(1) if m_ios else "17.0"
+
+          m_bid = re.search(r'^\s*PRODUCT_BUNDLE_IDENTIFIER:\s*([A-Za-z0-9.-]+)', yml, re.M)
+          expected_bundle_id = m_bid.group(1) if m_bid else ""
+
+          app_version = ""
+          base_version = project_version
+          is_prerelease = "false"
+
+          if release_tag:
+              if not release_tag.startswith("v"):
+                  sys.exit(f"ERROR: Release tag must start with 'v': {release_tag}")
+              app_version = release_tag[1:]
+              sem = re.fullmatch(r'([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?', app_version)
+              if not sem:
+                  sys.exit(
+                      f"ERROR: Invalid SemVer release tag '{release_tag}'. "
+                      "Expected vX.Y.Z or vX.Y.Z-beta.N / vX.Y.Z-rc.N"
+                  )
+              base_version = sem.group(1)
+              is_prerelease = "true" if sem.group(2) else "false"
+              if base_version != project_version:
+                  sys.exit(
+                      f"ERROR: Release tag base version '{base_version}' does not match "
+                      f"project.yml MARKETING_VERSION '{project_version}'"
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"release_tag={release_tag}\n")
+              out.write(f"app_version={app_version}\n")
+              out.write(f"base_version={base_version}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+              out.write(f"build_number={os.environ['RUN_NUMBER']}\n")
+              out.write(f"min_os_version={min_os_version}\n")
+              out.write(f"expected_bundle_id={expected_bundle_id}\n")
+
+          print(
+              f"Resolved RELEASE_TAG='{release_tag}' APP_VERSION='{app_version}' "
+              f"BASE_VERSION='{base_version}' PRERELEASE='{is_prerelease}' "
+              f"MIN_OS='{min_os_version}' BUILD='{os.environ['RUN_NUMBER']}'"
+          )
+          PYEOF
 
           if [ -n "$INPUT_NOTES" ]; then
             NOTES="$INPUT_NOTES"
@@ -80,28 +154,92 @@ jobs:
             echo "EOF_RELEASE_NOTES"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Resolved RELEASE_TAG='$RELEASE_TAG' APP_VERSION='$APP_VERSION' BUILD='${{ github.run_number }}'"
-
       - name: Check Xcode environment
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Run SwiftLint (non-blocking warnings)
+        continue-on-error: true
+        run: |
+          if command -v swiftlint >/dev/null 2>&1; then
+            swiftlint version
+            swiftlint lint --quiet
+          else
+            echo "SwiftLint not installed on runner; skipping lint."
+          fi
+
+      - name: Run unit tests on iOS Simulator
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(python3 - <<'PYEOF'
+          import json
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          devices_map = data.get("devices", {})
+
+          candidates = []
+          for runtime, devs in devices_map.items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if not d.get("isAvailable", False):
+                      continue
+                  name = d.get("name", "")
+                  if "iPhone" not in name:
+                      continue
+                  priority = 0
+                  if name == "iPhone 16 Pro":
+                      priority = 3
+                  elif name.startswith("iPhone 16"):
+                      priority = 2
+                  elif "Pro" in name:
+                      priority = 1
+                  candidates.append((priority, runtime, name, d["udid"]))
+
+          if not candidates:
+              sys.exit("ERROR: No available iPhone simulator found")
+
+          candidates.sort(reverse=True)
+          chosen = candidates[0]
+          print(f"Selected simulator: {chosen[2]} ({chosen[1]}) [{chosen[3]}]", file=sys.stderr)
+          print(chosen[3])
+          PYEOF
+          )"
+
+          xcodebuild test \
+            -project PurePrompter.xcodeproj \
+            -scheme PurePrompter \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath build/DerivedDataTest \
+            CODE_SIGNING_ALLOWED=NO
+
       - name: Build unsigned Release .app for iOS (arm64)
         env:
-          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BASE_VERSION: ${{ steps.meta.outputs.base_version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
-          EXTRA_ARGS=()
-          if [ -n "$APP_VERSION" ]; then
-            EXTRA_ARGS+=("MARKETING_VERSION=$APP_VERSION")
-          fi
+          set -euo pipefail
           xcodebuild \
             -project PurePrompter.xcodeproj \
             -scheme PurePrompter \
@@ -113,22 +251,60 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            MARKETING_VERSION="$BASE_VERSION" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            "${EXTRA_ARGS[@]}" \
             build
 
-      - name: Package PurePrompter.ipa (for SideStore / Sideloadly)
+      - name: Package & verify PurePrompter.ipa and dSYM
         id: package
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.base_version }}
+          EXPECTED_BUILD: ${{ steps.meta.outputs.build_number }}
+          EXPECTED_BUNDLE_ID: ${{ steps.meta.outputs.expected_bundle_id }}
         run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/PurePrompter.app"
+          DSYM_PATH="build/DerivedData/Build/Products/Release-iphoneos/PurePrompter.app.dSYM"
+
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/PurePrompter"
+          test -f "$APP_PATH/Info.plist"
+
+          ACTUAL_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")"
+          ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")"
+
+          echo "Verified Info.plist: BundleID=$ACTUAL_BUNDLE_ID Version=$ACTUAL_VERSION ($ACTUAL_BUILD)"
+
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "ERROR: CFBundleShortVersionString '$ACTUAL_VERSION' != expected '$EXPECTED_VERSION'" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_BUILD" != "$EXPECTED_BUILD" ]; then
+            echo "ERROR: CFBundleVersion '$ACTUAL_BUILD' != expected '$EXPECTED_BUILD'" >&2
+            exit 1
+          fi
+          if [ -n "$EXPECTED_BUNDLE_ID" ] && [ "$ACTUAL_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]; then
+            echo "ERROR: CFBundleIdentifier '$ACTUAL_BUNDLE_ID' != expected '$EXPECTED_BUNDLE_ID'" >&2
+            exit 1
+          fi
+
           mkdir -p build/ipa/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/PurePrompter.app build/ipa/Payload/
-          cd build/ipa
-          zip -r -y ../PurePrompter.ipa Payload
-          cd ../..
+          cp -R "$APP_PATH" build/ipa/Payload/
+          (cd build/ipa && zip -r -y ../PurePrompter.ipa Payload)
+
           IPA_SIZE="$(stat -f%z build/PurePrompter.ipa)"
+          test "$IPA_SIZE" -gt 0
           echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
           ls -lh build/PurePrompter.ipa
           echo "Exact IPA size: $IPA_SIZE bytes"
+
+          if [ -d "$DSYM_PATH" ]; then
+            (cd "$(dirname "$DSYM_PATH")" && zip -r -y "$GITHUB_WORKSPACE/build/PurePrompter.app.dSYM.zip" "$(basename "$DSYM_PATH")")
+            ls -lh build/PurePrompter.app.dSYM.zip
+          else
+            echo "WARNING: dSYM bundle not found at $DSYM_PATH"
+          fi
 
       - name: Upload PurePrompter.ipa Artifact
         uses: actions/upload-artifact@v4
@@ -137,34 +313,69 @@ jobs:
           path: build/PurePrompter.ipa
           retention-days: 30
 
+      - name: Upload PurePrompter.app.dSYM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PurePrompter-iOS-dSYM
+          path: build/PurePrompter.app.dSYM.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    needs: build
+    if: needs.build.outputs.release_tag != '' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download PurePrompter.ipa Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: PurePrompter-iOS-IPA
+          path: build
+
       - name: Publish GitHub Release
-        if: steps.meta.outputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
-          RELEASE_NOTES: ${{ steps.meta.outputs.release_notes }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          RELEASE_NOTES: ${{ needs.build.outputs.release_notes }}
         run: |
+          set -euo pipefail
           TITLE="PurePrompter ${RELEASE_TAG} (Build ${BUILD_NUMBER})"
+          PRERELEASE_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_ARGS+=("--prerelease")
+          fi
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" build/PurePrompter.ipa --clobber
-            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes "$RELEASE_NOTES" "${PRERELEASE_ARGS[@]}"
           else
             gh release create "$RELEASE_TAG" build/PurePrompter.ipa \
               --title "$TITLE" \
-              --notes "$RELEASE_NOTES"
+              --notes "$RELEASE_NOTES" \
+              "${PRERELEASE_ARGS[@]}"
           fi
 
-      - name: Update SideStore docs/apps.json and push to main
-        if: steps.meta.outputs.release_tag != ''
+      - name: Update SideStore docs/apps.json and push to main (stable releases only)
+        if: needs.build.outputs.is_prerelease != 'true'
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          APP_VERSION: ${{ steps.meta.outputs.app_version }}
-          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
-          IPA_SIZE: ${{ steps.package.outputs.ipa_size }}
-          RELEASE_NOTES: ${{ steps.meta.outputs.release_notes }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          APP_VERSION: ${{ needs.build.outputs.app_version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          MIN_OS_VERSION: ${{ needs.build.outputs.min_os_version }}
+          IPA_SIZE: ${{ needs.build.outputs.ipa_size }}
+          RELEASE_NOTES: ${{ needs.build.outputs.release_notes }}
           REPO_FULL: ${{ github.repository }}
         run: |
+          set -euo pipefail
           git fetch origin main
           git checkout -B main origin/main
 
@@ -172,6 +383,7 @@ jobs:
           import datetime
           import json
           import os
+          import re
 
           path = "docs/apps.json"
           with open(path, "r", encoding="utf-8") as fp:
@@ -180,6 +392,7 @@ jobs:
           release_tag = os.environ["RELEASE_TAG"]
           app_version = os.environ["APP_VERSION"]
           build_number = os.environ["BUILD_NUMBER"]
+          min_os_version = os.environ.get("MIN_OS_VERSION", "17.0") or "17.0"
           ipa_size = int(os.environ["IPA_SIZE"])
           release_notes = os.environ.get("RELEASE_NOTES", "").strip() or f"PurePrompter {release_tag}"
           repo_full = os.environ["REPO_FULL"]
@@ -194,12 +407,22 @@ jobs:
               "localizedDescription": release_notes,
               "downloadURL": f"https://github.com/{repo_full}/releases/download/{release_tag}/PurePrompter.ipa",
               "size": ipa_size,
-              "minOSVersion": "17.0",
+              "minOSVersion": min_os_version,
           }
+
+          def semver_key(ver_str: str):
+              m = re.match(r'^(\d+)\.(\d+)\.(\d+)', str(ver_str or ""))
+              if not m:
+                  return (0, 0, 0)
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
           app = feed["apps"][0]
           versions = [v for v in app.get("versions", []) if v.get("version") != app_version]
-          versions.insert(0, entry)
+          versions.append(entry)
+          versions.sort(
+              key=lambda v: (semver_key(v.get("version", "")), int(str(v.get("buildVersion", "0")) or "0")),
+              reverse=True,
+          )
           app["versions"] = versions[:10]
 
           with open(path, "w", encoding="utf-8") as fp:
@@ -212,5 +435,14 @@ jobs:
           git add docs/apps.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): update SideStore apps.json for ${RELEASE_TAG} [skip ci]"
-            git push origin HEAD:main
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "ERROR: Failed to push docs/apps.json to main after 3 attempts" >&2
+                exit 1
+              fi
+              git pull --rebase origin main
+            done
           fi

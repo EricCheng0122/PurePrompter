@@ -1,11 +1,38 @@
 import SwiftUI
 import UIKit
 
+/// Weak proxy breaking the `CADisplayLink -> Coordinator` strong retain cycle so `Coordinator.deinit` always runs.
+private final class DisplayLinkWeakProxy: NSObject {
+    weak var target: SmoothPrompterTextView.Coordinator?
+
+    init(target: SmoothPrompterTextView.Coordinator) {
+        self.target = target
+    }
+
+    @objc func handleTick(_ link: CADisplayLink) {
+        if let target {
+            target.handleTick(link)
+        } else {
+            link.invalidate()
+        }
+    }
+}
+
+private struct PrompterStyleSignature: Equatable {
+    let scriptID: UUID?
+    let updatedAt: Date?
+    let contentUTF16Count: Int
+    let fontSize: Double
+    let lineSpacing: Double
+    let highlightHook: Bool
+}
+
 /// Smooth 60Hz CADisplayLink-driven teleprompter text view with:
 /// - Single-source-of-truth `ScriptTextParser` rendering (hook highlight, emphasis, dimmed stage directions)
 /// - First-line & active-line alignment pinned tightly inside the top eye-line reading guide band right under the front camera
 /// - Character-anchored scroll preservation on font/spacing/width changes
 /// - Real-time O(delta) read-text dimming (`0..<currentReadUTF16Offset`)
+/// - Idle-aware `CADisplayLink` pausing to preserve ProMotion downclocking during recording
 /// - Full-area finger scrubbing synced back to `VoiceFollowEngine`
 struct SmoothPrompterTextView: UIViewRepresentable {
     let script: ScriptItem?
@@ -58,8 +85,17 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             || abs(uiView.textContainerInset.bottom - desiredBottomInset) > 10.0
         let widthChanged = abs(coordinator.lastWindowWidth - windowWidth) > 2.0
 
-        let styleKey = "\(script?.id.uuidString ?? "none")|\(script?.content ?? "")|\(fontSize)|\(lineSpacing)|\(highlightHook)"
-        let contentOrStyleChanged = (coordinator.lastStyleKey != styleKey)
+        let currentContent = script?.content ?? ""
+        let styleSig = PrompterStyleSignature(
+            scriptID: script?.id,
+            updatedAt: script?.updatedAt,
+            contentUTF16Count: currentContent.utf16.count,
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            highlightHook: highlightHook
+        )
+        let contentOrStyleChanged = (coordinator.lastStyleSignature != styleSig)
+            || (coordinator.lastScriptContent != currentContent)
 
         // Capture visible UTF-16 anchor BEFORE typography/width mutation so active line never jumps out of view
         let isSameScript = (coordinator.lastScriptID == script?.id && script?.id != nil)
@@ -73,7 +109,8 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         }
 
         if contentOrStyleChanged {
-            coordinator.lastStyleKey = styleKey
+            coordinator.lastStyleSignature = styleSig
+            coordinator.lastScriptContent = currentContent
             let baseAttributed = buildBaseAttributedText()
             coordinator.baseAttributedText = baseAttributed
             coordinator.appliedDimmedOffset = 0
@@ -82,8 +119,10 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             if coordinator.lastScriptID != script?.id {
                 coordinator.lastScriptID = script?.id
                 coordinator.voiceTargetOffsetY = nil
+                coordinator.suppressDimmingUntilResetSynced = false
                 uiView.setContentOffset(.zero, animated: false)
             }
+            coordinator.wakeDisplayLinkIfNeeded()
         }
 
         if widthChanged {
@@ -95,30 +134,46 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             coordinator.restoreAnchor(utf16Offset: anchorUTF16, in: uiView)
         }
 
+        var didResetThisPass = false
         if let previousReset = coordinator.lastResetToken {
             if previousReset != resetToken {
                 coordinator.lastResetToken = resetToken
                 coordinator.voiceTargetOffsetY = nil
+                coordinator.suppressDimmingUntilResetSynced = isVoiceFollowing && currentReadUTF16Offset > 0
                 coordinator.applyReadDimming(upTo: 0, in: uiView)
                 uiView.setContentOffset(.zero, animated: true)
+                coordinator.wakeDisplayLinkIfNeeded()
+                didResetThisPass = true
             }
         } else {
             coordinator.lastResetToken = resetToken
         }
 
+        let speedChanged = abs(coordinator.scrollSpeed - scrollSpeed) > 0.001
         coordinator.scrollSpeed = scrollSpeed
         coordinator.fontSize = fontSize
         coordinator.lineSpacing = lineSpacing
         coordinator.onManualScrollToUTF16Offset = onManualScrollToUTF16Offset
+        if speedChanged {
+            coordinator.wakeDisplayLinkIfNeeded()
+        }
 
-        // Real-time read-text dimming (0..<currentReadUTF16Offset -> ~45% opacity)
-        let desiredReadOffset = isVoiceFollowing ? currentReadUTF16Offset : 0
-        coordinator.applyReadDimming(upTo: desiredReadOffset, in: uiView)
+        let matchVersionAdvanced = (coordinator.lastVoiceMatchVersion != voiceMatchTokenVersion)
+        if currentReadUTF16Offset == 0 || matchVersionAdvanced {
+            coordinator.suppressDimmingUntilResetSynced = false
+        }
+
+        // Real-time read-text dimming (0..<currentReadUTF16Offset -> ~44% opacity).
+        // Skip re-applying stale non-zero offset on the reset-to-top frame while VoiceFollowEngine resets asynchronously.
+        if !didResetThisPass && !coordinator.suppressDimmingUntilResetSynced {
+            let desiredReadOffset = isVoiceFollowing ? currentReadUTF16Offset : 0
+            coordinator.applyReadDimming(upTo: desiredReadOffset, in: uiView)
+        }
 
         let effectiveVoiceFollow = isVoiceFollowing && !isVoicePaused && !isPausedByUser
         let effectiveAutoScroll = isAutoScrolling && !isVoiceFollowing && !isPausedByUser
 
-        if effectiveVoiceFollow && coordinator.lastVoiceMatchVersion != voiceMatchTokenVersion {
+        if effectiveVoiceFollow && matchVersionAdvanced {
             coordinator.lastVoiceMatchVersion = voiceMatchTokenVersion
             coordinator.updateVoiceTargetY(forUTF16Offset: voiceTargetUTF16Offset, in: uiView)
         }
@@ -230,11 +285,13 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         var fontSize: Double = 28.0
         var lineSpacing: Double = 10.0
 
-        var lastStyleKey: String = ""
+        fileprivate var lastStyleSignature: PrompterStyleSignature?
+        var lastScriptContent: String = ""
         var lastScriptID: UUID?
         var lastWindowWidth: CGFloat = 0
         var lastResetToken: UUID? = nil
         var lastVoiceMatchVersion: Int = 0
+        var suppressDimmingUntilResetSynced: Bool = false
         var baseAttributedText: NSAttributedString?
         var appliedDimmedOffset: Int = 0
         var onManualScrollToUTF16Offset: ((Int) -> Void)?
@@ -248,10 +305,15 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         }
 
         func setScrollMode(autoScroll: Bool, voiceFollow: Bool) {
-            shouldAutoScroll = autoScroll && !voiceFollow
+            let nextAuto = autoScroll && !voiceFollow
+            let modeChanged = (shouldAutoScroll != nextAuto) || (isVoiceFollowing != voiceFollow)
+            shouldAutoScroll = nextAuto
             isVoiceFollowing = voiceFollow
             if shouldAutoScroll || isVoiceFollowing {
                 startDisplayLinkIfNeeded()
+                if modeChanged {
+                    wakeDisplayLinkIfNeeded()
+                }
             } else {
                 stopDisplayLink()
             }
@@ -289,9 +351,10 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             // Exact v1.5.2 Line-2 safety zone: keeps Line 1 visible above as a full-line "just-read" buffer!
             let desiredY = min(max(caretRect.origin.y - guideTopPadding, 0), maxOffsetY)
             voiceTargetOffsetY = desiredY
+            wakeDisplayLinkIfNeeded()
         }
 
-        /// O(delta) real-time dimming of spoken characters (`0..<targetOffset`) to ~45% opacity without layout jitter.
+        /// O(delta) real-time dimming of spoken characters (`0..<targetOffset`) to ~44% opacity without layout jitter.
         func applyReadDimming(upTo rawOffset: Int, in tv: UITextView) {
             guard let base = baseAttributedText else { return }
             let storage = tv.textStorage
@@ -328,10 +391,21 @@ struct SmoothPrompterTextView: UIViewRepresentable {
         private func startDisplayLinkIfNeeded() {
             guard displayLink == nil else { return }
             lastTimestamp = 0
-            let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
+            let proxy = DisplayLinkWeakProxy(target: self)
+            let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkWeakProxy.handleTick(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             link.add(to: .main, forMode: .common)
             displayLink = link
+        }
+
+        func wakeDisplayLinkIfNeeded() {
+            guard shouldAutoScroll || isVoiceFollowing else { return }
+            if displayLink == nil {
+                startDisplayLinkIfNeeded()
+            } else if displayLink?.isPaused == true {
+                lastTimestamp = 0
+                displayLink?.isPaused = false
+            }
         }
 
         func stopDisplayLink() {
@@ -340,7 +414,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             lastTimestamp = 0
         }
 
-        @objc private func handleTick(_ link: CADisplayLink) {
+        func handleTick(_ link: CADisplayLink) {
             guard !isUserDragging, let tv = textView else {
                 lastTimestamp = link.timestamp
                 return
@@ -357,7 +431,11 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let maxOffsetY = max(0, tv.contentSize.height - tv.bounds.height)
 
             if isVoiceFollowing {
-                guard let targetY = voiceTargetOffsetY else { return }
+                guard let targetY = voiceTargetOffsetY else {
+                    link.isPaused = true
+                    lastTimestamp = 0
+                    return
+                }
                 let clampedTarget = min(max(targetY, 0), maxOffsetY)
                 let currentY = tv.contentOffset.y
                 let diff = clampedTarget - currentY
@@ -367,18 +445,30 @@ struct SmoothPrompterTextView: UIViewRepresentable {
                     let maxStep = CGFloat(dt * 480.0)
                     let clampedStep = min(max(rawStep, -maxStep), maxStep)
                     tv.contentOffset = CGPoint(x: tv.contentOffset.x, y: currentY + clampedStep)
+                } else {
+                    // Settled at voice target: pause 60Hz ticks until next speech match or drag
+                    link.isPaused = true
+                    lastTimestamp = 0
                 }
                 return
             }
 
-            guard shouldAutoScroll else { return }
+            guard shouldAutoScroll else {
+                link.isPaused = true
+                lastTimestamp = 0
+                return
+            }
 
             let fontScale = max(0.75, fontSize / 28.0)
             let pointsPerSecond = scrollSpeed * 14.5 * fontScale
 
-            if tv.contentOffset.y < maxOffsetY {
+            if tv.contentOffset.y < maxOffsetY - 0.5 {
                 let nextY = min(tv.contentOffset.y + CGFloat(pointsPerSecond * dt), maxOffsetY)
                 tv.contentOffset = CGPoint(x: tv.contentOffset.x, y: nextY)
+            } else {
+                // Reached end of script: pause 60Hz ticks until user scrolls up, resets, or switches script
+                link.isPaused = true
+                lastTimestamp = 0
             }
         }
 
@@ -392,6 +482,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
                 isUserDragging = false
                 lastTimestamp = 0
                 syncVoiceCursorToVisibleTop()
+                wakeDisplayLinkIfNeeded()
             }
         }
 
@@ -399,6 +490,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             isUserDragging = false
             lastTimestamp = 0
             syncVoiceCursorToVisibleTop()
+            wakeDisplayLinkIfNeeded()
         }
 
         private func syncVoiceCursorToVisibleTop() {
@@ -406,6 +498,205 @@ struct SmoothPrompterTextView: UIViewRepresentable {
             let offset = visibleGuideUTF16Offset(in: tv)
             voiceTargetOffsetY = tv.contentOffset.y
             onManualScrollToUTF16Offset?(offset)
+        }
+    }
+}
+
+// MARK: - Isolated High-Frequency VoiceState Leaf Subviews (Iron Rule #7)
+
+private struct PrompterVoiceTextBridgeView: View {
+    let script: ScriptItem?
+    let fontSize: Double
+    let lineSpacing: Double
+    let highlightHook: Bool
+    let windowWidth: CGFloat
+    let guideTopPadding: CGFloat
+    let guideHeight: CGFloat
+    let isAutoScrolling: Bool
+    let isPausedByUser: Bool
+    let scrollSpeed: Double
+    let resetToken: UUID
+    @ObservedObject var voiceState: VoiceFollowState
+    let onManualScrollToUTF16Offset: (Int) -> Void
+
+    var body: some View {
+        SmoothPrompterTextView(
+            script: script,
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            highlightHook: highlightHook,
+            windowWidth: windowWidth,
+            guideTopPadding: guideTopPadding,
+            guideHeight: guideHeight,
+            isAutoScrolling: isAutoScrolling,
+            isPausedByUser: isPausedByUser,
+            isVoiceFollowing: voiceState.isEnabled,
+            isVoicePaused: voiceState.isPaused,
+            voiceTargetUTF16Offset: voiceState.matchedUTF16Offset,
+            currentReadUTF16Offset: voiceState.currentReadUTF16Offset,
+            voiceMatchTokenVersion: voiceState.matchTokenVersion,
+            scrollSpeed: scrollSpeed,
+            resetToken: resetToken,
+            onManualScrollToUTF16Offset: onManualScrollToUTF16Offset
+        )
+    }
+}
+
+private struct VoiceRecordingErrorPillView: View {
+    @ObservedObject var voiceState: VoiceFollowState
+
+    var body: some View {
+        if let statusMsg = voiceState.statusMessage, !statusMsg.isEmpty {
+            Text(statusMsg)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.yellow)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.72))
+                .clipShape(Capsule())
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct VoiceStandbyFeedbackPillView: View {
+    @ObservedObject var voiceState: VoiceFollowState
+
+    var body: some View {
+        if voiceState.isEnabled {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.cyan)
+                Text(
+                    voiceState.statusMessage
+                        ?? (voiceState.heardSnippet.isEmpty ? "正在听你说台词..." : "识别：\(voiceState.heardSnippet)")
+                )
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(voiceState.statusMessage != nil ? .yellow : .white.opacity(0.92))
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(0.65))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 1))
+        } else if let msg = voiceState.statusMessage ?? voiceState.authError {
+            Text(msg)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.yellow)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.75))
+                .clipShape(Capsule())
+        }
+    }
+}
+
+private struct PrompterStandbyModeRowView: View {
+    @ObservedObject var settings: CameraSettings
+    @ObservedObject var runtimeState: PrompterRuntimeState
+    @ObservedObject var voiceState: VoiceFollowState
+    let voiceFollowEngine: VoiceFollowEngine
+    let onToggleVoiceFollow: () -> Void
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Button {
+                if !voiceState.isEnabled {
+                    settings.staticPrompterOnRecord = false
+                }
+                onToggleVoiceFollow()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 12, weight: .bold))
+                    Text(voiceState.isEnabled ? voiceState.statusText : "语音跟读")
+                        .font(.system(size: 12, weight: .bold))
+                }
+                .foregroundColor(voiceState.isEnabled ? .black : .cyan)
+                .padding(.horizontal, 11)
+                .frame(height: 36)
+                .background(voiceState.isEnabled ? Color.cyan : Color.black.opacity(0.58))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.cyan.opacity(0.6), lineWidth: 1))
+            }
+
+            Button {
+                if voiceState.isEnabled {
+                    onToggleVoiceFollow()
+                }
+                if runtimeState.isAutoScrolling && !runtimeState.isPausedByUser {
+                    runtimeState.pauseAll()
+                } else {
+                    settings.staticPrompterOnRecord = false
+                    runtimeState.resumeAutoScroll()
+                }
+            } label: {
+                let isRunningAuto = runtimeState.isAutoScrolling && !runtimeState.isPausedByUser && !voiceState.isEnabled
+                HStack(spacing: 4) {
+                    Image(systemName: isRunningAuto ? "pause.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                    Text(isRunningAuto ? "暂停" : "匀速")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(isRunningAuto ? .black : .white)
+                .padding(.horizontal, 11)
+                .frame(height: 36)
+                .background(isRunningAuto ? Color.yellow : Color.black.opacity(0.55))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+            }
+
+            Button {
+                let nextStatic = !settings.staticPrompterOnRecord
+                settings.staticPrompterOnRecord = nextStatic
+                if nextStatic {
+                    runtimeState.pauseAll()
+                    if voiceState.isEnabled {
+                        onToggleVoiceFollow()
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: settings.staticPrompterOnRecord ? "pin.fill" : "pin")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("不滚动")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(settings.staticPrompterOnRecord ? .black : .white)
+                .padding(.horizontal, 11)
+                .frame(height: 36)
+                .background(settings.staticPrompterOnRecord ? Color.orange : Color.black.opacity(0.55))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        settings.staticPrompterOnRecord ? Color.orange : Color.white.opacity(0.2),
+                        lineWidth: 1
+                    )
+                )
+            }
+
+            Button {
+                runtimeState.triggerResetToTop()
+                voiceFollowEngine.resetToTop()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.to.line")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("回顶")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 11)
+                .frame(height: 36)
+                .background(Color.black.opacity(0.55))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+            }
         }
     }
 }
@@ -418,8 +709,7 @@ struct TeleprompterOverlayView: View {
     let isCurrentScriptDone: Bool
     @ObservedObject var settings: CameraSettings
     @ObservedObject var runtimeState: PrompterRuntimeState
-    @ObservedObject var voiceFollowEngine: VoiceFollowEngine
-    @ObservedObject private var voiceState: VoiceFollowState
+    let voiceFollowEngine: VoiceFollowEngine
     let isRecording: Bool
     let maxVerticalOffset: CGFloat
     let onOpenScriptList: () -> Void
@@ -433,7 +723,7 @@ struct TeleprompterOverlayView: View {
     @State private var liveDragHeight: Double? = nil
     @State private var dragStartOffsetY: Double? = nil
     @State private var liveDragOffsetY: Double? = nil
-    @State private var containerWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var containerWidth: CGFloat = 0
     @State private var lastReportedTotalHeight: CGFloat = 0
 
     init(
@@ -458,7 +748,6 @@ struct TeleprompterOverlayView: View {
         self.settings = settings
         self.runtimeState = runtimeState
         self.voiceFollowEngine = voiceFollowEngine
-        self._voiceState = ObservedObject(wrappedValue: voiceFollowEngine.state)
         self.isRecording = isRecording
         self.maxVerticalOffset = maxVerticalOffset
         self.onOpenScriptList = onOpenScriptList
@@ -480,7 +769,7 @@ struct TeleprompterOverlayView: View {
 
     /// Full width matching v1.5.2 (zero narrow-column shrinking so maximum characters fit on each line).
     private var activeWindowWidth: CGFloat {
-        max(260, containerWidth - 20)
+        containerWidth > 100 ? max(260, containerWidth - 20) : 360
     }
 
     /// Exact v1.5.2 Line-2 reading guide band (keeps Line 1 visible above as a full-line "just-read" buffer).
@@ -521,8 +810,8 @@ struct TeleprompterOverlayView: View {
                 .padding(.top, guideTopPadding)
                 .allowsHitTesting(false)
 
-                // Smooth scrollable text area (full-area finger drag supported even during recording)
-                SmoothPrompterTextView(
+                // Smooth scrollable text area isolated in leaf subview so voiceState ticks never redraw outer controls
+                PrompterVoiceTextBridgeView(
                     script: script,
                     fontSize: settings.fontSize,
                     lineSpacing: settings.lineSpacing,
@@ -532,13 +821,9 @@ struct TeleprompterOverlayView: View {
                     guideHeight: guideHeight,
                     isAutoScrolling: runtimeState.isAutoScrolling,
                     isPausedByUser: runtimeState.isPausedByUser,
-                    isVoiceFollowing: voiceState.isEnabled,
-                    isVoicePaused: voiceState.isPaused,
-                    voiceTargetUTF16Offset: voiceState.matchedUTF16Offset,
-                    currentReadUTF16Offset: voiceState.currentReadUTF16Offset,
-                    voiceMatchTokenVersion: voiceState.matchTokenVersion,
                     scrollSpeed: settings.scrollSpeed,
                     resetToken: runtimeState.resetToken,
+                    voiceState: voiceFollowEngine.state,
                     onManualScrollToUTF16Offset: { offset in
                         voiceFollowEngine.syncCursorToUTF16Offset(offset)
                     }
@@ -548,17 +833,9 @@ struct TeleprompterOverlayView: View {
             .frame(height: activePrompterHeight)
             .padding(.horizontal, 10)
 
-            // 2. Honest Voice Error/Fallback Pill during recording (only if an actual issue occurs)
-            if isRecording, let statusMsg = voiceState.statusMessage, !statusMsg.isEmpty {
-                Text(statusMsg)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.yellow)
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.72))
-                    .clipShape(Capsule())
-                    .allowsHitTesting(false)
+            // 2. Honest Voice Error/Fallback Pill during recording (isolated leaf subscription)
+            if isRecording {
+                VoiceRecordingErrorPillView(voiceState: voiceFollowEngine.state)
             }
 
             // 3. Standby Move/Resize/Hide Bar + Shoot-Queue Switcher + Precision Controls (auto-hidden in Recording Pure Mode!)
@@ -776,132 +1053,17 @@ struct TeleprompterOverlayView: View {
             standbyShootQueueBar
                 .frame(maxWidth: max(activeWindowWidth, 300))
 
-            // Live voice recognition feedback / honest error pill
-            if voiceState.isEnabled {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.cyan)
-                    Text(
-                        voiceState.statusMessage
-                            ?? (voiceState.heardSnippet.isEmpty ? "正在听你说台词..." : "识别：\(voiceState.heardSnippet)")
-                    )
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(voiceState.statusMessage != nil ? .yellow : .white.opacity(0.92))
-                    .lineLimit(1)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(0.65))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 1))
-            } else if let msg = voiceState.statusMessage ?? voiceState.authError {
-                Text(msg)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.yellow)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.75))
-                    .clipShape(Capsule())
-            }
+            // Live voice recognition feedback / honest error pill (isolated leaf subscription)
+            VoiceStandbyFeedbackPillView(voiceState: voiceFollowEngine.state)
 
-            // Row 1: Voice Follow + Auto Scroll Toggle + Static (No-Scroll on Record) + Reset to Top (removed duplicate "换稿")
-            HStack(spacing: 7) {
-                Button {
-                    if !voiceState.isEnabled {
-                        settings.staticPrompterOnRecord = false
-                    }
-                    onToggleVoiceFollow()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 12, weight: .bold))
-                        Text(voiceState.isEnabled ? voiceState.statusText : "语音跟读")
-                            .font(.system(size: 12, weight: .bold))
-                    }
-                    .foregroundColor(voiceState.isEnabled ? .black : .cyan)
-                    .padding(.horizontal, 11)
-                    .frame(height: 36)
-                    .background(voiceState.isEnabled ? Color.cyan : Color.black.opacity(0.58))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.cyan.opacity(0.6), lineWidth: 1))
-                }
-
-                Button {
-                    if voiceState.isEnabled {
-                        onToggleVoiceFollow()
-                    }
-                    if runtimeState.isAutoScrolling && !runtimeState.isPausedByUser {
-                        runtimeState.pauseAll()
-                    } else {
-                        settings.staticPrompterOnRecord = false
-                        runtimeState.resumeAutoScroll()
-                    }
-                } label: {
-                    let isRunningAuto = runtimeState.isAutoScrolling && !runtimeState.isPausedByUser && !voiceState.isEnabled
-                    HStack(spacing: 4) {
-                        Image(systemName: isRunningAuto ? "pause.fill" : "play.fill")
-                            .font(.system(size: 13, weight: .bold))
-                        Text(isRunningAuto ? "暂停" : "匀速")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundColor(isRunningAuto ? .black : .white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 36)
-                    .background(isRunningAuto ? Color.yellow : Color.black.opacity(0.55))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                }
-
-                Button {
-                    let nextStatic = !settings.staticPrompterOnRecord
-                    settings.staticPrompterOnRecord = nextStatic
-                    if nextStatic {
-                        runtimeState.pauseAll()
-                        if voiceState.isEnabled {
-                            onToggleVoiceFollow()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: settings.staticPrompterOnRecord ? "pin.fill" : "pin")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("不滚动")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundColor(settings.staticPrompterOnRecord ? .black : .white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 36)
-                    .background(settings.staticPrompterOnRecord ? Color.orange : Color.black.opacity(0.55))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(
-                            settings.staticPrompterOnRecord ? Color.orange : Color.white.opacity(0.2),
-                            lineWidth: 1
-                        )
-                    )
-                }
-
-                Button {
-                    runtimeState.triggerResetToTop()
-                    voiceFollowEngine.resetToTop()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.up.to.line")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("回顶")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 36)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                }
-            }
+            // Row 1: Voice Follow + Auto Scroll Toggle + Static + Reset to Top (isolated leaf subscription)
+            PrompterStandbyModeRowView(
+                settings: settings,
+                runtimeState: runtimeState,
+                voiceState: voiceFollowEngine.state,
+                voiceFollowEngine: voiceFollowEngine,
+                onToggleVoiceFollow: onToggleVoiceFollow
+            )
 
             // Row 2: Symmetrical Twin Adjusters (Precision 0.1x Speed + 2pt Font Size)
             HStack(spacing: 10) {

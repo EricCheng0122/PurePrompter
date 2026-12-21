@@ -1,0 +1,43 @@
+# PurePrompter 轻量 SwiftLint 配置（聚焦安全性与正确性，避免样式噪音）
+included:
+  - PurePrompter
+  - PurePrompterTests
+
+excluded:
+  - build
+  - builds
+  - DerivedData
+
+disabled_rules:
+  - line_length
+  - file_length
+  - type_body_length
+  - function_body_length
+  - function_parameter_count
+  - cyclomatic_complexity
+  - nesting
+  - identifier_name
+  - trailing_whitespace
+  - trailing_comma
+  - opening_brace
+  - colon
+  - comma
+  - vertical_whitespace
+  - large_tuple
+  - todo
+  - multiple_closures_with_trailing_closure
+  - implicit_optional_initialization
+  - orphaned_doc_comment
+
+opt_in_rules:
+  - empty_count
+  - contains_over_first_not_nil
+  - first_where
+  - last_where
+  - redundant_nil_coalescing
+
+force_cast: warning
+force_try: warning
+weak_delegate: warning
+unused_optional_binding: warning
+redundant_discardable_let: warning

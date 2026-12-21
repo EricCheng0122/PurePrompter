@@ -266,10 +266,31 @@ struct CameraSettingsSnapshot: Equatable {
     let wbKelvin: Float
     let wbTint: Float
     let mirrorRecordedVideo: Bool
+
+    func withExposureBias(_ bias: Float) -> CameraSettingsSnapshot {
+        CameraSettingsSnapshot(
+            selectedLens: selectedLens,
+            frameRate: frameRate,
+            bitratePreset: bitratePreset,
+            rearStabilization: rearStabilization,
+            antiFlicker50Hz: antiFlicker50Hz,
+            lockISO: lockISO,
+            lockExposureAndWBDuringRecording: lockExposureAndWBDuringRecording,
+            externalMicNoSignalAlert: externalMicNoSignalAlert,
+            frontVideoStabilization: frontVideoStabilization,
+            lockPortraitOrientation: lockPortraitOrientation,
+            allowBluetoothHFPAuto: allowBluetoothHFPAuto,
+            exposureBias: bias,
+            wbMode: wbMode,
+            wbKelvin: wbKelvin,
+            wbTint: wbTint,
+            mirrorRecordedVideo: mirrorRecordedVideo
+        )
+    }
 }
 
 final class CameraSettings: ObservableObject {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     // MARK: - Camera & Image Quality
     @Published var selectedLens: CameraLensOption {
@@ -328,7 +349,14 @@ final class CameraSettings: ObservableObject {
     }
     /// Exposure compensation in EV (-2.0 ... +2.0)
     @Published var exposureBias: Float {
-        didSet { defaults.set(exposureBias, forKey: Keys.exposureBias) }
+        didSet {
+            let clamped = min(max(exposureBias, -2.0), 2.0)
+            if clamped != exposureBias {
+                exposureBias = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.exposureBias)
+        }
     }
     /// White balance mode
     @Published var wbMode: WhiteBalanceModeSetting {
@@ -336,11 +364,25 @@ final class CameraSettings: ObservableObject {
     }
     /// Manual color temperature in Kelvin (3000K ... 7500K)
     @Published var wbKelvin: Float {
-        didSet { defaults.set(wbKelvin, forKey: Keys.wbKelvin) }
+        didSet {
+            let clamped = min(max(wbKelvin, 3000.0), 7500.0)
+            if clamped != wbKelvin {
+                wbKelvin = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.wbKelvin)
+        }
     }
     /// Manual tint (-50 ... +50)
     @Published var wbTint: Float {
-        didSet { defaults.set(wbTint, forKey: Keys.wbTint) }
+        didSet {
+            let clamped = min(max(wbTint, -50.0), 50.0)
+            if clamped != wbTint {
+                wbTint = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.wbTint)
+        }
     }
     /// false = auto un-mirror final recording (text on product bottles reads forward); true = keep mirrored
     @Published var mirrorRecordedVideo: Bool {
@@ -350,16 +392,37 @@ final class CameraSettings: ObservableObject {
     // MARK: - Teleprompter Preferences
     /// Fine-grained scroll speed: 1.0 ... 10.0 in 0.1 increments
     @Published var scrollSpeed: Double {
-        didSet { defaults.set(scrollSpeed, forKey: Keys.scrollSpeed) }
+        didSet {
+            let clamped = min(max(scrollSpeed, 1.0), 10.0)
+            if clamped != scrollSpeed {
+                scrollSpeed = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.scrollSpeed)
+        }
     }
     @Published var fontSize: Double {
-        didSet { defaults.set(fontSize, forKey: Keys.fontSize) }
+        didSet {
+            let clamped = min(max(fontSize, 18.0), 46.0)
+            if clamped != fontSize {
+                fontSize = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.fontSize)
+        }
     }
     @Published var lineSpacing: Double {
         didSet { defaults.set(lineSpacing, forKey: Keys.lineSpacing) }
     }
     @Published var overlayOpacity: Double {
-        didSet { defaults.set(overlayOpacity, forKey: Keys.overlayOpacity) }
+        didSet {
+            let clamped = min(max(overlayOpacity, 0.0), 1.0)
+            if clamped != overlayOpacity {
+                overlayOpacity = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.overlayOpacity)
+        }
     }
     @Published var prompterHeight: Double {
         didSet { defaults.set(prompterHeight, forKey: Keys.prompterHeight) }
@@ -431,7 +494,9 @@ final class CameraSettings: ObservableObject {
         static let prompterOffsetY = "pp_prompterOffsetY"
     }
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+
         let savedLens = defaults.string(forKey: Keys.selectedLens) ?? CameraLensOption.front.rawValue
         self.selectedLens = CameraLensOption(rawValue: savedLens) ?? .front
 
@@ -457,22 +522,37 @@ final class CameraSettings: ObservableObject {
 
         self.lockPortraitOrientation = defaults.object(forKey: Keys.lockPortraitOrientation) as? Bool ?? true
         self.allowBluetoothHFPAuto = defaults.object(forKey: Keys.allowBluetoothHFPAuto) as? Bool ?? false
-        self.exposureBias = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
+
+        let savedEV = defaults.object(forKey: Keys.exposureBias) as? Float ?? 0.0
+        self.exposureBias = min(max(savedEV, -2.0), 2.0)
 
         let savedWB = defaults.string(forKey: Keys.wbMode) ?? WhiteBalanceModeSetting.auto.rawValue
         self.wbMode = WhiteBalanceModeSetting(rawValue: savedWB) ?? .auto
-        self.wbKelvin = defaults.object(forKey: Keys.wbKelvin) as? Float ?? 5200
-        self.wbTint = defaults.object(forKey: Keys.wbTint) as? Float ?? 0
+
+        let savedKelvin = defaults.object(forKey: Keys.wbKelvin) as? Float ?? 5200
+        self.wbKelvin = min(max(savedKelvin, 3000.0), 7500.0)
+
+        let savedTint = defaults.object(forKey: Keys.wbTint) as? Float ?? 0
+        self.wbTint = min(max(savedTint, -50.0), 50.0)
 
         self.mirrorRecordedVideo = defaults.object(forKey: Keys.mirrorRecordedVideo) as? Bool ?? false
 
         let savedSpeed = defaults.object(forKey: Keys.scrollSpeed) as? Double ?? 3.5
         self.scrollSpeed = min(max(savedSpeed, 1.0), 10.0)
-        self.fontSize = defaults.object(forKey: Keys.fontSize) as? Double ?? 28.0
+
+        let savedFontSize = defaults.object(forKey: Keys.fontSize) as? Double ?? 28.0
+        self.fontSize = min(max(savedFontSize, 18.0), 46.0)
+
         self.lineSpacing = defaults.object(forKey: Keys.lineSpacing) as? Double ?? 10.0
-        self.overlayOpacity = defaults.object(forKey: Keys.overlayOpacity) as? Double ?? 0.52
+
+        let savedOpacity = defaults.object(forKey: Keys.overlayOpacity) as? Double ?? 0.52
+        self.overlayOpacity = min(max(savedOpacity, 0.0), 1.0)
+
         self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 240.0
-        self.prompterWidthRatio = 1.0
+
+        let savedWidthRatio = defaults.object(forKey: Keys.prompterWidthRatio) as? Double ?? 1.0
+        self.prompterWidthRatio = min(max(savedWidthRatio, 0.55), 1.0)
+
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
         self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false
         self.staticPrompterOnRecord = defaults.object(forKey: Keys.staticPrompterOnRecord) as? Bool ?? false

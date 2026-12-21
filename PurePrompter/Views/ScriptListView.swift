@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct ScriptListView: View {
     @ObservedObject var store: ScriptStore
-    @Binding var selectedScriptID: UUID?
+    private let externalSelectedScriptID: Binding<UUID?>?
     var onSelect: ((ScriptItem) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -26,23 +26,36 @@ struct ScriptListView: View {
     @State private var showImportFeedbackAlert: Bool = false
     @State private var lastImportedFirstID: UUID? = nil
 
+    /// Primary initializer using `store.selectedScriptID` as the single source of truth.
+    init(
+        store: ScriptStore,
+        onSelect: ((ScriptItem) -> Void)? = nil
+    ) {
+        self.store = store
+        self.externalSelectedScriptID = nil
+        self.onSelect = onSelect
+    }
+
+    /// Backward-compatible initializer preserving existing caller signature while delegating selection to `store`.
     init(
         store: ScriptStore,
         selectedScriptID: Binding<UUID?>,
         onSelect: ((ScriptItem) -> Void)? = nil
     ) {
         self.store = store
-        self._selectedScriptID = selectedScriptID
+        self.externalSelectedScriptID = selectedScriptID
         self.onSelect = onSelect
     }
 
-    init(store: ScriptStore) {
-        self.store = store
-        self._selectedScriptID = Binding(
-            get: { store.selectedScriptID },
-            set: { store.selectedScriptID = $0 }
-        )
-        self.onSelect = nil
+    private var activeSelectedID: UUID? {
+        store.selectedScriptID
+    }
+
+    private func setSelectedScriptID(_ id: UUID?) {
+        store.selectedScriptID = id
+        if let external = externalSelectedScriptID, external.wrappedValue != id {
+            external.wrappedValue = id
+        }
     }
 
     private var isFiltered: Bool {
@@ -53,7 +66,7 @@ struct ScriptListView: View {
     }
 
     private var indexedFilteredScripts: [(fullIndex: Int, item: ScriptItem)] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return store.scripts.enumerated().compactMap { idx, item in
             if selectedCategory != "全部" && item.category != selectedCategory {
                 return nil
@@ -65,8 +78,12 @@ struct ScriptListView: View {
                 return nil
             }
             if !query.isEmpty {
-                let hay = "\(item.title) \(item.category) \(item.content) \(item.sessionDate ?? "") \(item.actor ?? "")".lowercased()
-                if !hay.contains(query) {
+                let matched = item.title.localizedCaseInsensitiveContains(query)
+                    || item.category.localizedCaseInsensitiveContains(query)
+                    || (item.sessionDate?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (item.actor?.localizedCaseInsensitiveContains(query) ?? false)
+                    || item.content.localizedCaseInsensitiveContains(query)
+                if !matched {
                     return nil
                 }
             }
@@ -79,7 +96,9 @@ struct ScriptListView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let filteredScripts = indexedFilteredScripts
+
+        return NavigationStack {
             VStack(spacing: 0) {
                 // 1. Top 3 Quick Entry Actions (File / Clipboard / New)
                 quickActionStrip
@@ -131,14 +150,14 @@ struct ScriptListView: View {
                     .background(Color.white.opacity(0.12))
 
                 // 6. Shoot-Order Script Queue
-                if indexedFilteredScripts.isEmpty {
+                if filteredScripts.isEmpty {
                     emptyStateView
                 } else {
                     List {
-                        ForEach(indexedFilteredScripts, id: \.item.id) { entry in
+                        ForEach(filteredScripts, id: \.item.id) { entry in
                             scriptRow(item: entry.item, fullIndex: entry.fullIndex)
                                 .listRowBackground(
-                                    selectedScriptID == entry.item.id
+                                    activeSelectedID == entry.item.id
                                     ? Color.yellow.opacity(0.09)
                                     : Color.clear
                                 )
@@ -214,8 +233,7 @@ struct ScriptListView: View {
                         updated.category = category
                         updated.content = content
                         store.updateScript(updated)
-                        selectedScriptID = updated.id
-                        store.select(updated)
+                        setSelectedScriptID(updated.id)
                         onSelect?(updated)
                     }
                 )
@@ -232,7 +250,7 @@ struct ScriptListView: View {
                             content: content,
                             sessionDate: selectedSessionDate
                         )
-                        selectedScriptID = created.id
+                        setSelectedScriptID(created.id)
                         onSelect?(created)
                         dismiss()
                     }
@@ -248,7 +266,7 @@ struct ScriptListView: View {
             ) { item in
                 Button("删除", role: .destructive) {
                     store.deleteScript(item)
-                    selectedScriptID = store.selectedScriptID
+                    setSelectedScriptID(store.selectedScriptID)
                     pendingDeleteScript = nil
                 }
                 Button("取消", role: .cancel) {
@@ -270,7 +288,7 @@ struct ScriptListView: View {
                     if selectedSessionDate == session {
                         selectedSessionDate = nil
                     }
-                    selectedScriptID = store.selectedScriptID
+                    setSelectedScriptID(store.selectedScriptID)
                     pendingDeleteSession = nil
                 }
                 Button("取消", role: .cancel) {
@@ -283,8 +301,7 @@ struct ScriptListView: View {
                 if let firstID = lastImportedFirstID,
                    let firstItem = store.scripts.first(where: { $0.id == firstID }) {
                     Button("立即开拍首条") {
-                        selectedScriptID = firstItem.id
-                        store.select(firstItem)
+                        setSelectedScriptID(firstItem.id)
                         onSelect?(firstItem)
                         dismiss()
                     }
@@ -296,6 +313,11 @@ struct ScriptListView: View {
             .onChange(of: store.filterCategories) { _, categories in
                 if !categories.contains(selectedCategory) {
                     selectedCategory = "全部"
+                }
+            }
+            .onChange(of: store.allSessionDates) { _, dates in
+                if let current = selectedSessionDate, !dates.contains(current) {
+                    selectedSessionDate = nil
                 }
             }
             .onChange(of: isFiltered) { _, filtered in
@@ -491,7 +513,7 @@ struct ScriptListView: View {
     // MARK: - Script Queue Row
 
     private func scriptRow(item: ScriptItem, fullIndex: Int) -> some View {
-        let isSelected = (selectedScriptID == item.id)
+        let isSelected = (activeSelectedID == item.id)
         let parsed = item.parsed
 
         return HStack(alignment: .top, spacing: 10) {
@@ -581,8 +603,7 @@ struct ScriptListView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             guard editMode != .active else { return }
-            selectedScriptID = item.id
-            store.select(item)
+            setSelectedScriptID(item.id)
             onSelect?(item)
             dismiss()
         }
@@ -625,8 +646,8 @@ struct ScriptListView: View {
         case .success(let urls):
             guard let url = urls.first else { return }
             do {
-                let imported = try store.importFromFileURL(url, replaceSession: false)
-                selectedScriptID = imported.firstImportedID ?? store.selectedScriptID
+                let imported = try store.importFromFileURL(url, replaceMode: .append)
+                setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
                 lastImportedFirstID = imported.firstImportedID
                 importFeedbackTitle = "导入成功"
                 importFeedbackMessage = imported.summary
@@ -655,9 +676,9 @@ struct ScriptListView: View {
             return
         }
 
-        let imported = store.importFromText(raw, filename: nil, replaceSession: false)
+        let imported = store.importFromText(raw, filename: nil, replaceMode: .append)
         if imported.importedCount > 0 {
-            selectedScriptID = imported.firstImportedID ?? store.selectedScriptID
+            setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
             lastImportedFirstID = imported.firstImportedID
             importFeedbackTitle = "剪贴板导入成功"
             importFeedbackMessage = imported.summary
@@ -705,12 +726,10 @@ struct ScriptEditorView: View {
         return selectedCategory.isEmpty ? ScriptItem.defaultCategory : selectedCategory
     }
 
-    private var liveParsed: ParsedScript {
-        ScriptTextParser.parse(content)
-    }
-
     var body: some View {
-        NavigationStack {
+        let parsed = ScriptTextParser.parse(content)
+
+        return NavigationStack {
             Form {
                 Section("基本信息") {
                     TextField("标题（留空自动取首行）", text: $title)
@@ -745,7 +764,7 @@ struct ScriptEditorView: View {
                         .font(.body)
                 } header: {
                     HStack {
-                        Text("演员需念 \(liveParsed.spokenCharCount) 字 · \(liveParsed.formattedDuration)")
+                        Text("演员需念 \(parsed.spokenCharCount) 字 · \(parsed.formattedDuration)")
                         Spacer()
                         Button("粘贴剪贴板") {
                             if let clip = UIPasteboard.general.string {

@@ -5,14 +5,17 @@ import UIKit
 /// Native 4K camera preview with professional touch gestures:
 /// - Tap: Focus & Expose (only renders reticle when hardware actually accepts the point — zero fake feedback)
 /// - Long Press (0.45s): Lock AE/AF with double-box reticle & standby-only haptic (never vibrates while recording)
-/// - Vertical Pan after Focus: Live EV exposure bias slider next to focus reticle
-/// - Two-Finger Pinch (rear lenses): Smooth hardware zoom
+/// - Vertical Pan after Focus: Live EV exposure bias slider next to focus reticle (disabled when 50Hz + ISO locked)
+/// - Two-Finger Pinch (rear lenses): Smooth hardware zoom aligned to active device zoom cap
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
     let isSessionRunning: Bool
     let isRecording: Bool
     let isRearLens: Bool
     let isAEAFLocked: Bool
+    let isEVAdjustDisabled: Bool
+    let isInteractionDisabled: Bool
+    let bottomExclusionHeight: CGFloat
     let currentEVBias: Float
     let lensChangeToken: CameraLensOption
     var onPreviewLayerReady: ((AVCaptureVideoPreviewLayer) -> Void)?
@@ -68,6 +71,9 @@ struct CameraPreviewView: UIViewRepresentable {
     private func syncViewProps(_ view: PreviewContainerView, context: Context) {
         view.isRecording = isRecording
         view.isRearLens = isRearLens
+        view.isEVAdjustDisabled = isEVAdjustDisabled
+        view.isInteractionDisabled = isInteractionDisabled
+        view.bottomExclusionHeight = bottomExclusionHeight
         view.syncAEAFLockedState(isAEAFLocked)
         view.currentEVBias = currentEVBias
         view.onTapToFocus = onTapToFocus
@@ -85,8 +91,30 @@ struct CameraPreviewView: UIViewRepresentable {
 }
 
 final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
+    private enum Constants {
+        static let longPressDuration: TimeInterval = 0.45
+        static let longPressAllowableMovement: CGFloat = 14
+        static let evPointsPerStop: CGFloat = 85.0
+        static let evMinBias: Float = -2.0
+        static let evMaxBias: Float = 2.0
+        static let evStepThreshold: Float = 0.05
+        static let defaultMaxZoomFactor: CGFloat = 12.0
+        static let panVerticalDominanceRatio: CGFloat = 1.15
+        static let reticleFadeDelaySeconds: TimeInterval = 1.8
+        static let lockedBoxSize: CGFloat = 78
+        static let unlockedBoxSize: CGFloat = 72
+        static let evSliderWidth: CGFloat = 34
+        static let evSliderGap: CGFloat = 12
+        static let evTrackHeight: CGFloat = 96
+        static let rightEdgeFlipMargin: CGFloat = 96
+        static let edgeClampMargin: CGFloat = 6
+    }
+
     var isRecording: Bool = false
     var isRearLens: Bool = false
+    var isEVAdjustDisabled: Bool = false
+    var isInteractionDisabled: Bool = false
+    var bottomExclusionHeight: CGFloat = CameraPreviewLayout.minStandbyBottomExclusion
     var currentEVBias: Float = 0.0
 
     var onTapToFocus: ((CGPoint) -> Bool)?
@@ -107,6 +135,7 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     // Pinch zoom tracking
     private var trackedZoomFactor: CGFloat = 1.0
     private var pinchBaseZoomFactor: CGFloat = 1.0
+    private var pinchMaxZoomFactor: CGFloat = Constants.defaultMaxZoomFactor
 
     override class var layerClass: AnyClass {
         AVCaptureVideoPreviewLayer.self
@@ -126,8 +155,8 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(tap)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.45
-        longPress.allowableMovement = 14
+        longPress.minimumPressDuration = Constants.longPressDuration
+        longPress.allowableMovement = Constants.longPressAllowableMovement
         longPress.delegate = self
         addGestureRecognizer(longPress)
 
@@ -147,6 +176,10 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        fadeWorkItem?.cancel()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         previewLayer.frame = bounds
@@ -164,17 +197,36 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         isAEAFLockedState = locked
     }
 
-    // MARK: - Focus Safe-Zone Guard (Prevents Accidental Focus Taps Near Record Dock & Top Bar!)
+    // MARK: - Focus Safe-Zone Guard (Iron Rule #11: >= 184pt standby / >= 136pt recording)
+    private var effectiveBottomExclusion: CGFloat {
+        let minFloor = isRecording
+            ? CameraPreviewLayout.minRecordingBottomExclusion
+            : CameraPreviewLayout.minStandbyBottomExclusion
+        return safeAreaInsets.bottom + max(bottomExclusionHeight, minFloor)
+    }
+
     private func isPointInFocusAllowedZone(_ point: CGPoint) -> Bool {
-        let topExclusion = safeAreaInsets.top + 48.0
-        // Generous bottom exclusion covering the record button, surrounding thumb gaps, lens bar & review pill
-        let bottomExclusion = safeAreaInsets.bottom + (isRecording ? 136.0 : 184.0)
-        return point.y > topExclusion && point.y < (bounds.height - bottomExclusion)
+        guard !isInteractionDisabled else { return false }
+        let topExclusion = safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset
+        return point.y > topExclusion && point.y < (bounds.height - effectiveBottomExclusion)
+    }
+
+    private func resolveHardwareMaxZoomFactor() -> CGFloat {
+        guard let inputs = previewLayer.session?.inputs else {
+            return Constants.defaultMaxZoomFactor
+        }
+        for input in inputs {
+            if let deviceInput = input as? AVCaptureDeviceInput,
+               deviceInput.device.hasMediaType(.video) {
+                return max(1.0, min(deviceInput.device.maxAvailableVideoZoomFactor, Constants.defaultMaxZoomFactor))
+            }
+        }
+        return Constants.defaultMaxZoomFactor
     }
 
     // MARK: - Gesture Handlers
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
-        guard gesture.state == .ended else { return }
+        guard gesture.state == .ended, !isInteractionDisabled else { return }
         let pointInView = gesture.location(in: self)
         guard isPointInFocusAllowedZone(pointInView) else { return }
         let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: pointInView)
@@ -190,7 +242,7 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began else { return }
+        guard gesture.state == .began, !isInteractionDisabled else { return }
         let pointInView = gesture.location(in: self)
         guard isPointInFocusAllowedZone(pointInView) else { return }
         let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: pointInView)
@@ -208,7 +260,7 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleEVPan(_ gesture: UIPanGestureRecognizer) {
-        guard activeFocusContainer != nil else { return }
+        guard activeFocusContainer != nil, !isEVAdjustDisabled, !isInteractionDisabled else { return }
         switch gesture.state {
         case .began:
             isEVAdjustActive = true
@@ -219,10 +271,10 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         case .changed:
             let translationY = gesture.translation(in: self).y
             // Dragging UP increases brightness (+EV); dragging DOWN decreases (-EV)
-            let deltaEV = Float(-translationY / 85.0)
-            let raw = min(max(evDragStartBias + deltaEV, -2.0), 2.0)
+            let deltaEV = Float(-translationY / Constants.evPointsPerStop)
+            let raw = min(max(evDragStartBias + deltaEV, Constants.evMinBias), Constants.evMaxBias)
             let stepped = (raw * 10.0).rounded() / 10.0
-            if abs(stepped - currentEVBias) >= 0.05 {
+            if abs(stepped - currentEVBias) >= Constants.evStepThreshold {
                 currentEVBias = stepped
                 updateEVSliderVisual(ev: stepped)
                 onAdjustEV?(stepped)
@@ -236,15 +288,16 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        guard isRearLens else { return }
+        guard isRearLens, !isInteractionDisabled else { return }
         switch gesture.state {
         case .began:
+            pinchMaxZoomFactor = resolveHardwareMaxZoomFactor()
             if let hardwareZoom = onQueryCurrentZoom?(), hardwareZoom >= 1.0 {
                 trackedZoomFactor = hardwareZoom
             }
             pinchBaseZoomFactor = trackedZoomFactor
         case .changed:
-            let nextZoom = min(max(pinchBaseZoomFactor * gesture.scale, 1.0), 10.0)
+            let nextZoom = min(max(pinchBaseZoomFactor * gesture.scale, 1.0), pinchMaxZoomFactor)
             trackedZoomFactor = nextZoom
             onPinchZoom?(nextZoom)
         default:
@@ -254,14 +307,15 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - UIGestureRecognizerDelegate
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard !isInteractionDisabled else { return false }
         if gestureRecognizer is UITapGestureRecognizer || gestureRecognizer is UILongPressGestureRecognizer {
             let point = gestureRecognizer.location(in: self)
             return isPointInFocusAllowedZone(point)
         }
         if let pan = gestureRecognizer as? UIPanGestureRecognizer {
-            guard activeFocusContainer != nil else { return false }
+            guard activeFocusContainer != nil, !isEVAdjustDisabled else { return false }
             let vel = pan.velocity(in: self)
-            return abs(vel.y) > abs(vel.x) * 1.15
+            return abs(vel.y) > abs(vel.x) * Constants.panVerticalDominanceRatio
         }
         if gestureRecognizer is UIPinchGestureRecognizer {
             return isRearLens
@@ -280,20 +334,28 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     private func showFocusReticle(at point: CGPoint, locked: Bool) {
         clearFocusReticle(animated: false)
 
-        let boxSize: CGFloat = locked ? 78 : 72
-        let sliderWidth: CGFloat = 34
-        let containerWidth = boxSize + sliderWidth + 12
-        let containerHeight = max(boxSize + 28, 124)
+        let boxSize: CGFloat = locked ? Constants.lockedBoxSize : Constants.unlockedBoxSize
+        let sliderWidth = Constants.evSliderWidth
+        let containerWidth = boxSize + sliderWidth + Constants.evSliderGap
+        let containerHeight = max(boxSize + 56, 152)
 
         let container = UIView(frame: CGRect(x: 0, y: 0, width: containerWidth, height: containerHeight))
         // Place EV slider on left side if tap is near right edge of screen
-        let placeSliderOnLeft = (point.x > bounds.width - 96)
-        let boxCenterX = placeSliderOnLeft ? (sliderWidth + 12 + boxSize / 2.0) : (boxSize / 2.0)
+        let placeSliderOnLeft = (point.x > bounds.width - Constants.rightEdgeFlipMargin)
+        let boxCenterX = placeSliderOnLeft ? (sliderWidth + Constants.evSliderGap + boxSize / 2.0) : (boxSize / 2.0)
         let boxCenterY = containerHeight / 2.0
 
+        let desiredCenterX = point.x - (boxCenterX - containerWidth / 2.0)
+        let halfW = containerWidth / 2.0
+        let halfH = containerHeight / 2.0
+        let minX = halfW + Constants.edgeClampMargin
+        let maxX = max(minX, bounds.width - halfW - Constants.edgeClampMargin)
+        let minY = safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset + halfH * 0.5
+        let maxY = max(minY, bounds.height - effectiveBottomExclusion - halfH * 0.5)
+
         container.center = CGPoint(
-            x: point.x - (boxCenterX - containerWidth / 2.0),
-            y: point.y
+            x: min(max(desiredCenterX, minX), maxX),
+            y: min(max(point.y, minY), maxY)
         )
         container.isUserInteractionEnabled = false
 
@@ -331,33 +393,35 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
             container.addSubview(lockLabel)
         }
 
-        // Vertical EV Sun Slider Track beside the focus reticle
-        let sliderX = placeSliderOnLeft ? (sliderWidth / 2.0) : (box.frame.maxX + 16)
-        let trackHeight: CGFloat = 96
-        let track = UIView(frame: CGRect(x: sliderX - 1, y: boxCenterY - trackHeight / 2.0, width: 2, height: trackHeight))
-        track.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.42)
-        track.layer.cornerRadius = 1
-        container.addSubview(track)
-        self.evSliderTrackView = track
+        // Vertical EV Sun Slider Track beside the focus reticle (hidden when EV is disabled under locked ISO)
+        if !isEVAdjustDisabled {
+            let sliderX = placeSliderOnLeft ? (sliderWidth / 2.0) : (box.frame.maxX + 16)
+            let trackHeight = Constants.evTrackHeight
+            let track = UIView(frame: CGRect(x: sliderX - 1, y: boxCenterY - trackHeight / 2.0, width: 2, height: trackHeight))
+            track.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.42)
+            track.layer.cornerRadius = 1
+            container.addSubview(track)
+            self.evSliderTrackView = track
 
-        let sunIcon = UIImageView(image: UIImage(systemName: "sun.max.fill"))
-        sunIcon.tintColor = .systemYellow
-        sunIcon.contentMode = .scaleAspectFit
-        sunIcon.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
-        container.addSubview(sunIcon)
-        self.evSunThumbView = sunIcon
+            let sunIcon = UIImageView(image: UIImage(systemName: "sun.max.fill"))
+            sunIcon.tintColor = .systemYellow
+            sunIcon.contentMode = .scaleAspectFit
+            sunIcon.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
+            container.addSubview(sunIcon)
+            self.evSunThumbView = sunIcon
 
-        let evLabel = UILabel()
-        evLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
-        evLabel.textColor = .systemYellow
-        evLabel.backgroundColor = UIColor.black.withAlphaComponent(0.62)
-        evLabel.layer.cornerRadius = 5
-        evLabel.clipsToBounds = true
-        evLabel.textAlignment = .center
-        evLabel.frame = CGRect(x: sliderX - 24, y: track.frame.maxY + 4, width: 48, height: 16)
-        evLabel.isHidden = (abs(currentEVBias) < 0.05)
-        container.addSubview(evLabel)
-        self.evValueLabel = evLabel
+            let evLabel = UILabel()
+            evLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+            evLabel.textColor = .systemYellow
+            evLabel.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+            evLabel.layer.cornerRadius = 5
+            evLabel.clipsToBounds = true
+            evLabel.textAlignment = .center
+            evLabel.frame = CGRect(x: sliderX - 24, y: track.frame.maxY + 4, width: 48, height: 16)
+            evLabel.isHidden = (abs(currentEVBias) < Constants.evStepThreshold)
+            container.addSubview(evLabel)
+            self.evValueLabel = evLabel
+        }
 
         addSubview(container)
         self.activeFocusContainer = container
@@ -376,11 +440,11 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
 
     private func updateEVSliderVisual(ev: Float) {
         guard let track = evSliderTrackView, let sun = evSunThumbView else { return }
-        let normalized = CGFloat((2.0 - min(max(ev, -2.0), 2.0)) / 4.0) // +2.0 -> top (0), -2.0 -> bottom (1)
+        let normalized = CGFloat((Constants.evMaxBias - min(max(ev, Constants.evMinBias), Constants.evMaxBias)) / (Constants.evMaxBias - Constants.evMinBias))
         let y = track.frame.minY + normalized * track.frame.height
         sun.center = CGPoint(x: track.center.x, y: y)
         evValueLabel?.text = String(format: "%+.1f", ev)
-        if abs(ev) >= 0.05 {
+        if abs(ev) >= Constants.evStepThreshold {
             evValueLabel?.isHidden = false
         }
     }
@@ -399,7 +463,7 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
             }
         }
         fadeWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Constants.reticleFadeDelaySeconds, execute: item)
     }
 
     private func clearFocusReticle(animated: Bool) {

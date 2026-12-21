@@ -22,7 +22,6 @@ final class CameraHardwareSyncCoordinator: ObservableObject {
         .debounce(for: .milliseconds(25), scheduler: RunLoop.main)
         .sink { [weak settings, weak cameraManager] in
             guard let settings, let cameraManager else { return }
-            guard !cameraManager.isSyncingLockedWhiteBalanceFromHardware else { return }
             cameraManager.applyWhiteBalanceLive(settings)
         }
         .store(in: &cancellables)
@@ -58,7 +57,7 @@ final class CameraHardwareSyncCoordinator: ObservableObject {
         .debounce(for: .milliseconds(20), scheduler: RunLoop.main)
         .sink { [weak settings, weak cameraManager] in
             guard let settings, let cameraManager else { return }
-            cameraManager.applyMirrorSettingOnly(settings)
+            cameraManager.applyVideoConnectionSettings(settings)
         }
         .store(in: &cancellables)
 

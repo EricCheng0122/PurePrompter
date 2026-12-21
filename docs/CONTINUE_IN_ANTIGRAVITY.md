@@ -22,8 +22,8 @@ cd PurePrompter
 ```text
 请继续迭代我的 iOS 项目「原感提词（PurePrompter）」，GitHub 仓库地址：https://github.com/EricCheng0122/PurePrompter
 1. 如果当前工作区还没有仓库代码，请先帮我 git clone 到当前目录；
-2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 7 条真机排坑铁律；
-3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub main 触发云端编译 → 等编译通过后下载最新 PurePrompter.ipa 到本地 builds/ 目录供我安装测试 → 同步发布对应版本 GitHub Release 并将 PurePrompter.ipa 上传到 Assets。
+2. 先完整阅读仓库里的 README.md、docs/PROJECT_CONTEXT.md 和 docs/DEV_LOG_AND_DECISIONS.md，了解完整背景、架构和 iPhone 17 Pro Max 10 条真机排坑铁律；
+3. 每次迭代完成后，请按固定发版流程执行：升级 project.yml 版本号 → 同步更新 README.md 更新记录与 docs/ 文档 → 提交并推送到 GitHub 触发云端单测与编译 → 打 tag（正式版 `vX.Y.Z` 自动发 Release 并更新 `docs/apps.json`；测试版 `vX.Y.Z-beta.N` 自动发 Pre-release 且严格不改 `docs/apps.json`）→ 如需本地安装可下载 PurePrompter.ipa 到本地 builds/ 目录。
 
 本次需要迭代的新需求如下：
 - （在这里写你的新想法或要改的地方）

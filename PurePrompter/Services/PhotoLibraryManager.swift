@@ -20,20 +20,67 @@ struct RecordedClipInfo: Identifiable, Equatable {
     let recordedAt: Date
 }
 
+/// Thread-safe state box for bridging PHImageManager async callbacks + Swift Task cancellation + timeout
+/// without capturing mutable locals in `@Sendable` closures.
+private final class PhotoAssetRequestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hasResumed = false
+    private var requestID: PHImageRequestID = PHInvalidImageRequestID
+    private var isCancelled = false
+
+    func setRequestID(_ id: PHImageRequestID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        requestID = id
+        return isCancelled
+    }
+
+    func markCancelledAndGetRequestID() -> PHImageRequestID {
+        lock.lock()
+        defer { lock.unlock() }
+        isCancelled = true
+        return requestID
+    }
+
+    func isAlreadyResumed() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hasResumed
+    }
+
+    func tryResume(_ continuation: CheckedContinuation<AVAsset?, Never>, with asset: AVAsset?) {
+        lock.lock()
+        guard !hasResumed else {
+            lock.unlock()
+            return
+        }
+        hasResumed = true
+        lock.unlock()
+        continuation.resume(returning: asset)
+    }
+}
+
 final class PhotoLibraryManager: ObservableObject {
     @Published var lastClip: RecordedClipInfo?
     @Published var statusMessage: String?
 
-    init() {
-        cleanupOrphanedTempVideos()
+    private let fileManager: FileManager
+    private var lastLimitedBlockedClipID: String?
+
+    init(fileManager: FileManager = .default) {
+        self.fileManager = fileManager
+        // Run temp-video cleanup off the main thread so cold launch never blocks on disk I/O
+        Task.detached(priority: .utility) { [weak self] in
+            self?.cleanupOrphanedTempVideos()
+        }
     }
 
     /// Removes stale legacy PurePrompter_*.mov files in tmp/ older than 24 hours.
     /// Does NOT touch `Application Support/PendingRecordings/` (managed by CameraManager crash recovery).
-    func cleanupOrphanedTempVideos() {
-        let tempDir = FileManager.default.temporaryDirectory
-        let cutoffDate = Date().addingTimeInterval(-24 * 60 * 60)
-        guard let items = try? FileManager.default.contentsOfDirectory(
+    func cleanupOrphanedTempVideos(now: Date = Date()) {
+        let tempDir = fileManager.temporaryDirectory
+        let cutoffDate = now.addingTimeInterval(-24 * 60 * 60)
+        guard let items = try? fileManager.contentsOfDirectory(
             at: tempDir,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) else { return }
@@ -41,7 +88,7 @@ final class PhotoLibraryManager: ObservableObject {
         for url in items where url.lastPathComponent.hasPrefix("PurePrompter_") && url.pathExtension.lowercased() == "mov" {
             let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             if let modDate, modDate < cutoffDate {
-                try? FileManager.default.removeItem(at: url)
+                try? fileManager.removeItem(at: url)
             }
         }
     }
@@ -60,6 +107,20 @@ final class PhotoLibraryManager: ObservableObject {
         }
         let result = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         return result == .authorized || result == .limited
+    }
+
+    /// Clears the in-memory `lastClip` reference and removes any associated temp staging file off the main thread.
+    @MainActor
+    func clearLastClip() {
+        let oldURL = lastClip?.tempFileURL
+        lastClip = nil
+        lastLimitedBlockedClipID = nil
+        if let oldURL {
+            let fm = fileManager
+            Task.detached(priority: .utility) {
+                try? fm.removeItem(at: oldURL)
+            }
+        }
     }
 
     /// Saves recorded video directly to iPhone system Photos library (no custom album creation),
@@ -104,7 +165,7 @@ final class PhotoLibraryManager: ObservableObject {
         let thumb = await Self.generateThumbnail(for: fileURL)
 
         // Immediately delete local staging file after confirmed Photos import (eliminates 4K double storage!)
-        try? FileManager.default.removeItem(at: fileURL)
+        try? fileManager.removeItem(at: fileURL)
 
         let info = RecordedClipInfo(
             id: localID,
@@ -114,11 +175,15 @@ final class PhotoLibraryManager: ObservableObject {
             recordedAt: Date()
         )
 
-        await MainActor.run {
-            if let oldURL = self.lastClip?.tempFileURL, oldURL != fileURL {
-                try? FileManager.default.removeItem(at: oldURL)
-            }
+        let staleTempURL: URL? = await MainActor.run {
+            let previousURL = self.lastClip?.tempFileURL
             self.lastClip = info
+            self.lastLimitedBlockedClipID = nil
+            return (previousURL != fileURL) ? previousURL : nil
+        }
+
+        if let staleTempURL {
+            try? fileManager.removeItem(at: staleTempURL)
         }
         return info
     }
@@ -145,19 +210,39 @@ final class PhotoLibraryManager: ObservableObject {
     }
 
     /// Deletes the exact last recorded video directly from iPhone system Photos library.
-    /// Distinguishes genuine deletion from `.limited` Photos access where the asset cannot be fetched or deleted.
+    /// Distinguishes genuine deletion from `.limited` Photos access where the asset cannot be fetched or deleted,
+    /// while preventing an infinite stuck state if the user externally deleted the clip in Photos under `.limited` access.
     func deleteLastClip() async -> DeleteClipResult {
         guard let clip = await MainActor.run(body: { self.lastClip }) else { return .cancelledOrFailed }
 
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
         guard let asset = fetchResult.firstObject else {
             let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            if status == .limited || status == .denied || status == .restricted {
+            if status == .denied || status == .restricted {
                 return .limitedAccessBlocked
             }
+            if status == .limited {
+                // First attempt reports `.limitedAccessBlocked` so the user is warned;
+                // a repeated attempt on the same missing clip clears the stale reference so UI never stays stuck.
+                let alreadyWarned = await MainActor.run { () -> Bool in
+                    if self.lastLimitedBlockedClipID == clip.id {
+                        self.lastClip = nil
+                        self.lastLimitedBlockedClipID = nil
+                        return true
+                    }
+                    self.lastLimitedBlockedClipID = clip.id
+                    return false
+                }
+                if alreadyWarned {
+                    if let url = clip.tempFileURL { try? fileManager.removeItem(at: url) }
+                    return .deleted
+                }
+                return .limitedAccessBlocked
+            }
+            if let url = clip.tempFileURL { try? fileManager.removeItem(at: url) }
             await MainActor.run {
-                if let url = clip.tempFileURL { try? FileManager.default.removeItem(at: url) }
                 self.lastClip = nil
+                self.lastLimitedBlockedClipID = nil
             }
             return .deleted
         }
@@ -166,9 +251,10 @@ final class PhotoLibraryManager: ObservableObject {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.deleteAssets([asset] as NSFastEnumeration)
             }
+            if let url = clip.tempFileURL { try? fileManager.removeItem(at: url) }
             await MainActor.run {
-                if let url = clip.tempFileURL { try? FileManager.default.removeItem(at: url) }
                 self.lastClip = nil
+                self.lastLimitedBlockedClipID = nil
             }
             return .deleted
         } catch {
@@ -176,59 +262,61 @@ final class PhotoLibraryManager: ObservableObject {
         }
     }
 
-    /// Fetches AVAsset for the last recorded clip from Photos library safely (returns nil on failure, never hangs).
+    /// Fetches AVAsset for the last recorded clip from Photos library safely (returns nil on failure, never hangs,
+    /// and immediately cancels underlying PHImageManager request when the enclosing Swift Task is cancelled).
     func fetchLastClipAVAsset() async -> AVAsset? {
         guard let clip = await MainActor.run(body: { self.lastClip }) else { return nil }
-        if let url = clip.tempFileURL, FileManager.default.fileExists(atPath: url.path) {
+        if let url = clip.tempFileURL, fileManager.fileExists(atPath: url.path) {
             return AVURLAsset(url: url)
         }
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
         guard let phAsset = fetchResult.firstObject else { return nil }
 
-        return await withCheckedContinuation { continuation in
-            let lock = NSLock()
-            var hasResumed = false
+        let requestState = PhotoAssetRequestState()
 
-            func finishOnce(_ asset: AVAsset?) {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !hasResumed else { return }
-                hasResumed = true
-                continuation.resume(returning: asset)
-            }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let options = PHVideoRequestOptions()
+                options.isNetworkAccessAllowed = true
+                options.deliveryMode = .highQualityFormat
 
-            let options = PHVideoRequestOptions()
-            options.isNetworkAccessAllowed = true
-            options.deliveryMode = .highQualityFormat
+                let requestID = PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, info in
+                    if let cancelled = info?[PHImageCancelledKey] as? Bool, cancelled {
+                        requestState.tryResume(continuation, with: nil)
+                        return
+                    }
+                    if info?[PHImageErrorKey] != nil {
+                        requestState.tryResume(continuation, with: nil)
+                        return
+                    }
+                    if let avAsset {
+                        requestState.tryResume(continuation, with: avAsset)
+                        return
+                    }
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    if !isDegraded {
+                        requestState.tryResume(continuation, with: nil)
+                    }
+                }
 
-            let requestID = PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, info in
-                if let cancelled = info?[PHImageCancelledKey] as? Bool, cancelled {
-                    finishOnce(nil)
-                    return
-                }
-                if info?[PHImageErrorKey] != nil {
-                    finishOnce(nil)
-                    return
-                }
-                if let avAsset {
-                    finishOnce(avAsset)
-                    return
-                }
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if !isDegraded {
-                    finishOnce(nil)
-                }
-            }
-
-            // Safety timeout (12s) so playback UI never spins forever if Photos daemon stalls
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 12.0) {
-                lock.lock()
-                let alreadyDone = hasResumed
-                lock.unlock()
-                if !alreadyDone {
+                let wasAlreadyCancelled = requestState.setRequestID(requestID)
+                if wasAlreadyCancelled {
                     PHImageManager.default().cancelImageRequest(requestID)
-                    finishOnce(nil)
+                    requestState.tryResume(continuation, with: nil)
+                    return
                 }
+
+                // Safety timeout (12s) so playback UI never spins forever if Photos daemon stalls
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 12.0) {
+                    guard !requestState.isAlreadyResumed() else { return }
+                    PHImageManager.default().cancelImageRequest(requestID)
+                    requestState.tryResume(continuation, with: nil)
+                }
+            }
+        } onCancel: {
+            let id = requestState.markCancelledAndGetRequestID()
+            if id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
             }
         }
     }

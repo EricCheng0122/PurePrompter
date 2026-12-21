@@ -35,7 +35,7 @@ final class LevelHUDModel: ObservableObject {
 
 /// Isolated CoreMotion manager for the dual-axis electronic spirit level.
 /// Holds zero @Published properties itself; CameraLevelHUDView subscribes strictly to `hudModel` (Iron Rule #7).
-/// Uses NSLock for cross-thread safety, 60Hz standby / 20Hz recording cadence, and >= 0.15° deadband deduplication.
+/// Delegates all 3D gravity math, EMA filtering, hysteresis, and deadband deduplication to `LevelMotionProcessor`.
 final class CameraLevelMotionManager: ObservableObject {
     // MARK: - Isolated Sub-Model (Zero MainCameraView Redraws!)
     let hudModel = LevelHUDModel()
@@ -68,33 +68,7 @@ final class CameraLevelMotionManager: ObservableObject {
     private var isRecordingFlag: Bool = false
     private var isEnabledFlag: Bool = true
     private var isRunningFlag: Bool = false
-    private var hasInitializedFilter: Bool = false
-    private var lastDispatchedState: LevelHUDState = LevelHUDState()
-
-    // EMA low-pass filter state (accessed strictly on motionQueue, reset under stateLock)
-    private let emaAlpha: Double = 0.22
-    private var emaRollDeg: Double = 0.0
-    private var emaPitchDeg: Double = 0.0
-    private var emaFlatX: Double = 0.0
-    private var emaFlatY: Double = 0.0
-
-    // Hysteresis thresholds (snappy ±0.8° lock-in, ±1.8° release prevents rapid re-triggering)
-    private let horizonLockEnterDeg: Double = 0.8
-    private let horizonLockExitDeg: Double = 1.8
-    private let flatLockEnterDeg: Double = 0.8
-    private let flatLockExitDeg: Double = 1.8
-    private let modeEnterFlatPitchDeg: Double = 75.0
-    private let modeExitFlatPitchDeg: Double = 70.0
-
-    // Deadband thresholds to silence tripod micro-noise (0 main-thread dispatches when stationary)
-    private let anglePublishThresholdDeg: Double = 0.15
-    private let flatPublishThreshold: Double = 0.0025
-
-    private var currentModeInternal: CameraLevelMode = .horizon
-    private var rollLockedInternal: Bool = false
-    private var pitchLockedInternal: Bool = false
-    private var flatLockedInternal: Bool = false
-    private var lockPulseCounter: Int = 0
+    private var processor = LevelMotionProcessor()
 
     // Main-thread only
     private var hapticGenerator: UIImpactFeedbackGenerator?
@@ -104,6 +78,14 @@ final class CameraLevelMotionManager: ObservableObject {
     }
 
     // MARK: - Lifecycle Control
+    private func applyUpdateInterval(isRecording: Bool) {
+        // 60Hz in standby for smooth alignment; 20Hz in recording ghost mode to minimize CPU/battery
+        let targetInterval: TimeInterval = isRecording ? (1.0 / 20.0) : (1.0 / 60.0)
+        if abs(motionManager.deviceMotionUpdateInterval - targetInterval) > 0.001 {
+            motionManager.deviceMotionUpdateInterval = targetInterval
+        }
+    }
+
     func start(isRecording: Bool, enabled: Bool) {
         stateLock.lock()
         isRecordingFlag = isRecording
@@ -126,20 +108,12 @@ final class CameraLevelMotionManager: ObservableObject {
             }
         }
 
-        // 60Hz in standby for smooth alignment; 20Hz in recording ghost mode to minimize CPU/battery
-        let targetInterval: TimeInterval = isRecording ? (1.0 / 20.0) : (1.0 / 60.0)
-        if abs(motionManager.deviceMotionUpdateInterval - targetInterval) > 0.001 {
-            motionManager.deviceMotionUpdateInterval = targetInterval
-        }
-
+        applyUpdateInterval(isRecording: isRecording)
         guard !alreadyRunning else { return }
 
         stateLock.lock()
         isRunningFlag = true
-        hasInitializedFilter = false
-        var activeState = lastDispatchedState
-        activeState.isActive = true
-        lastDispatchedState = activeState
+        processor.resetFilter(isActive: true)
         stateLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -172,10 +146,7 @@ final class CameraLevelMotionManager: ObservableObject {
         if !running {
             start(isRecording: isRecording, enabled: enabled)
         } else {
-            let targetInterval: TimeInterval = isRecording ? (1.0 / 20.0) : (1.0 / 60.0)
-            if abs(motionManager.deviceMotionUpdateInterval - targetInterval) > 0.001 {
-                motionManager.deviceMotionUpdateInterval = targetInterval
-            }
+            applyUpdateInterval(isRecording: isRecording)
             if !isRecording {
                 DispatchQueue.main.async { [weak self] in
                     self?.hapticGenerator?.prepare()
@@ -188,10 +159,7 @@ final class CameraLevelMotionManager: ObservableObject {
         stateLock.lock()
         let wasRunning = isRunningFlag
         isRunningFlag = false
-        hasInitializedFilter = false
-        var inactiveState = lastDispatchedState
-        inactiveState.isActive = false
-        lastDispatchedState = inactiveState
+        processor.resetFilter(isActive: false)
         stateLock.unlock()
 
         if wasRunning {
@@ -208,155 +176,26 @@ final class CameraLevelMotionManager: ObservableObject {
         }
     }
 
-    // MARK: - Gimbal-Lock-Free Gravity Processing & Hysteresis State Machine
+    // MARK: - Motion Queue Processing
     private func processMotionOnMotionQueue(_ motion: CMDeviceMotion) {
+        let g = motion.gravity
+
         stateLock.lock()
         let running = isRunningFlag
         let enabled = isEnabledFlag
         let recording = isRecordingFlag
-        let initialized = hasInitializedFilter
-        if !initialized {
-            hasInitializedFilter = true
+        guard running && enabled else {
+            stateLock.unlock()
+            return
         }
+        let output = processor.processGravity(gx: g.x, gy: g.y, gz: g.z)
         stateLock.unlock()
 
-        guard running && enabled else { return }
-
-        let g = motion.gravity
-        // Gimbal-lock-free Pitch & Roll directly from 3D gravity vector (Portrait orientation: g = (0, -1, 0) when upright)
-        let horizMag = sqrt(g.x * g.x + g.y * g.y)
-        let rawPitchDeg = atan2(g.z, horizMag) * 180.0 / .pi
-        let rawRollDeg = atan2(g.x, -g.y) * 180.0 / .pi
-
-        // Flat-surface 2D offset (gx, gy) when phone is facing down (g.z < 0) or up (g.z > 0)
-        let rawFlatX = g.x
-        let rawFlatY = (g.z < 0) ? -g.y : g.y
-
-        if !initialized {
-            emaRollDeg = rawRollDeg
-            emaPitchDeg = rawPitchDeg
-            emaFlatX = rawFlatX
-            emaFlatY = rawFlatY
-            currentModeInternal = abs(rawPitchDeg) > modeEnterFlatPitchDeg ? .flatSurface : .horizon
-            rollLockedInternal = false
-            pitchLockedInternal = false
-            flatLockedInternal = false
-        } else {
-            var rollDelta = rawRollDeg - emaRollDeg
-            if rollDelta > 180.0 { rollDelta -= 360.0 }
-            if rollDelta < -180.0 { rollDelta += 360.0 }
-            emaRollDeg += emaAlpha * rollDelta
-            if emaRollDeg > 180.0 { emaRollDeg -= 360.0 }
-            if emaRollDeg < -180.0 { emaRollDeg += 360.0 }
-
-            emaPitchDeg = emaPitchDeg + emaAlpha * (rawPitchDeg - emaPitchDeg)
-            emaFlatX = emaFlatX + emaAlpha * (rawFlatX - emaFlatX)
-            emaFlatY = emaFlatY + emaAlpha * (rawFlatY - emaFlatY)
-        }
-
-        // Mode switching with 5° hysteresis (enter flat mode > 75°, exit < 70°)
-        let absPitch = abs(emaPitchDeg)
-        if currentModeInternal == .horizon && absPitch > modeEnterFlatPitchDeg {
-            currentModeInternal = .flatSurface
-            rollLockedInternal = false
-            pitchLockedInternal = false
-        } else if currentModeInternal == .flatSurface && absPitch < modeExitFlatPitchDeg {
-            currentModeInternal = .horizon
-            flatLockedInternal = false
-        }
-
-        var didTriggerNewLock = false
-        let nextMode = currentModeInternal
-
-        if nextMode == .horizon {
-            let absRoll = abs(emaRollDeg)
-            if !rollLockedInternal {
-                if absRoll <= horizonLockEnterDeg {
-                    rollLockedInternal = true
-                    didTriggerNewLock = true
-                }
-            } else if absRoll > horizonLockExitDeg {
-                rollLockedInternal = false
-            }
-
-            if !pitchLockedInternal {
-                if absPitch <= horizonLockEnterDeg {
-                    pitchLockedInternal = true
-                    didTriggerNewLock = true
-                }
-            } else if absPitch > horizonLockExitDeg {
-                pitchLockedInternal = false
-            }
-        } else {
-            let flatSin = min(1.0, hypot(emaFlatX, emaFlatY))
-            let flatTiltDeg = asin(flatSin) * 180.0 / .pi
-            if !flatLockedInternal {
-                if flatTiltDeg <= flatLockEnterDeg {
-                    flatLockedInternal = true
-                    didTriggerNewLock = true
-                }
-            } else if flatTiltDeg > flatLockExitDeg {
-                flatLockedInternal = false
-            }
-        }
-
-        if didTriggerNewLock {
-            lockPulseCounter &+= 1
-        }
-
-        // Magnetic snap to 0.0° when locked
-        let snappedRoll = rollLockedInternal ? 0.0 : emaRollDeg
-        let snappedPitch = pitchLockedInternal ? 0.0 : emaPitchDeg
-        let snappedFlatX = flatLockedInternal ? 0.0 : emaFlatX
-        let snappedFlatY = flatLockedInternal ? 0.0 : emaFlatY
-        let isDualLevel = (nextMode == .horizon) ? (rollLockedInternal && pitchLockedInternal) : flatLockedInternal
-
-        let candidate = LevelHUDState(
-            rollDegrees: snappedRoll,
-            pitchDegrees: snappedPitch,
-            isRollLevel: rollLockedInternal,
-            isPitchLevel: pitchLockedInternal,
-            isDualAxisLevel: isDualLevel,
-            isActive: true,
-            mode: nextMode,
-            filteredRollDeg: emaRollDeg,
-            flatOffsetX: snappedFlatX,
-            flatOffsetY: snappedFlatY,
-            isFlatLocked: flatLockedInternal,
-            lockPulseToken: lockPulseCounter
-        )
-
-        // Deadband deduplication: skip main-thread dispatch completely when stationary (e.g. on tripod)
-        stateLock.lock()
-        let prev = lastDispatchedState
-        let shouldPublish: Bool
-        if !initialized
-            || candidate.isActive != prev.isActive
-            || candidate.mode != prev.mode
-            || candidate.isRollLevel != prev.isRollLevel
-            || candidate.isPitchLevel != prev.isPitchLevel
-            || candidate.isFlatLocked != prev.isFlatLocked
-            || candidate.isDualAxisLevel != prev.isDualAxisLevel
-            || candidate.lockPulseToken != prev.lockPulseToken {
-            shouldPublish = true
-        } else if nextMode == .horizon {
-            shouldPublish = abs(candidate.rollDegrees - prev.rollDegrees) >= anglePublishThresholdDeg
-                || abs(candidate.pitchDegrees - prev.pitchDegrees) >= anglePublishThresholdDeg
-                || abs(candidate.filteredRollDeg - prev.filteredRollDeg) >= anglePublishThresholdDeg
-        } else {
-            shouldPublish = abs(candidate.flatOffsetX - prev.flatOffsetX) >= flatPublishThreshold
-                || abs(candidate.flatOffsetY - prev.flatOffsetY) >= flatPublishThreshold
-        }
-
-        if shouldPublish {
-            lastDispatchedState = candidate
-        }
-        stateLock.unlock()
-
-        guard shouldPublish else { return }
+        guard output.shouldPublish else { return }
 
         // Strictly mute all haptics while recording (Iron Rule #8: protects OIS & microphone audio!)
-        let shouldFireHaptic = didTriggerNewLock && !recording
+        let shouldFireHaptic = output.didTriggerNewLock && !recording
+        let candidate = output.state
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

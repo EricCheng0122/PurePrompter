@@ -54,19 +54,6 @@ struct ParsedScript: Equatable {
     /// Human-readable duration label, e.g. `"约32秒"` or `"约1分40秒"`.
     let formattedDuration: String
 
-    /// Returns true if the given UTF-16 offset falls inside a spoken/emphasis segment.
-    func isSpoken(atUTF16Offset offset: Int) -> Bool {
-        guard offset >= 0 else { return false }
-        for seg in segments {
-            let start = seg.utf16Range.location
-            let end = start + seg.utf16Range.length
-            if offset >= start && offset < end {
-                return seg.kind.isSpokenTrack
-            }
-        }
-        return false
-    }
-
     static let empty = ParsedScript(
         displayText: "",
         segments: [],
@@ -78,30 +65,72 @@ struct ParsedScript: Equatable {
     )
 }
 
+private final class ParsedScriptCacheBox {
+    let value: ParsedScript
+    init(_ value: ParsedScript) {
+        self.value = value
+    }
+}
+
 /// Pure-Foundation parser shared across ScriptItem, TeleprompterOverlayView, and VoiceFollowEngine.
 ///
 /// Parsing rules (never drops characters inside `displayText`):
 /// 1. Leading speaker/role prefix at the beginning of a line (1...12 chars followed by `：` or `:`,
-///    excluding URLs and pure timestamps) -> `.rolePrefix`.
-/// 2. Full-width `（...）` and half-width `(...)` inline spans -> `.stageDirection`.
+///    excluding URLs, pure timestamps, step markers, and spoken lead-in words) -> `.rolePrefix`.
+/// 2. Full-width `（...）` and half-width `(...)` inline spans (supports nested parentheses) -> `.stageDirection`.
 /// 3. Full-width `【...】` and half-width `[...]` spans:
 ///    - Standalone line (only content on the line besides optional role prefix), OR
-///    - Inner text contains stage/camera/production keywords (e.g. 景/画面/动作/特写/近景/举/摇/展示/停顿/BGM/2版/尾口), OR
+///    - Inner text contains stage/camera/production keywords (case-insensitive), OR
 ///    - Inner text > 8 characters -> `.stageDirection`.
 ///    - Otherwise (short inline typo-fix or highlight word like `【都是】`, `【每一支】`) -> `.emphasis`.
 /// 4. Everything else -> `.spoken`.
 enum ScriptTextParser {
     private static let stageKeywords: [String] = [
         "画面", "动作", "景别", "特写", "近景", "中景", "远景", "全景", "俯拍", "仰拍",
-        "空镜", "转场", "停顿", "字幕", "花字", "贴片", "BGM", "bgm", "音效", "音乐",
+        "空镜", "转场", "停顿", "字幕", "花字", "贴片", "BGM", "音效", "音乐",
         "镜头", "切换", "展示", "举瓶", "举起", "拿着", "摇匀", "倒出", "撕开", "配料表",
         "包装", "产品", "微笑", "点头", "指向", "看镜头", "尾口", "2版", "二版",
         "钩子", "痛点", "CTA", "口播", "画外音", "旁白", "备注", "提示", "道具", "服装", "场景"
     ]
 
+    /// High-frequency spoken lead-in phrases followed by `：` / `:` that must NOT be stripped as speaker role prefixes.
+    private static let spokenLeadInPrefixes: Set<String> = [
+        "记住", "记住啊", "注意", "注意看", "注意听", "重点", "重点是", "重点来",
+        "比如", "比如说", "比方", "比方说", "例如", "总结", "提示", "温馨提示",
+        "核心", "关键", "秘诀", "技巧", "结论", "建议", "提醒", "说明", "其实", "切记", "别忘了"
+    ]
+
+    private static let stepMarkerRegex = try! NSRegularExpression(
+        pattern: #"^第[0-9一二三四五六七八九十两百]+[步点个条招天周月瓶支盒罐袋次遍]$"#
+    )
+
     private static let rolePrefixForbiddenChars = CharacterSet(charactersIn: "，。！？、；\"'“”‘’（）()【】[]<>《》/\\")
 
+    private static let parseCache: NSCache<NSString, ParsedScriptCacheBox> = {
+        let cache = NSCache<NSString, ParsedScriptCacheBox>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    static func clearCache() {
+        parseCache.removeAllObjects()
+    }
+
     static func parse(_ rawContent: String) -> ParsedScript {
+        if rawContent.isEmpty {
+            return .empty
+        }
+        let cacheKey = rawContent as NSString
+        if let cached = parseCache.object(forKey: cacheKey) {
+            return cached.value
+        }
+
+        let parsed = parseUncached(rawContent)
+        parseCache.setObject(ParsedScriptCacheBox(parsed), forKey: cacheKey)
+        return parsed
+    }
+
+    private static func parseUncached(_ rawContent: String) -> ParsedScript {
         let normalized = rawContent
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -164,6 +193,24 @@ enum ScriptTextParser {
         )
     }
 
+    /// Extracts spoken word character points directly from raw ASR transcript text WITHOUT applying
+    /// script syntax rules (role prefixes / stage directions), so colons or brackets emitted by
+    /// SFSpeechRecognizer never strip spoken words.
+    static func extractRawSpokenPoints(from rawText: String) -> [SpokenCharacterPoint] {
+        guard !rawText.isEmpty else { return [] }
+        var points: [SpokenCharacterPoint] = []
+        points.reserveCapacity(rawText.count)
+        var offset = 0
+        for ch in rawText {
+            let len = ch.utf16.count
+            if isSpokenWordCharacter(ch) {
+                points.append(SpokenCharacterPoint(char: ch, utf16Offset: offset, utf16Length: len))
+            }
+            offset += len
+        }
+        return points
+    }
+
     static func formatDuration(seconds: Int) -> String {
         guard seconds > 0 else { return "0秒" }
         if seconds < 60 {
@@ -220,7 +267,12 @@ enum ScriptTextParser {
         while idx < line.endIndex {
             let ch = line[idx]
             if let closer = closingDelimiter(for: ch) {
-                if let closeIdx = findMatchingClose(in: line, from: line.index(after: idx), closer: closer) {
+                if let closeIdx = findMatchingClose(
+                    in: line,
+                    from: line.index(after: idx),
+                    opener: ch,
+                    closer: closer
+                ) {
                     // Flush preceding spoken text
                     if spokenStart < idx {
                         let spokenText = String(line[spokenStart..<idx])
@@ -293,6 +345,13 @@ enum ScriptTextParser {
                 if lower == "http" || lower == "https" { return nil }
                 // Avoid pure numbers / timestamps like 00:15 or ratios like 3:1
                 if label.allSatisfy({ $0.isNumber }) { return nil }
+                // Avoid high-frequency spoken lead-in phrases (e.g. "记住：", "重点：", "注意：")
+                if spokenLeadInPrefixes.contains(label) { return nil }
+                // Avoid spoken step markers (e.g. "第1步：", "第一步：", "第二点：")
+                let nsLabel = label as NSString
+                if stepMarkerRegex.firstMatch(in: label, range: NSRange(location: 0, length: nsLabel.length)) != nil {
+                    return nil
+                }
                 // Avoid sentences with internal punctuation or brackets
                 if label.unicodeScalars.contains(where: { rolePrefixForbiddenChars.contains($0) }) {
                     return nil
@@ -322,11 +381,24 @@ enum ScriptTextParser {
         }
     }
 
-    private static func findMatchingClose(in line: String, from start: String.Index, closer: Character) -> String.Index? {
+    /// Finds matching closing bracket while tracking nesting depth (supports e.g. `（举起产品（蓝瓶）展示）`).
+    private static func findMatchingClose(
+        in line: String,
+        from start: String.Index,
+        opener: Character,
+        closer: Character
+    ) -> String.Index? {
         var idx = start
+        var depth = 1
         while idx < line.endIndex {
-            if line[idx] == closer {
-                return idx
+            let ch = line[idx]
+            if ch == opener {
+                depth += 1
+            } else if ch == closer {
+                depth -= 1
+                if depth == 0 {
+                    return idx
+                }
             }
             idx = line.index(after: idx)
         }
@@ -349,7 +421,7 @@ enum ScriptTextParser {
             return .stageDirection
         }
         for keyword in stageKeywords {
-            if trimmed.contains(keyword) {
+            if trimmed.localizedCaseInsensitiveContains(keyword) {
                 return .stageDirection
             }
         }
@@ -407,7 +479,7 @@ enum ScriptTextParser {
         return NSRange(location: startLoc, length: endLoc - startLoc)
     }
 
-    private static func isSpokenWordCharacter(_ ch: Character) -> Bool {
+    static func isSpokenWordCharacter(_ ch: Character) -> Bool {
         for scalar in ch.unicodeScalars {
             let v = scalar.value
             // CJK Unified Ideographs + Extensions

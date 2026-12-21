@@ -1,7 +1,14 @@
 .DS_Store
+Thumbs.db
 build/
+builds/
 dist/
 *.xcodeproj
+*.xcworkspace
 xcuserdata/
 DerivedData/
+.swiftpm/
 *.ipa
+*.dSYM
+*.dSYM.zip
+*.ips

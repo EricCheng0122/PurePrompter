@@ -1,10 +1,258 @@
 import SwiftUI
 import AVFoundation
 
+/// Thread-safe cleanup handle so `ClipPlayerController.deinit` can release AVPlayer observers
+/// without violating Swift strict concurrency actor isolation.
+private final class PlayerResourceCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var player: AVPlayer?
+    private var timeObserverToken: Any?
+    private var endObserver: NSObjectProtocol?
+
+    func store(player: AVPlayer, timeObserverToken: Any?, endObserver: NSObjectProtocol?) {
+        lock.lock()
+        self.player = player
+        self.timeObserverToken = timeObserverToken
+        self.endObserver = endObserver
+        lock.unlock()
+    }
+
+    func teardown() {
+        lock.lock()
+        let existingPlayer = player
+        let token = timeObserverToken
+        let obs = endObserver
+        player = nil
+        timeObserverToken = nil
+        endObserver = nil
+        lock.unlock()
+
+        if let token, let existingPlayer {
+            existingPlayer.removeTimeObserver(token)
+        }
+        if let obs {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        existingPlayer?.pause()
+    }
+}
+
+/// Lifecycle-safe playback controller for `LastClipPlayerView`.
+/// Prevents ghost playback after dismiss, observer leaks on rapid exit, and stale seek completions.
+@MainActor
+final class ClipPlayerController: ObservableObject {
+    enum LoadState: Equatable {
+        case loading
+        case ready
+        case failed(String)
+    }
+
+    @Published private(set) var loadState: LoadState = .loading
+    @Published private(set) var player: AVPlayer?
+    @Published var isPlaying: Bool = false
+    @Published var currentTime: Double = 0.0
+    @Published private(set) var totalDuration: Double = 0.0
+    @Published var isScrubbing: Bool = false
+    @Published var playOverlayOpacity: Double = 0.0
+
+    private var wasPlayingBeforeScrub: Bool = false
+    private var isSeekInFlight: Bool = false
+    private var pendingSeekTime: Double? = nil
+    private var isTornDown: Bool = false
+    private let cleanupBox = PlayerResourceCleanupBox()
+
+    deinit {
+        cleanupBox.teardown()
+    }
+
+    func loadClipAsset(
+        fetchAsset: @escaping () async -> AVAsset?,
+        fallbackDuration: TimeInterval
+    ) async {
+        isTornDown = false
+        resetPlayerResources()
+        loadState = .loading
+
+        guard let asset = await fetchAsset() else {
+            guard !Task.isCancelled, !isTornDown else { return }
+            loadState = .failed("无法从系统相册读取刚刚拍摄的视频，请确认相册权限为「完全访问」后重试。")
+            return
+        }
+        guard !Task.isCancelled, !isTornDown else { return }
+
+        let loadedDuration: Double
+        if let cmDuration = try? await asset.load(.duration),
+           cmDuration.isNumeric,
+           cmDuration.seconds.isFinite,
+           cmDuration.seconds > 0 {
+            loadedDuration = cmDuration.seconds
+        } else {
+            loadedDuration = max(fallbackDuration, 0.1)
+        }
+        guard !Task.isCancelled, !isTornDown else { return }
+
+        let item = AVPlayerItem(asset: asset)
+        let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.actionAtItemEnd = .pause
+
+        self.player = avPlayer
+        self.totalDuration = loadedDuration
+        self.currentTime = 0.0
+        self.loadState = .ready
+
+        attachObservers(to: avPlayer, item: item)
+
+        avPlayer.play()
+        self.isPlaying = true
+    }
+
+    private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem) {
+        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
+        let token = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak avPlayer] time in
+            Task { @MainActor [weak self, weak avPlayer] in
+                guard let self, !self.isTornDown, self.player === avPlayer, !self.isScrubbing else { return }
+                let sec = time.seconds
+                if sec.isFinite && sec >= 0 {
+                    self.currentTime = self.totalDuration > 0 ? min(sec, self.totalDuration) : sec
+                }
+            }
+        }
+
+        let endObs = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self, weak avPlayer] _ in
+            Task { @MainActor [weak self, weak avPlayer] in
+                guard let self, !self.isTornDown, self.player === avPlayer else { return }
+                self.isPlaying = false
+                if self.totalDuration > 0 {
+                    self.currentTime = self.totalDuration
+                }
+            }
+        }
+
+        cleanupBox.store(player: avPlayer, timeObserverToken: token, endObserver: endObs)
+    }
+
+    func teardown() {
+        isTornDown = true
+        resetPlayerResources()
+    }
+
+    private func resetPlayerResources() {
+        cleanupBox.teardown()
+        player = nil
+        isPlaying = false
+        isSeekInFlight = false
+        pendingSeekTime = nil
+        isScrubbing = false
+    }
+
+    func pause() {
+        player?.pause()
+        isPlaying = false
+    }
+
+    func togglePlayPause() {
+        guard !isTornDown, let activePlayer = player else { return }
+        if isPlaying {
+            activePlayer.pause()
+            isPlaying = false
+        } else {
+            if totalDuration > 0 && currentTime >= totalDuration - 0.08 {
+                activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak activePlayer] _ in
+                    Task { @MainActor [weak self, weak activePlayer] in
+                        guard let self, let activePlayer, !self.isTornDown, self.player === activePlayer else { return }
+                        self.currentTime = 0
+                        activePlayer.play()
+                        self.isPlaying = true
+                    }
+                }
+            } else {
+                activePlayer.play()
+                isPlaying = true
+            }
+            flashPlayIndicator()
+        }
+    }
+
+    func updateScrubbing(to targetSeconds: Double) {
+        if !isScrubbing {
+            isScrubbing = true
+            wasPlayingBeforeScrub = isPlaying
+            player?.pause()
+            isPlaying = false
+        }
+        currentTime = targetSeconds
+        requestPreciseSeek(to: targetSeconds)
+    }
+
+    func finishScrubbing(at seconds: Double) {
+        currentTime = seconds
+        guard !isTornDown, let activePlayer = player else {
+            isScrubbing = false
+            return
+        }
+        pendingSeekTime = nil
+        let shouldResume = wasPlayingBeforeScrub
+        let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
+        activePlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak activePlayer] _ in
+            Task { @MainActor [weak self, weak activePlayer] in
+                guard let self, let activePlayer, !self.isTornDown, self.player === activePlayer else { return }
+                self.isSeekInFlight = false
+                self.isScrubbing = false
+                if shouldResume {
+                    if self.totalDuration > 0 && seconds >= self.totalDuration - 0.08 {
+                        activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak activePlayer] _ in
+                            Task { @MainActor [weak self, weak activePlayer] in
+                                guard let self, let activePlayer, !self.isTornDown, self.player === activePlayer else { return }
+                                self.currentTime = 0
+                                activePlayer.play()
+                                self.isPlaying = true
+                            }
+                        }
+                    } else {
+                        activePlayer.play()
+                        self.isPlaying = true
+                    }
+                }
+            }
+        }
+    }
+
+    private func requestPreciseSeek(to seconds: Double) {
+        guard !isTornDown, let activePlayer = player else { return }
+        if isSeekInFlight {
+            pendingSeekTime = seconds
+            return
+        }
+        isSeekInFlight = true
+        let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
+        activePlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak activePlayer] _ in
+            Task { @MainActor [weak self, weak activePlayer] in
+                guard let self, let activePlayer, !self.isTornDown, self.player === activePlayer else { return }
+                self.isSeekInFlight = false
+                if let next = self.pendingSeekTime {
+                    self.pendingSeekTime = nil
+                    self.requestPreciseSeek(to: next)
+                }
+            }
+        }
+    }
+
+    private func flashPlayIndicator() {
+        playOverlayOpacity = 0.75
+        withAnimation(.easeOut(duration: 0.45)) {
+            playOverlayOpacity = 0.0
+        }
+    }
+}
+
 /// Full-screen post-take review player with:
 /// - Automatic camera pause & forced iPhone speaker routing (fixes silent playback when DJI USB-C RX is connected)
 /// - Frame-accurate custom high-hit-area scrubber (zero-tolerance seek with live frame preview)
-/// - Three-action shoot-loop footer: Delete & Retake / Keep & Shoot Again / Pass -> Next Script
+/// - Two-action shoot-loop footer: Delete & Retake / Keep & Continue Shooting (Iron Rule #11)
 /// - Safe deletion handling (cancelling iOS Photos delete prompt keeps the review view open)
 /// - Explicit load error state with Retry & Back actions (never spins forever)
 struct LastClipPlayerView: View {
@@ -17,28 +265,9 @@ struct LastClipPlayerView: View {
     let onDelete: () async -> Bool
 
     @Environment(\.dismiss) private var dismiss
-
-    private enum LoadState {
-        case loading
-        case ready
-        case failed(String)
-    }
-
-    @State private var loadState: LoadState = .loading
-    @State private var player: AVPlayer?
-    @State private var isPlaying: Bool = false
-    @State private var currentTime: Double = 0.0
-    @State private var totalDuration: Double = 0.0
-    @State private var isScrubbing: Bool = false
-    @State private var wasPlayingBeforeScrub: Bool = false
-    @State private var isSeekInFlight: Bool = false
-    @State private var pendingSeekTime: Double? = nil
+    @StateObject private var controller = ClipPlayerController()
     @State private var isDeleting: Bool = false
     @State private var reloadTrigger: Int = 0
-    @State private var playOverlayOpacity: Double = 0.0
-
-    @State private var timeObserverToken: Any?
-    @State private var endObserver: NSObjectProtocol?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -91,7 +320,7 @@ struct LastClipPlayerView: View {
             ZStack {
                 Color.black
 
-                switch loadState {
+                switch controller.loadState {
                 case .loading:
                     VStack(spacing: 12) {
                         ProgressView()
@@ -103,23 +332,23 @@ struct LastClipPlayerView: View {
                     }
 
                 case .ready:
-                    if let player {
+                    if let player = controller.player {
                         PureAVPlayerLayerView(player: player)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                togglePlayPause()
+                                controller.togglePlayPause()
                             }
 
                         // Subtle center play/pause state flash
-                        Image(systemName: isPlaying ? "play.fill" : "pause.fill")
+                        Image(systemName: controller.isPlaying ? "play.fill" : "pause.fill")
                             .font(.system(size: 34, weight: .bold))
                             .foregroundColor(.white)
                             .frame(width: 72, height: 72)
                             .background(Color.black.opacity(0.5))
                             .clipShape(Circle())
-                            .opacity(isPlaying ? playOverlayOpacity : 0.88)
+                            .opacity(controller.isPlaying ? controller.playOverlayOpacity : 0.88)
                             .allowsHitTesting(false)
-                            .animation(.easeOut(duration: 0.18), value: isPlaying)
+                            .animation(.easeOut(duration: 0.18), value: controller.isPlaying)
                     }
 
                 case .failed(let message):
@@ -169,14 +398,14 @@ struct LastClipPlayerView: View {
             .clipped()
 
             // Precision Frame-Accurate Scrubber Dock (>= 48pt touch target)
-            if case .ready = loadState {
+            if case .ready = controller.loadState {
                 precisionScrubberBar
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
                     .padding(.bottom, 6)
             }
 
-            // Bottom 3-Button Shoot Loop Action Dock
+            // Bottom 2-Button Shoot Loop Action Dock
             bottomActionDock
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
@@ -188,26 +417,26 @@ struct LastClipPlayerView: View {
             onEnterPlayback()
         }
         .onDisappear {
-            teardownPlayer()
+            controller.teardown()
             onExitPlayback()
         }
         .task(id: reloadTrigger) {
-            await loadClipAsset()
+            await controller.loadClipAsset(fetchAsset: fetchAsset, fallbackDuration: clip.duration)
         }
     }
 
     // MARK: - Custom High-Hit-Area Precision Scrubber
     private var precisionScrubberBar: some View {
-        let safeDuration = max(totalDuration, 0.01)
-        let progress = min(max(currentTime / safeDuration, 0.0), 1.0)
+        let safeDuration = max(controller.totalDuration, 0.01)
+        let progress = min(max(controller.currentTime / safeDuration, 0.0), 1.0)
 
         return VStack(spacing: 4) {
             HStack(spacing: 12) {
                 // Play / Pause Button (44x44 touch target)
                 Button {
-                    togglePlayPause()
+                    controller.togglePlayPause()
                 } label: {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundColor(.white)
                         .frame(width: 44, height: 44)
@@ -220,24 +449,21 @@ struct LastClipPlayerView: View {
                 GeometryReader { proxy in
                     let trackWidth = max(1, proxy.size.width)
                     let thumbX = trackWidth * CGFloat(progress)
+                    let isScrubbing = controller.isScrubbing
 
                     ZStack(alignment: .leading) {
-                        // Generous invisible touch area
                         Color.clear
                             .frame(height: 48)
                             .contentShape(Rectangle())
 
-                        // Background rail
                         Capsule()
                             .fill(Color.white.opacity(0.24))
                             .frame(height: isScrubbing ? 7 : 5)
 
-                        // Active elapsed rail
                         Capsule()
                             .fill(Color.yellow)
                             .frame(width: max(0, thumbX), height: isScrubbing ? 7 : 5)
 
-                        // Scrubbing thumb
                         Circle()
                             .fill(Color.white)
                             .frame(width: isScrubbing ? 22 : 16, height: isScrubbing ? 22 : 16)
@@ -248,22 +474,12 @@ struct LastClipPlayerView: View {
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
-                                if !isScrubbing {
-                                    isScrubbing = true
-                                    wasPlayingBeforeScrub = isPlaying
-                                    player?.pause()
-                                    isPlaying = false
-                                }
                                 let ratio = min(max(Double(value.location.x / trackWidth), 0.0), 1.0)
-                                let target = ratio * safeDuration
-                                currentTime = target
-                                requestPreciseSeek(to: target)
+                                controller.updateScrubbing(to: ratio * safeDuration)
                             }
                             .onEnded { value in
                                 let ratio = min(max(Double(value.location.x / trackWidth), 0.0), 1.0)
-                                let target = ratio * safeDuration
-                                currentTime = target
-                                finishScrubbing(at: target)
+                                controller.finishScrubbing(at: ratio * safeDuration)
                             }
                     )
                 }
@@ -272,17 +488,17 @@ struct LastClipPlayerView: View {
 
             // Precise Timestamp Row
             HStack {
-                Text(formatPreciseTime(currentTime))
+                Text(TimecodeFormatter.formatPreciseTime(controller.currentTime))
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundColor(isScrubbing ? .yellow : .white.opacity(0.92))
+                    .foregroundColor(controller.isScrubbing ? .yellow : .white.opacity(0.92))
                 Spacer()
-                if isScrubbing {
+                if controller.isScrubbing {
                     Text("逐帧精准预览")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.yellow.opacity(0.9))
                     Spacer()
                 }
-                Text(formatPreciseTime(totalDuration))
+                Text(TimecodeFormatter.formatPreciseTime(controller.totalDuration))
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white.opacity(0.62))
             }
@@ -290,15 +506,14 @@ struct LastClipPlayerView: View {
         }
     }
 
-    // MARK: - Bottom 3-Button Action Dock
+    // MARK: - Bottom 2-Button Action Dock
     private var bottomActionDock: some View {
         HStack(spacing: 10) {
             // 1. Delete & Retake (only dismisses if Photos deletion actually succeeded)
             Button {
                 guard !isDeleting else { return }
                 isDeleting = true
-                player?.pause()
-                isPlaying = false
+                controller.pause()
                 Task {
                     let deleted = await onDelete()
                     await MainActor.run {
@@ -348,172 +563,9 @@ struct LastClipPlayerView: View {
         }
     }
 
-    // MARK: - Asset Loading & Playback Controls
-    @MainActor
-    private func loadClipAsset() async {
-        teardownPlayer()
-        loadState = .loading
-
-        guard let asset = await fetchAsset() else {
-            loadState = .failed("无法从系统相册读取刚刚拍摄的视频，请确认相册权限为「完全访问」后重试。")
-            return
-        }
-
-        let loadedDuration: Double
-        if let cmDuration = try? await asset.load(.duration), cmDuration.isNumeric, cmDuration.seconds.isFinite, cmDuration.seconds > 0 {
-            loadedDuration = cmDuration.seconds
-        } else {
-            loadedDuration = max(clip.duration, 0.1)
-        }
-
-        let item = AVPlayerItem(asset: asset)
-        let avPlayer = AVPlayer(playerItem: item)
-        avPlayer.actionAtItemEnd = .pause
-
-        self.player = avPlayer
-        self.totalDuration = loadedDuration
-        self.currentTime = 0.0
-        self.loadState = .ready
-
-        attachObservers(to: avPlayer, item: item)
-
-        avPlayer.play()
-        self.isPlaying = true
-    }
-
-    @MainActor
-    private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem) {
-        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
-        timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-            guard !isScrubbing else { return }
-            let sec = time.seconds
-            if sec.isFinite && sec >= 0 {
-                currentTime = min(sec, max(totalDuration, sec))
-            }
-        }
-
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { _ in
-            isPlaying = false
-            if totalDuration > 0 {
-                currentTime = totalDuration
-            }
-        }
-    }
-
-    @MainActor
-    private func teardownPlayer() {
-        if let token = timeObserverToken, let existingPlayer = player {
-            existingPlayer.removeTimeObserver(token)
-        }
-        timeObserverToken = nil
-        if let obs = endObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        endObserver = nil
-        player?.pause()
-        player = nil
-        isPlaying = false
-        isSeekInFlight = false
-        pendingSeekTime = nil
-    }
-
-    private func togglePlayPause() {
-        guard let player else { return }
-        if isPlaying {
-            player.pause()
-            isPlaying = false
-        } else {
-            if totalDuration > 0 && currentTime >= totalDuration - 0.08 {
-                let zero = CMTime.zero
-                player.seek(to: zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                    DispatchQueue.main.async {
-                        self.currentTime = 0
-                        player.play()
-                        self.isPlaying = true
-                    }
-                }
-            } else {
-                player.play()
-                isPlaying = true
-            }
-            flashPlayIndicator()
-        }
-    }
-
-    private func flashPlayIndicator() {
-        playOverlayOpacity = 0.75
-        withAnimation(.easeOut(duration: 0.45)) {
-            playOverlayOpacity = 0.0
-        }
-    }
-
-    private func requestPreciseSeek(to seconds: Double) {
-        guard let player else { return }
-        if isSeekInFlight {
-            pendingSeekTime = seconds
-            return
-        }
-        isSeekInFlight = true
-        let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            DispatchQueue.main.async {
-                self.isSeekInFlight = false
-                if let next = self.pendingSeekTime {
-                    self.pendingSeekTime = nil
-                    self.requestPreciseSeek(to: next)
-                }
-            }
-        }
-    }
-
-    private func finishScrubbing(at seconds: Double) {
-        guard let player else {
-            isScrubbing = false
-            return
-        }
-        pendingSeekTime = nil
-        let shouldResume = wasPlayingBeforeScrub
-        let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            DispatchQueue.main.async {
-                self.isSeekInFlight = false
-                self.isScrubbing = false
-                if shouldResume {
-                    if self.totalDuration > 0 && seconds >= self.totalDuration - 0.08 {
-                        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                            DispatchQueue.main.async {
-                                self.currentTime = 0
-                                player.play()
-                                self.isPlaying = true
-                            }
-                        }
-                    } else {
-                        player.play()
-                        self.isPlaying = true
-                    }
-                }
-            }
-        }
-    }
-
     private func stopPlaybackAndDismiss() {
-        player?.pause()
-        isPlaying = false
+        controller.teardown()
         dismiss()
-    }
-
-    private func formatPreciseTime(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "00:00.0" }
-        let totalTenths = Int((seconds * 10.0).rounded(.down))
-        let tenths = totalTenths % 10
-        let totalSeconds = totalTenths / 10
-        let mins = totalSeconds / 60
-        let secs = totalSeconds % 60
-        return String(format: "%02d:%02d.%d", mins, secs, tenths)
     }
 }
 
@@ -552,4 +604,21 @@ private final class PlayerLayerContainerUIView: UIView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+}
+
+#Preview("LastClipPlayerView - Failed State") {
+    LastClipPlayerView(
+        clip: RecordedClipInfo(
+            id: "preview-clip",
+            tempFileURL: nil,
+            thumbnail: nil,
+            duration: 12.4,
+            recordedAt: Date()
+        ),
+        scriptTitle: "哈药钙铁锌 · 钩子口播",
+        fetchAsset: { nil },
+        onEnterPlayback: {},
+        onExitPlayback: {},
+        onDelete: { false }
+    )
 }
