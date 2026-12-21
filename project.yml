@@ -38,7 +38,7 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: PurePrompter/Resources/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera.beta
+        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera
         PRODUCT_NAME: PurePrompter
         CODE_SIGN_STYLE: Automatic
 
@@ -52,7 +52,7 @@ targets:
       - target: PurePrompter
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera.beta.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.pureprompter.camera.tests
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_STYLE: Automatic
         SWIFT_STRICT_CONCURRENCY: targeted

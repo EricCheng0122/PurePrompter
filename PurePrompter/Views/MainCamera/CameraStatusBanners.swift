@@ -282,60 +282,6 @@ struct FailedSaveRetryBarView: View {
     }
 }
 
-// MARK: - Camera Startup Diagnostics Card
-struct CameraStartupDiagnosticsCardView: View {
-    let startupStatusText: String?
-    let selectedLens: CameraLensOption
-    @ObservedObject var telemetry: CameraTelemetryModel
-    let videoAuthSummary: String
-    let audioAuthSummary: String
-    let detectedCameraSummary: String
-    let onAuthorizeAndStart: () -> Void
-    let onStartDirectly: () -> Void
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(startupStatusText ?? "\(selectedLens.statusTag(telephotoZoomDisplay: telemetry.telephotoZoomDisplay))相机待启动")
-                .font(.subheadline.bold())
-                .foregroundColor(.yellow)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("相机权限：\(videoAuthSummary)　麦克风：\(audioAuthSummary)")
-                Text("当前镜头：\(detectedCameraSummary)")
-            }
-            .font(.caption.monospaced())
-            .foregroundColor(.white.opacity(0.85))
-
-            HStack(spacing: 10) {
-                Button(action: onAuthorizeAndStart) {
-                    Text("授权并开启相机")
-                        .font(.subheadline.bold())
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color.yellow)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-
-                Button(action: onStartDirectly) {
-                    Text("直连相机硬件")
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color.white.opacity(0.18))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
-                }
-            }
-        }
-        .padding(14)
-        .background(Color.black.opacity(0.78))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
-    }
-}
-
 // MARK: - Permission Error Overlay
 struct PermissionErrorOverlayView: View {
     let error: String

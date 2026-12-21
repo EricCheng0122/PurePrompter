@@ -249,22 +249,6 @@ struct MainCameraView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                    // Interactive Camera Startup & Diagnostics Card (auto-hides once preview is live)
-                    if !cameraManager.isSessionRunning && cameraManager.permissionError == nil {
-                        CameraStartupDiagnosticsCardView(
-                            startupStatusText: cameraManager.startupStatusText,
-                            selectedLens: settings.selectedLens,
-                            telemetry: cameraManager.telemetryModel,
-                            videoAuthSummary: cameraManager.videoAuthSummary,
-                            audioAuthSummary: cameraManager.audioAuthSummary,
-                            detectedCameraSummary: cameraManager.detectedCameraSummary,
-                            onAuthorizeAndStart: { cameraManager.start(with: settings, forcePrompt: true) },
-                            onStartDirectly: { cameraManager.startSessionDirectly(with: settings) }
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
-                    }
-
                     // Floating Toast Message
                     if let toastMessage = viewModel.toastMessage {
                         Text(toastMessage)

@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.1.0-beta.1）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.1.0）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -46,7 +46,7 @@
 | **v2.0.2** | 31 | **晨拍紧急修复**：① 根治提词框默认偏低且一按录制就下移的布局 Bug（修复 SwiftUI `ZStack` 缺 `alignment: .top` 导致居中与开录下沉，并锁死顶栏 32pt 高度），恢复全宽贴顶位置与单行字数；② 新增「不滚动」一键开关（及提词设置同步项），短稿拍摄保持静止；③ 回看页底部移除「过稿→下一条」，保留清爽两键「删并重拍 / 保留并继续」；④ 提词框下方按钮行移除重复的「换稿」按钮。 |
 | **v2.0.3** | 32 | **构图查看优化**：① 提词框下方把手条左侧新增「移动」拖动把手（按住可上下自由拖动整块提词框与下方提示/控制区，开拍后留在原位；拖离默认位置后显示「归位」一键弹回顶部贴镜头）；② 把手条右侧新增「隐藏」一键清屏（隐藏提词框、控制区与刚拍回看条，左上角留极小「显示提词」胶囊 1 秒恢复且保留当前滚词进度）。 |
 | **v2.0.4** | 33 | **曝光与防误触修复**：① 根治回看返回后画面变暗/偏色问题（进回看前完整记录 ISO/快门/白平衡增益/测光点/变焦/AE-AF 锁光学快照，返回后 1:1 精准复原，不再用冷启动快门把 ISO 算崩）；② 解除 50Hz 防频闪低 ISO（<47）永久卡死变暗的数学死锁（改为 1% 相对步进阈值与自适应追平）；③ 新增录制键及底部控制区/顶栏对焦防误触禁区（底部 184pt 待机 / 136pt 录制中禁触对焦与长按锁焦），并将录制键触控热区扩大至 92×92。 |
-| **v2.1.0-beta.1** | CI自增 | **测试版并行隔离 + 工程化/CI/合规/架构全面加固**：① `beta/v2.1.0-beta.1` 使用独立 Bundle ID（`com.pureprompter.camera.beta`）与显示名 `PurePrompter Beta`，与正式版并行安装不覆盖数据；② `project.yml` 对齐 `xcodeVersion: "16.4"`、移除废弃 `ENABLE_BITCODE`、启用 `SWIFT_STRICT_CONCURRENCY: targeted`、Release 输出 `dwarf-with-dsym` 并新增 `PurePrompterTests` 单测 Target；③ CI 拆分为只读 `build`（含 Simulator 单测、非阻断 SwiftLint、`PlistBuddy` 校验 IPA 与 `.dSYM` 上传）与 `release`（SemVer 与 `project.yml` 版本校验、预发布 `--prerelease` 严格跳过 `docs/apps.json`、正式版按 SemVer 降序更新 + rebase 重试）；④ 补齐 `PrivacyInfo.xcprivacy`（`CA92.1`/`C617.1`/`E174.1`）与 `ITSAppUsesNonExemptEncryption=false`。 |
+| **v2.1.0** | CI自增 | **全量 27 项深度代码审查重构 + 50 项单测 + 隐私合规 + 双 Job CI 正式版**：① 相机与主界面高频状态彻底拆分隔离（`RecordingTimerModel` / `CameraTelemetryModel` / `AudioMeterLevels` / `MainCameraViewModel` + 独立子视图），消除录制期 1Hz 重绘与调参整页 diff，音频电平改单 `Canvas`、Tally 红框改 1Hz 低频步进；② 相机/音频/水平仪/剧本/语音引擎全面模块化拆解（`AudioMeterDSP` / `AutoISOController` / `ExternalMicSilenceDetector` / `LevelMotionProcessor` / `PendingRecordingStore` / `CaptureAssetWriterPipeline` / `ScriptImportCodec` / `ScriptStore` / `MandarinSpeechTokenizer` / `VoiceScriptMatcher`），根治 `LastClipPlayerView` 幽灵播放、EV 双触发、多场次 UUID 冲突与 `prompterWidthRatio` 未持久化等全部高/中危问题；③ 移除底部「前置/后置相机待启动」诊断弹窗（保留权限被拒遮罩），正式版显示名称保持 `原感相机`（`com.pureprompter.camera`）；④ `project.yml` 对齐 `xcodeVersion: "16.4"`、开启 `SWIFT_STRICT_CONCURRENCY: targeted`、Release 输出 `dwarf-with-dsym`、新增 50 项 iOS Simulator 单元测试；补齐 `PrivacyInfo.xcprivacy` 与 `ITSAppUsesNonExemptEncryption=false`；CI 拆分为只读 `build` 与 `release` 双 Job（支持预发布 `--prerelease` 隔离与正式版 SideStore 自动更新）。 |
 
 ---
 
