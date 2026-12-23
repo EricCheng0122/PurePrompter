@@ -17,6 +17,21 @@ struct PendingFailedSave: Equatable {
 /// and Iron Rule #8 (zero haptic motor bursts during recording).
 @MainActor
 final class MainCameraViewModel: ObservableObject {
+    /// Lightweight dependency context enabling deterministic unit tests of record tap & error flows without hardware.
+    /// All closures are invoked strictly on `@MainActor`.
+    struct RecordActionContext: @unchecked Sendable {
+        let isStartingRecording: () -> Bool
+        let setStartingRecording: (Bool) -> Void
+        let isRecording: () -> Bool
+        let isSessionRunning: () -> Bool
+        let startSession: () -> Void
+        let stopRecording: () -> Void
+        let checkAudioReady: (@escaping @Sendable (AudioReadinessStatus) -> Void) -> Void
+        let dismissExternalMicNoSignalAlert: () -> Void
+        let startRecording: () -> Void
+        let triggerWarningHaptic: () -> Void
+    }
+
     @Published var toastMessage: String?
     @Published var toastIsError: Bool = false
     @Published var pendingFailedSave: PendingFailedSave?
@@ -30,6 +45,7 @@ final class MainCameraViewModel: ObservableObject {
     @Published var showExternalMicNoSignalAlert: Bool = false
     @Published var externalMicNoSignalName: String = "外接麦克风"
 
+    private let clock: Clock
     private var toastGeneration: Int = 0
     private var toastTask: Task<Void, Never>?
     private var startupCameraTask: Task<Void, Never>?
@@ -45,6 +61,10 @@ final class MainCameraViewModel: ObservableObject {
         static let toastDurationNanoseconds: UInt64 = 2_600_000_000
     }
 
+    init(clock: Clock = SystemClock()) {
+        self.clock = clock
+    }
+
     deinit {
         toastTask?.cancel()
         startupCameraTask?.cancel()
@@ -57,7 +77,7 @@ final class MainCameraViewModel: ObservableObject {
         startupCameraTask = Task { [weak self, weak cameraManager, weak settings] in
             try? await Task.sleep(nanoseconds: Constants.startupDelayNanoseconds)
             guard !Task.isCancelled, self != nil, let cameraManager, let settings else { return }
-            cameraManager.start(with: settings, forcePrompt: false)
+            cameraManager.start(with: settings, forcePrompt: true)
         }
     }
 
@@ -94,6 +114,13 @@ final class MainCameraViewModel: ObservableObject {
             }
         }
 
+        photoManager.onSaveMetricsRecorded = { [weak cameraManager] durationSeconds, errorCategory in
+            cameraManager?.diagnosticsService.recordPhotoSaveResult(
+                durationSeconds: durationSeconds,
+                errorCategory: errorCategory
+            )
+        }
+
         voiceFollowEngine.loadScript(scriptStore.activeScript)
 
         cameraManager.setSpeechAudioHandler { [weak voiceFollowEngine] sampleBuffer in
@@ -128,9 +155,12 @@ final class MainCameraViewModel: ObservableObject {
 
         cameraManager.onRecordingError = { [weak self, weak cameraManager, weak prompterRuntime] msg in
             Task { @MainActor [weak self, weak cameraManager, weak prompterRuntime] in
-                cameraManager?.isStartingRecording = false
-                prompterRuntime?.isAutoScrolling = false
-                self?.showToast(msg, isError: true)
+                guard let self, let prompterRuntime else { return }
+                self.handleRecordingError(
+                    msg,
+                    setStartingRecording: { cameraManager?.isStartingRecording = $0 },
+                    prompterRuntime: prompterRuntime
+                )
             }
         }
 
@@ -151,7 +181,11 @@ final class MainCameraViewModel: ObservableObject {
         }
     }
 
-    func unbindCallbacks(cameraManager: CameraManager, scriptStore: ScriptStore) {
+    func unbindCallbacks(
+        cameraManager: CameraManager,
+        scriptStore: ScriptStore,
+        photoManager: PhotoLibraryManager? = nil
+    ) {
         cancelPendingTasks()
         cameraManager.onCameraAndMicPermissionsReady = nil
         cameraManager.setSpeechAudioHandler(nil)
@@ -161,6 +195,7 @@ final class MainCameraViewModel: ObservableObject {
         cameraManager.onRecordingError = nil
         cameraManager.onLowDiskSpaceWarning = nil
         scriptStore.onStorageError = nil
+        photoManager?.onSaveMetricsRecorded = nil
     }
 
     // MARK: - Lens Switching (Generation-Guarded Against Rapid Tap Rollback Races)
@@ -170,6 +205,23 @@ final class MainCameraViewModel: ObservableObject {
         cameraManager: CameraManager,
         prompterRuntime: PrompterRuntimeState,
         isRecordEngaged: Bool
+    ) {
+        switchToLens(
+            lens,
+            settings: settings,
+            prompterRuntime: prompterRuntime,
+            isRecordEngaged: isRecordEngaged
+        ) { toLens, fromLens, onFailure in
+            cameraManager.switchLens(to: toLens, from: fromLens, settings: settings, onFailure: onFailure)
+        }
+    }
+
+    func switchToLens(
+        _ lens: CameraLensOption,
+        settings: CameraSettings,
+        prompterRuntime: PrompterRuntimeState,
+        isRecordEngaged: Bool,
+        performSwitch: (_ to: CameraLensOption, _ from: CameraLensOption, _ onFailure: @escaping @Sendable (CameraLensOption) -> Void) -> Void
     ) {
         guard settings.selectedLens != lens else { return }
         let previousLens = settings.selectedLens
@@ -185,7 +237,7 @@ final class MainCameraViewModel: ObservableObject {
                 prompterRuntime.isAutoScrolling = false
             }
         }
-        cameraManager.switchLens(to: lens, from: previousLens, settings: settings) { [weak self, weak settings] rollbackLens in
+        performSwitch(lens, previousLens) { [weak self, weak settings] rollbackLens in
             Task { @MainActor [weak self, weak settings] in
                 guard let self, let settings else { return }
                 guard self.lensSwitchGeneration == activeGeneration else { return }
@@ -216,62 +268,86 @@ final class MainCameraViewModel: ObservableObject {
         }
     }
 
+    func handleRecordingError(
+        _ message: String,
+        setStartingRecording: (Bool) -> Void,
+        prompterRuntime: PrompterRuntimeState
+    ) {
+        setStartingRecording(false)
+        prompterRuntime.isAutoScrolling = false
+        showToast(message, isError: true)
+    }
+
     func handleRecordButtonTap(
         cameraManager: CameraManager,
         settings: CameraSettings,
         prompterRuntime: PrompterRuntimeState,
         voiceFollowEngine: VoiceFollowEngine
     ) {
-        guard !cameraManager.isStartingRecording else { return }
+        let context = makeRecordActionContext(cameraManager: cameraManager, settings: settings)
+        handleRecordButtonTap(
+            context: context,
+            settings: settings,
+            prompterRuntime: prompterRuntime,
+            voiceFollowEngine: voiceFollowEngine
+        )
+    }
 
-        let now = Date()
+    func handleRecordButtonTap(
+        context: RecordActionContext,
+        settings: CameraSettings,
+        prompterRuntime: PrompterRuntimeState,
+        voiceFollowEngine: VoiceFollowEngine
+    ) {
+        guard !context.isStartingRecording() else { return }
+
+        let now = clock.now()
         guard now.timeIntervalSince(lastRecordTapTime) >= Constants.recordDebounceSeconds else { return }
         lastRecordTapTime = now
 
-        if cameraManager.isRecording {
+        if context.isRecording() {
             // Iron Rule #8: strictly NO haptic motor burst while recording is stopping/finalizing audio!
             prompterRuntime.isAutoScrolling = false
             prompterRuntime.isPausedByUser = false
             voiceFollowEngine.setPaused(false)
-            cameraManager.stopRecording()
+            context.stopRecording()
             return
         }
 
-        guard cameraManager.isSessionRunning else {
+        guard context.isSessionRunning() else {
             showToast("相机正在启动中，请稍候...", isError: true)
-            cameraManager.start(with: settings)
+            context.startSession()
             return
         }
 
-        cameraManager.isStartingRecording = true
+        context.setStartingRecording(true)
 
-        cameraManager.checkAudioReadyForRecording { [weak self, weak cameraManager, weak settings, weak prompterRuntime, weak voiceFollowEngine] status in
-            Task { @MainActor [weak self, weak cameraManager, weak settings, weak prompterRuntime, weak voiceFollowEngine] in
-                guard let self, let cameraManager, let settings, let prompterRuntime, let voiceFollowEngine else { return }
-                guard !cameraManager.isRecording && cameraManager.isSessionRunning else {
-                    cameraManager.isStartingRecording = false
+        context.checkAudioReady { [weak self, weak settings, weak prompterRuntime, weak voiceFollowEngine] status in
+            Task { @MainActor [weak self, weak settings, weak prompterRuntime, weak voiceFollowEngine] in
+                guard let self, let settings, let prompterRuntime, let voiceFollowEngine else { return }
+                guard !context.isRecording() && context.isSessionRunning() else {
+                    context.setStartingRecording(false)
                     return
                 }
                 switch status {
                 case .ready:
-                    cameraManager.audioMeter.isNoSignalAlertDismissed = false
+                    context.dismissExternalMicNoSignalAlert()
                     self.beginRecordingTake(
-                        cameraManager: cameraManager,
+                        context: context,
                         settings: settings,
                         prompterRuntime: prompterRuntime,
                         voiceFollowEngine: voiceFollowEngine
                     )
                 case .noAudioInput:
-                    cameraManager.isStartingRecording = false
+                    context.setStartingRecording(false)
                     prompterRuntime.isAutoScrolling = false
                     self.showNoAudioWarningAlert = true
                 case .externalMicNoSignal(let micName):
-                    cameraManager.isStartingRecording = false
+                    context.setStartingRecording(false)
                     prompterRuntime.isAutoScrolling = false
                     self.externalMicNoSignalName = micName
                     // Standby warning haptic (not recording yet)
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.warning)
+                    context.triggerWarningHaptic()
                     self.showExternalMicNoSignalAlert = true
                 }
             }
@@ -284,11 +360,26 @@ final class MainCameraViewModel: ObservableObject {
         prompterRuntime: PrompterRuntimeState,
         voiceFollowEngine: VoiceFollowEngine
     ) {
-        guard !cameraManager.isRecording && cameraManager.isSessionRunning else {
-            cameraManager.isStartingRecording = false
+        let context = makeRecordActionContext(cameraManager: cameraManager, settings: settings)
+        beginRecordingTake(
+            context: context,
+            settings: settings,
+            prompterRuntime: prompterRuntime,
+            voiceFollowEngine: voiceFollowEngine
+        )
+    }
+
+    func beginRecordingTake(
+        context: RecordActionContext,
+        settings: CameraSettings,
+        prompterRuntime: PrompterRuntimeState,
+        voiceFollowEngine: VoiceFollowEngine
+    ) {
+        guard !context.isRecording() && context.isSessionRunning() else {
+            context.setStartingRecording(false)
             return
         }
-        cameraManager.isStartingRecording = true
+        context.setStartingRecording(true)
         // Strictly NO countdown — instant take start!
         if settings.selectedLens.isFront {
             // Respect user's jump-cut habit: only reset to top if explicitly enabled (default false)
@@ -310,25 +401,78 @@ final class MainCameraViewModel: ObservableObject {
                 }
             }
         }
-        cameraManager.startRecording(settings: settings)
+        context.startRecording()
+    }
+
+    private func makeRecordActionContext(
+        cameraManager: CameraManager,
+        settings: CameraSettings
+    ) -> RecordActionContext {
+        RecordActionContext(
+            isStartingRecording: { [weak cameraManager] in cameraManager?.isStartingRecording ?? false },
+            setStartingRecording: { [weak cameraManager] value in cameraManager?.isStartingRecording = value },
+            isRecording: { [weak cameraManager] in cameraManager?.isRecording ?? false },
+            isSessionRunning: { [weak cameraManager] in cameraManager?.isSessionRunning ?? false },
+            startSession: { [weak cameraManager, weak settings] in
+                guard let cameraManager, let settings else { return }
+                cameraManager.start(with: settings, forcePrompt: true)
+            },
+            stopRecording: { [weak cameraManager] in cameraManager?.stopRecording() },
+            checkAudioReady: { [weak cameraManager] completion in
+                cameraManager?.checkAudioReadyForRecording(completion: completion)
+            },
+            dismissExternalMicNoSignalAlert: { [weak cameraManager] in
+                cameraManager?.audioMeter.isNoSignalAlertDismissed = false
+            },
+            startRecording: { [weak cameraManager, weak settings] in
+                guard let cameraManager, let settings else { return }
+                cameraManager.startRecording(settings: settings)
+            },
+            triggerWarningHaptic: {
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.warning)
+            }
+        )
     }
 
     // MARK: - Photos Save / Retry / Delete
+    @discardableResult
     func saveRecordedClipToPhotos(
         cameraManager: CameraManager?,
-        photoManager: PhotoLibraryManager,
+        photoManager: any PhotoSaving,
         fileURL: URL,
         duration: TimeInterval,
         wasInterrupted: Bool
-    ) {
+    ) -> Task<Void, Never> {
         let resolutionLabel = cameraManager?.activeResolutionLabel ?? "4K SDR"
-        Task { [weak self, weak cameraManager, weak photoManager] in
-            defer {
+        return saveRecordedClipToPhotos(
+            photoSaver: photoManager,
+            fileURL: fileURL,
+            duration: duration,
+            wasInterrupted: wasInterrupted,
+            resolutionLabel: resolutionLabel,
+            onBackgroundSaveCompleted: { [weak cameraManager] in
                 cameraManager?.notifyBackgroundSaveCompleted()
             }
-            guard let photoManager else { return }
+        )
+    }
+
+    @discardableResult
+    func saveRecordedClipToPhotos(
+        photoSaver: any PhotoSaving,
+        fileURL: URL,
+        duration: TimeInterval,
+        wasInterrupted: Bool,
+        resolutionLabel: String = "4K SDR",
+        onBackgroundSaveCompleted: (@Sendable () -> Void)? = nil
+    ) -> Task<Void, Never> {
+        Task { [weak self, weak photoSaver] in
+            defer {
+                onBackgroundSaveCompleted?()
+            }
+            guard let photoSaver else { return }
             do {
-                _ = try await photoManager.saveVideoToPhotos(fileURL: fileURL, duration: duration)
+                _ = try await photoSaver.saveVideoToPhotos(fileURL: fileURL, duration: duration)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isRetryingSave = false
@@ -353,15 +497,32 @@ final class MainCameraViewModel: ObservableObject {
         }
     }
 
-    func retryFailedSave(cameraManager: CameraManager, photoManager: PhotoLibraryManager) {
-        guard !isRetryingSave, let failed = pendingFailedSave else { return }
+    @discardableResult
+    func retryFailedSave(cameraManager: CameraManager, photoManager: any PhotoSaving) -> Task<Void, Never>? {
+        retryFailedSave(
+            photoSaver: photoManager,
+            resolutionLabel: cameraManager.activeResolutionLabel,
+            onBackgroundSaveCompleted: { [weak cameraManager] in
+                cameraManager?.notifyBackgroundSaveCompleted()
+            }
+        )
+    }
+
+    @discardableResult
+    func retryFailedSave(
+        photoSaver: any PhotoSaving,
+        resolutionLabel: String = "4K SDR",
+        onBackgroundSaveCompleted: (@Sendable () -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        guard !isRetryingSave, let failed = pendingFailedSave else { return nil }
         isRetryingSave = true
-        saveRecordedClipToPhotos(
-            cameraManager: cameraManager,
-            photoManager: photoManager,
+        return saveRecordedClipToPhotos(
+            photoSaver: photoSaver,
             fileURL: failed.url,
             duration: failed.duration,
-            wasInterrupted: false
+            wasInterrupted: false,
+            resolutionLabel: resolutionLabel,
+            onBackgroundSaveCompleted: onBackgroundSaveCompleted
         )
     }
 

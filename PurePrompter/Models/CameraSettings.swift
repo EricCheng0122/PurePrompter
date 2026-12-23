@@ -427,17 +427,6 @@ final class CameraSettings: ObservableObject {
     @Published var prompterHeight: Double {
         didSet { defaults.set(prompterHeight, forKey: Keys.prompterHeight) }
     }
-    /// Centered narrow column width ratio (0.55 ... 1.0) to keep actor eye-line tightly anchored under front lens
-    @Published var prompterWidthRatio: Double {
-        didSet {
-            let clamped = min(max(prompterWidthRatio, 0.55), 1.0)
-            if clamped != prompterWidthRatio {
-                prompterWidthRatio = clamped
-                return
-            }
-            defaults.set(clamped, forKey: Keys.prompterWidthRatio)
-        }
-    }
     /// Highlight the first spoken hook sentence/paragraph in warm yellow
     @Published var highlightHook: Bool {
         didSet { defaults.set(highlightHook, forKey: Keys.highlightHook) }
@@ -487,7 +476,6 @@ final class CameraSettings: ObservableObject {
         static let lineSpacing = "pp_lineSpacing"
         static let overlayOpacity = "pp_overlayOpacity"
         static let prompterHeight = "pp_prompterHeight"
-        static let prompterWidthRatio = "pp_prompterWidthRatio"
         static let highlightHook = "pp_highlightHook"
         static let autoResetOnNewTake = "pp_autoResetOnNewTake_v2"
         static let staticPrompterOnRecord = "pp_staticPrompterOnRecord"
@@ -549,9 +537,6 @@ final class CameraSettings: ObservableObject {
         self.overlayOpacity = min(max(savedOpacity, 0.0), 1.0)
 
         self.prompterHeight = defaults.object(forKey: Keys.prompterHeight) as? Double ?? 240.0
-
-        let savedWidthRatio = defaults.object(forKey: Keys.prompterWidthRatio) as? Double ?? 1.0
-        self.prompterWidthRatio = min(max(savedWidthRatio, 0.55), 1.0)
 
         self.highlightHook = defaults.object(forKey: Keys.highlightHook) as? Bool ?? true
         self.autoResetOnNewTake = defaults.object(forKey: Keys.autoResetOnNewTake) as? Bool ?? false

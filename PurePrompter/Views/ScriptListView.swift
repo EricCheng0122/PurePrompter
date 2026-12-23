@@ -25,6 +25,7 @@ struct ScriptListView: View {
     @State private var importFeedbackMessage: String = ""
     @State private var showImportFeedbackAlert: Bool = false
     @State private var lastImportedFirstID: UUID? = nil
+    @State private var isImporting: Bool = false
 
     /// Primary initializer using `store.selectedScriptID` as the single source of truth.
     init(
@@ -200,9 +201,25 @@ struct ScriptListView: View {
         return VStack(spacing: 0) {
             // 1. Top 3 Quick Entry Actions (File / Clipboard / New)
             quickActionStrip
+                .disabled(isImporting)
+                .opacity(isImporting ? 0.6 : 1.0)
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
+
+            if isImporting {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.yellow)
+                        .scaleEffect(0.8)
+                    Text("正在后台解析导入脚本...")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.yellow)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
 
             // 2. Storage Error Banner (if any)
             if let storageError = store.storageErrorMessage {
@@ -669,24 +686,30 @@ struct ScriptListView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Import Handlers
+    // MARK: - Import Handlers (Off-Main Async Decoding)
 
     private func handleFileImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            do {
-                let imported = try store.importFromFileURL(url, replaceMode: .append)
-                setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
-                lastImportedFirstID = imported.firstImportedID
-                importFeedbackTitle = "导入成功"
-                importFeedbackMessage = imported.summary
-                showImportFeedbackAlert = true
-            } catch {
-                lastImportedFirstID = nil
-                importFeedbackTitle = "导入失败"
-                importFeedbackMessage = error.localizedDescription
-                showImportFeedbackAlert = true
+            isImporting = true
+            Task { @MainActor in
+                defer { isImporting = false }
+                do {
+                    guard let imported = try await store.importFromFileURLAsync(url, replaceMode: .append) else {
+                        return
+                    }
+                    setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
+                    lastImportedFirstID = imported.firstImportedID
+                    importFeedbackTitle = "导入成功"
+                    importFeedbackMessage = imported.summary
+                    showImportFeedbackAlert = true
+                } catch {
+                    lastImportedFirstID = nil
+                    importFeedbackTitle = "导入失败"
+                    importFeedbackMessage = error.localizedDescription
+                    showImportFeedbackAlert = true
+                }
             }
         case .failure(let error):
             lastImportedFirstID = nil
@@ -706,18 +729,31 @@ struct ScriptListView: View {
             return
         }
 
-        let imported = store.importFromText(raw, filename: nil, replaceMode: .append)
-        if imported.importedCount > 0 {
-            setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
-            lastImportedFirstID = imported.firstImportedID
-            importFeedbackTitle = "剪贴板导入成功"
-            importFeedbackMessage = imported.summary
-            showImportFeedbackAlert = true
-        } else {
-            lastImportedFirstID = nil
-            importFeedbackTitle = "未能识别有效文案"
-            importFeedbackMessage = imported.summary
-            showImportFeedbackAlert = true
+        isImporting = true
+        Task { @MainActor in
+            defer { isImporting = false }
+            do {
+                guard let imported = try await store.importFromTextAsync(raw, filename: nil, replaceMode: .append) else {
+                    return
+                }
+                if imported.importedCount > 0 {
+                    setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
+                    lastImportedFirstID = imported.firstImportedID
+                    importFeedbackTitle = "剪贴板导入成功"
+                    importFeedbackMessage = imported.summary
+                    showImportFeedbackAlert = true
+                } else {
+                    lastImportedFirstID = nil
+                    importFeedbackTitle = "未能识别有效文案"
+                    importFeedbackMessage = imported.summary
+                    showImportFeedbackAlert = true
+                }
+            } catch {
+                lastImportedFirstID = nil
+                importFeedbackTitle = "剪贴板导入失败"
+                importFeedbackMessage = error.localizedDescription
+                showImportFeedbackAlert = true
+            }
         }
     }
 }
@@ -725,6 +761,8 @@ struct ScriptListView: View {
 // MARK: - Dynamic Category Script Editor
 
 struct ScriptEditorView: View {
+    private static let asyncParseCharThreshold = 1500
+
     let existing: ScriptItem?
     let availableCategories: [String]
     var defaultCategory: String = ScriptItem.defaultCategory
@@ -736,6 +774,9 @@ struct ScriptEditorView: View {
     @State private var customCategory: String = ""
     @State private var isUsingCustomCategory: Bool = false
     @State private var content: String = ""
+    @State private var displaySpokenCount: Int = 0
+    @State private var displayDurationText: String = "0秒"
+    @State private var statsTask: Task<Void, Never>? = nil
 
     private var pickerCategories: [String] {
         var list = availableCategories
@@ -756,10 +797,31 @@ struct ScriptEditorView: View {
         return selectedCategory.isEmpty ? ScriptItem.defaultCategory : selectedCategory
     }
 
-    var body: some View {
-        let parsed = ScriptTextParser.parse(content)
+    private func scheduleStatsUpdate(for text: String) {
+        statsTask?.cancel()
+        if text.count <= Self.asyncParseCharThreshold {
+            let parsed = ScriptTextParser.parse(text)
+            displaySpokenCount = parsed.spokenCharCount
+            displayDurationText = parsed.formattedDuration
+            return
+        }
 
-        return NavigationStack {
+        statsTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let parsed = await Task.detached(priority: .userInitiated) {
+                ScriptTextParser.parse(text)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                displaySpokenCount = parsed.spokenCharCount
+                displayDurationText = parsed.formattedDuration
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
             Form {
                 Section("基本信息") {
                     TextField("标题（留空自动取首行）", text: $title)
@@ -794,7 +856,7 @@ struct ScriptEditorView: View {
                         .font(.body)
                 } header: {
                     HStack {
-                        Text("演员需念 \(parsed.spokenCharCount) 字 · \(parsed.formattedDuration)")
+                        Text("演员需念 \(displaySpokenCount) 字 · \(displayDurationText)")
                         Spacer()
                         Button("粘贴剪贴板") {
                             if let clip = UIPasteboard.general.string {
@@ -832,6 +894,13 @@ struct ScriptEditorView: View {
                 } else {
                     selectedCategory = defaultCategory
                 }
+                scheduleStatsUpdate(for: content)
+            }
+            .onChange(of: content) { _, newValue in
+                scheduleStatsUpdate(for: newValue)
+            }
+            .onDisappear {
+                statsTask?.cancel()
             }
         }
         .preferredColorScheme(.dark)

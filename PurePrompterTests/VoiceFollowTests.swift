@@ -44,6 +44,51 @@ final class VoiceFollowTests: XCTestCase {
         XCTAssertEqual(String(leadingZero.map(\.0)), "零五")
     }
 
+    func testCaseInsensitiveUnitAliasesAndLargeNumberExpansion() {
+        let upperG = tokenizer.buildTokens(from: ScriptTextParser.parse("500G"))
+        let lowerG = tokenizer.buildTokens(from: ScriptTextParser.parse("500g"))
+        XCTAssertEqual(upperG.map(\.char), lowerG.map(\.char))
+        XCTAssertEqual(upperG.map(\.pinyin), lowerG.map(\.pinyin))
+        XCTAssertEqual(String(upperG.map(\.char)), "五百克")
+
+        let mlTokens = tokenizer.buildTokens(from: ScriptTextParser.parse("250ML"))
+        XCTAssertTrue(String(mlTokens.map(\.char)).contains("二百五十毫升"))
+
+        let mgTokens = tokenizer.buildTokens(from: ScriptTextParser.parse("20MG"))
+        XCTAssertTrue(String(mgTokens.map(\.char)).contains("二十毫克"))
+
+        let mahTokens = tokenizer.buildTokens(from: ScriptTextParser.parse("10000mAh"))
+        XCTAssertTrue(String(mahTokens.map(\.char)).contains("一万毫安时"))
+
+        let wanYuan = tokenizer.buildTokens(from: ScriptTextParser.parse("10000元"))
+        XCTAssertEqual(String(wanYuan.map(\.char)), "一万元")
+
+        let yearTokens = tokenizer.buildTokens(from: ScriptTextParser.parse("2026年"))
+        XCTAssertEqual(String(yearTokens.map(\.char)), "二零二六年")
+    }
+
+    func testFullWidthASCIINormalizationAndUTF16Offsets() {
+        let fullWidth = ScriptTextParser.parse("５０％")
+        let halfWidth = ScriptTextParser.parse("50%")
+        let fwTokens = tokenizer.buildTokens(from: fullWidth)
+        let hwTokens = tokenizer.buildTokens(from: halfWidth)
+
+        XCTAssertEqual(fwTokens.map(\.char), hwTokens.map(\.char))
+        XCTAssertEqual(fwTokens.map(\.pinyin), hwTokens.map(\.pinyin))
+        XCTAssertEqual(String(fwTokens.map(\.char)), "百分之五十")
+
+        let mixed = ScriptTextParser.parse("含量５０％净重５００Ｇ")
+        let mixedTokens = tokenizer.buildTokens(from: mixed)
+        let totalUTF16 = mixed.displayText.utf16.count
+        XCTAssertFalse(mixedTokens.isEmpty)
+        for token in mixedTokens {
+            XCTAssertGreaterThanOrEqual(token.utf16Offset, 0)
+            XCTAssertLessThan(token.utf16Offset, token.utf16EndOffset)
+            XCTAssertLessThanOrEqual(token.utf16EndOffset, totalUTF16)
+        }
+        XCTAssertEqual(String(mixedTokens.map(\.char)), "含量百分之五十净重五百克")
+    }
+
     func testTokenizeRawTailDoesNotStripASRColonsOrParentheses() {
         let tokens = tokenizer.tokenizeRawTail("演员：今天（测试）红参饮")
         let chars = String(tokens.map(\.char))

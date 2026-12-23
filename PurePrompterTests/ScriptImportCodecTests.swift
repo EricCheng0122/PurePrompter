@@ -1,4 +1,5 @@
 import XCTest
+import CoreFoundation
 @testable import PurePrompter
 
 final class ScriptImportCodecTests: XCTestCase {
@@ -195,5 +196,70 @@ final class ScriptImportCodecTests: XCTestCase {
 
         let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
         XCTAssertTrue(files.contains(where: { $0.hasPrefix("pure_prompter_scripts.") && $0.hasSuffix(".bak") }))
+    }
+
+    func testPlainTextEncodingDetectionUTF8UTF16BOMAndEvenLengthGB18030() {
+        let sample = "红参黄芪阿胶饮真好喝"
+
+        // 1. UTF-8
+        XCTAssertEqual(ScriptImportCodec.decodePlainText(from: Data(sample.utf8)), sample)
+
+        // 2. UTF-16 LE with BOM
+        if let leBody = sample.data(using: .utf16LittleEndian) {
+            var leWithBOM = Data([0xFF, 0xFE])
+            leWithBOM.append(leBody)
+            XCTAssertEqual(ScriptImportCodec.decodePlainText(from: leWithBOM), sample)
+        }
+
+        // 3. UTF-16 BE with BOM
+        if let beBody = sample.data(using: .utf16BigEndian) {
+            var beWithBOM = Data([0xFE, 0xFF])
+            beWithBOM.append(beBody)
+            XCTAssertEqual(ScriptImportCodec.decodePlainText(from: beWithBOM), sample)
+        }
+
+        // 4. Even-length GB18030 without BOM (must NOT be misdecoded as UTF-16 mojibake)
+        let gbEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        ))
+        let gbData = sample.data(using: gbEnc)!
+        XCTAssertEqual(gbData.count % 2, 0, "Test fixture must have even byte length")
+        XCTAssertEqual(ScriptImportCodec.decodePlainText(from: gbData), sample)
+    }
+
+    func testOversizedClipboardThrowsFileTooLarge() {
+        let oversized = String(repeating: "A", count: ScriptImportCodec.maxClipboardBytes + 1024)
+        XCTAssertThrowsError(try ScriptImportCodec.decodeClipboardText(oversized)) { error in
+            XCTAssertEqual(error as? ScriptImportError, .fileTooLarge(maxMB: 2))
+        }
+    }
+
+    @MainActor
+    func testAsyncImportGenerationDropsStaleCommit() async throws {
+        let storageURL = tempDir.appendingPathComponent("async_gen_scripts.json")
+        let store = ScriptStore(fileURL: storageURL, userDefaults: testDefaults)
+
+        let olderTask = Task { @MainActor in
+            try await store.importFromTextAsync(
+                "旧任务台词内容",
+                replaceMode: .replaceAll,
+                beforeCommit: {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+            )
+        }
+
+        // Let olderTask start and enter beforeCommit sleep
+        try? await Task.sleep(nanoseconds: 25_000_000)
+
+        let newerResult = try await store.importFromTextAsync(
+            "新任务台词内容",
+            replaceMode: .replaceAll
+        )
+        let olderResult = try await olderTask.value
+
+        XCTAssertEqual(newerResult?.importedCount, 1)
+        XCTAssertNil(olderResult, "Stale older import must be dropped and return nil")
+        XCTAssertEqual(store.scripts.map(\.content), ["新任务台词内容"])
     }
 }

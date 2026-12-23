@@ -10,7 +10,8 @@ struct IndexedSpeechToken: Equatable {
 }
 
 /// Pure-Foundation Mandarin phonetic tokenizer with phrase-level polyphone overrides,
-/// bidirectional number/unit expansion, and bounded per-instance pinyin caches (zero lock when used on `speechQueue`).
+/// full-width ASCII normalization (1:1 UTF-16 coordinate preserving), bidirectional number/unit expansion,
+/// and bounded per-instance pinyin caches (zero lock when used on `speechQueue`).
 final class MandarinSpeechTokenizer {
     private static let compiledPolyphoneOverrides: [(chars: [Character], pinyins: [String])] = [
         ("红参", ["hong", "shen"]),
@@ -34,6 +35,23 @@ final class MandarinSpeechTokenizer {
         ("划算", ["hua", "suan"]),
         ("便宜", ["pian", "yi"])
     ].map { (Array($0.0), $0.1) }
+
+    /// Case-insensitive unit alias table (applied only when immediately preceded by a number).
+    private static let unitAliasTable: [String: [(Character, String)]] = [
+        "ml": [("毫", "hao"), ("升", "sheng")],
+        "mg": [("毫", "hao"), ("克", "ke")],
+        "g": [("克", "ke")],
+        "kg": [("千", "qian"), ("克", "ke")],
+        "l": [("升", "sheng")],
+        "mah": [("毫", "hao"), ("安", "an"), ("时", "shi")],
+        "kcal": [("千", "qian"), ("卡", "ka")],
+        "kj": [("千", "qian"), ("焦", "jiao")],
+        "cm": [("厘", "li"), ("米", "mi")],
+        "mm": [("毫", "hao"), ("米", "mi")],
+        "km": [("千", "qian"), ("米", "mi")],
+        "w": [("瓦", "wa")],
+        "hz": [("赫", "he"), ("兹", "zi")]
+    ]
 
     private static let letterAltPinyin: [Character: String] = [
         "a": "ei", "b": "bi", "c": "xi", "d": "di", "e": "yi",
@@ -79,9 +97,11 @@ final class MandarinSpeechTokenizer {
         tokens.reserveCapacity(map.count + 16)
 
         var i = 0
-        var prevWasDigit = false
+        var lastNumberEndUTF16: Int? = nil
+
         while i < map.count {
             let pt = map[i]
+            let normChar = Self.normalizeFullWidthASCII(pt.char)
 
             // 1. Contiguous CJK phrase run -> phrase-level CFStringTransform preserves polyphones
             if Self.isCJK(pt.char) {
@@ -91,31 +111,38 @@ final class MandarinSpeechTokenizer {
                 }
                 let slice = Array(map[i..<j])
                 appendCJKPhraseTokens(slice, into: &tokens)
-                prevWasDigit = false
+                lastNumberEndUTF16 = nil
                 i = j
                 continue
             }
 
-            // 2. Contiguous ASCII digit run (including optional decimal `.` and trailing `%` in sourceText)
-            if Self.isASCIIDigit(pt.char) {
+            // 2. Contiguous digit run (half-width or full-width, including optional `.`/`．` and trailing `%`/`％`)
+            if Self.isASCIIDigit(normChar) {
                 var j = i + 1
-                var numberStr = String(pt.char)
+                var numberStr = String(normChar)
                 var hasDecimal = false
                 var endUTF16 = pt.utf16Offset + pt.utf16Length
 
-                while j < map.count && Self.isASCIIDigit(map[j].char) {
+                while j < map.count {
+                    let nextNorm = Self.normalizeFullWidthASCII(map[j].char)
+                    guard Self.isASCIIDigit(nextNorm) else { break }
                     let prevEnd = map[j - 1].utf16Offset + map[j - 1].utf16Length
                     let gap = map[j].utf16Offset - prevEnd
                     if gap == 0 {
-                        numberStr.append(map[j].char)
+                        numberStr.append(nextNorm)
                         endUTF16 = map[j].utf16Offset + map[j].utf16Length
                         j += 1
-                    } else if gap == 1 && !hasDecimal && prevEnd < displayLen && nsDisplay.character(at: prevEnd) == 0x2E { // '.'
-                        hasDecimal = true
-                        numberStr.append(".")
-                        numberStr.append(map[j].char)
-                        endUTF16 = map[j].utf16Offset + map[j].utf16Length
-                        j += 1
+                    } else if gap == 1 && !hasDecimal && prevEnd < displayLen {
+                        let sepUnit = nsDisplay.character(at: prevEnd)
+                        if sepUnit == 0x2E || sepUnit == 0xFF0E { // '.' or '．'
+                            hasDecimal = true
+                            numberStr.append(".")
+                            numberStr.append(nextNorm)
+                            endUTF16 = map[j].utf16Offset + map[j].utf16Length
+                            j += 1
+                        } else {
+                            break
+                        }
                     } else {
                         break
                     }
@@ -131,41 +158,60 @@ final class MandarinSpeechTokenizer {
                     }
                 }
 
+                // Detect year context (e.g. `2026年`, `1998年`) so 4-digit years are always read digit-by-digit
+                var isYearContext = false
+                if !hasDecimal && !isPercent && numberStr.count == 4 && endUTF16 < displayLen {
+                    if nsDisplay.character(at: endUTF16) == 0x5E74 { // '年'
+                        isYearContext = true
+                    }
+                }
+
                 Self.appendExpandedNumberTokens(
                     numberString: numberStr,
                     isPercent: isPercent,
+                    isYearOrSerial: isYearContext,
                     utf16Start: pt.utf16Offset,
                     utf16End: endUTF16,
                     into: &tokens
                 )
-                prevWasDigit = !isPercent
+                lastNumberEndUTF16 = isPercent ? nil : endUTF16
                 i = j
                 continue
             }
 
-            // 3. Contiguous ASCII Latin letters (e.g. ml, mg, g, VC, DHA, pH)
-            if Self.isASCIILetter(pt.char) {
+            // 3. Contiguous Latin letters (half-width or full-width, e.g. ml, ML, mg, G, mAh, kcal, kJ, L, VC, DHA)
+            if Self.isASCIILetter(normChar) {
                 var j = i + 1
-                var rawWord = String(pt.char)
+                var rawWord = String(normChar)
                 var endUTF16 = pt.utf16Offset + pt.utf16Length
-                while j < map.count && Self.isASCIILetter(map[j].char) && map[j].utf16Offset == map[j - 1].utf16Offset + map[j - 1].utf16Length {
-                    rawWord.append(map[j].char)
+                while j < map.count {
+                    let nextNorm = Self.normalizeFullWidthASCII(map[j].char)
+                    guard Self.isASCIILetter(nextNorm) && map[j].utf16Offset == map[j - 1].utf16Offset + map[j - 1].utf16Length else {
+                        break
+                    }
+                    rawWord.append(nextNorm)
                     endUTF16 = map[j].utf16Offset + map[j].utf16Length
                     j += 1
                 }
                 let word = rawWord.lowercased()
 
-                // Expand common ad unit abbreviations so spoken "毫升" / "毫克" / "克" aligns with "ml" / "mg" / "g"
-                if word == "ml" {
-                    Self.appendWordAlias([("毫", "hao"), ("升", "sheng")], utf16Start: pt.utf16Offset, utf16End: endUTF16, into: &tokens)
-                } else if word == "mg" {
-                    Self.appendWordAlias([("毫", "hao"), ("克", "ke")], utf16Start: pt.utf16Offset, utf16End: endUTF16, into: &tokens)
-                } else if rawWord == "g" && prevWasDigit {
-                    Self.appendWordAlias([("克", "ke")], utf16Start: pt.utf16Offset, utf16End: endUTF16, into: &tokens)
+                let isImmediatelyAfterNumber: Bool = {
+                    guard let numEnd = lastNumberEndUTF16 else { return false }
+                    let gap = pt.utf16Offset - numEnd
+                    if gap == 0 { return true }
+                    if gap == 1 && numEnd < displayLen {
+                        let sep = nsDisplay.character(at: numEnd)
+                        return sep == 0x20 || sep == 0x09 || sep == 0x3000
+                    }
+                    return false
+                }()
+
+                if isImmediatelyAfterNumber, let alias = Self.unitAliasTable[word] {
+                    Self.appendWordAlias(alias, utf16Start: pt.utf16Offset, utf16End: endUTF16, into: &tokens)
                 } else {
                     for k in i..<j {
                         let p = map[k]
-                        let lower = String(p.char).lowercased()
+                        let lower = String(Self.normalizeFullWidthASCII(p.char)).lowercased()
                         let ch = Character(lower)
                         tokens.append(IndexedSpeechToken(
                             char: ch,
@@ -177,13 +223,13 @@ final class MandarinSpeechTokenizer {
                         ))
                     }
                 }
-                prevWasDigit = false
+                lastNumberEndUTF16 = nil
                 i = j
                 continue
             }
 
-            // 4. Other alphanumeric (e.g. full-width digits/letters)
-            let raw = String(pt.char).lowercased()
+            // 4. Other alphanumeric
+            let raw = String(normChar).lowercased()
             let py = toToneStrippedPinyinSingle(raw)
             tokens.append(IndexedSpeechToken(
                 char: Character(raw),
@@ -193,7 +239,7 @@ final class MandarinSpeechTokenizer {
                 utf16Offset: pt.utf16Offset,
                 utf16EndOffset: pt.utf16Offset + pt.utf16Length
             ))
-            prevWasDigit = false
+            lastNumberEndUTF16 = nil
             i += 1
         }
 
@@ -291,6 +337,19 @@ final class MandarinSpeechTokenizer {
 
     // MARK: - Pure Static Helpers (Unit-Testable)
 
+    /// Maps full-width ASCII characters (`０`–`９`, `Ａ`–`Ｚ`, `ａ`–`ｚ`, `％`, `．`, etc.) to 1:1 equal-length ASCII
+    /// without altering UTF-16 offsets in `ParsedScript.displayText`.
+    static func normalizeFullWidthASCII(_ ch: Character) -> Character {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+            return ch
+        }
+        let v = scalar.value
+        if (0xFF01...0xFF5E).contains(v), let mapped = UnicodeScalar(v - 0xFEE0) {
+            return Character(mapped)
+        }
+        return ch
+    }
+
     static func appendWordAlias(
         _ pairs: [(Character, String)],
         utf16Start: Int,
@@ -309,10 +368,11 @@ final class MandarinSpeechTokenizer {
         }
     }
 
-    /// Expands Arabic numerals (`99`, `100`, `3.5`, `100%`) into Chinese spoken syllables so script & speech match bidirectionally.
+    /// Expands Arabic numerals (`99`, `100`, `3.5`, `100%`, `10000`) into Chinese spoken syllables so script & speech match bidirectionally.
     static func appendExpandedNumberTokens(
         numberString: String,
         isPercent: Bool,
+        isYearOrSerial: Bool = false,
         utf16Start: Int,
         utf16End: Int,
         into tokens: inout [IndexedSpeechToken]
@@ -325,7 +385,7 @@ final class MandarinSpeechTokenizer {
         let intPart = String(parts[0])
         let fracPart = parts.count > 1 ? String(parts[1]) : nil
 
-        let spokenInt = expandIntegerToChinese(intPart)
+        let spokenInt = expandIntegerToChinese(intPart, isYearOrSerial: isYearOrSerial)
         appendWordAlias(spokenInt, utf16Start: utf16Start, utf16End: utf16End, into: &tokens)
 
         if let fracPart, !fracPart.isEmpty {
@@ -338,10 +398,16 @@ final class MandarinSpeechTokenizer {
         }
     }
 
-    static func expandIntegerToChinese(_ digits: String) -> [(Character, String)] {
+    /// Expands an integer digit string into spoken Chinese characters & pinyin.
+    /// - Years (`2026`, or `isYearOrSerial == true`), leading-zero codes (`05`, `008`), and 10+ digit serial/phone numbers read digit-by-digit.
+    /// - 1–9 digit quantities read using standard Chinese 十/百/千/万/亿 grouping (e.g. `10000` -> `一万`, `12500` -> `一万二千五百`).
+    static func expandIntegerToChinese(_ digits: String, isYearOrSerial: Bool = false) -> [(Character, String)] {
         guard !digits.isEmpty else { return [] }
-        // Years like 2025/2026 or long serial numbers (>=5 digits) or leading zero: read digit-by-digit
-        if digits.count >= 5 || (digits.count == 4 && digits.hasPrefix("20")) || (digits.count > 1 && digits.hasPrefix("0")) {
+        // Years, leading-zero serials, or 10+ digit numbers (e.g. phone/order IDs): read digit-by-digit
+        if isYearOrSerial
+            || digits.count >= 10
+            || (digits.count == 4 && digits.hasPrefix("20"))
+            || (digits.count > 1 && digits.hasPrefix("0")) {
             return digits.compactMap { ch in
                 guard let d = ch.wholeNumberValue, d >= 0 && d <= 9 else { return nil }
                 return chineseDigitMap[d]
@@ -350,6 +416,37 @@ final class MandarinSpeechTokenizer {
         guard let value = Int(digits) else { return [] }
         if value == 0 { return [chineseDigitMap[0]] }
 
+        if value < 10_000 {
+            return expandUnderTenThousand(value, forceLeadingOneForTens: false)
+        }
+
+        let yi = value / 100_000_000
+        let wan = (value % 100_000_000) / 10_000
+        let rem = value % 10_000
+
+        var out: [(Character, String)] = []
+        if yi > 0 {
+            out.append(contentsOf: expandUnderTenThousand(yi, forceLeadingOneForTens: false))
+            out.append(("亿", "yi"))
+        }
+        if wan > 0 {
+            if yi > 0 && wan < 1000 {
+                out.append(chineseDigitMap[0])
+            }
+            out.append(contentsOf: expandUnderTenThousand(wan, forceLeadingOneForTens: yi > 0))
+            out.append(("万", "wan"))
+        }
+        if rem > 0 {
+            if (yi > 0 || wan > 0) && rem < 1000 {
+                out.append(chineseDigitMap[0])
+            }
+            out.append(contentsOf: expandUnderTenThousand(rem, forceLeadingOneForTens: yi > 0 || wan > 0))
+        }
+        return out
+    }
+
+    private static func expandUnderTenThousand(_ value: Int, forceLeadingOneForTens: Bool) -> [(Character, String)] {
+        guard value > 0 && value < 10_000 else { return [] }
         var out: [(Character, String)] = []
         let thousands = value / 1000
         let hundreds = (value % 1000) / 100
@@ -372,7 +469,8 @@ final class MandarinSpeechTokenizer {
                 out.append(chineseDigitMap[0])
                 needZero = false
             }
-            if !(thousands == 0 && hundreds == 0 && tens == 1) {
+            let omitOne = !forceLeadingOneForTens && thousands == 0 && hundreds == 0 && tens == 1
+            if !omitOne {
                 out.append(chineseDigitMap[tens])
             }
             out.append(("十", "shi"))

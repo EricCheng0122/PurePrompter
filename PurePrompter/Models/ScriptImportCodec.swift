@@ -2,7 +2,7 @@ import Foundation
 import CoreFoundation
 import os
 
-struct DecodedScriptBatch: Equatable {
+struct DecodedScriptBatch: Equatable, Sendable {
     let items: [ScriptItem]
     let sessionDates: Set<String>
     let primarySessionDate: String?
@@ -12,6 +12,7 @@ struct DecodedScriptBatch: Equatable {
 /// Stateless and dependency-free for deterministic unit testing.
 enum ScriptImportCodec {
     static let maxImportFileSizeBytes: Int = 10 * 1024 * 1024 // 10 MB
+    static let maxClipboardBytes: Int = 2 * 1024 * 1024 // 2 MB
 
     // Precompiled static regular expressions (never recompiled inside loops)
     private static let shootPrepHeaderRegex = try! NSRegularExpression(pattern: #"^【脚本\s*(\d+)】\s*(.+)$"#)
@@ -439,17 +440,103 @@ enum ScriptImportCodec {
         return month + day
     }
 
-    static func decodePlainText(from data: Data) -> String? {
+    /// Reads a security-scoped file URL (enforcing `maxImportFileSizeBytes`) and decodes it off the main thread.
+    static func readAndDecodeFileURL(_ url: URL) throws -> DecodedScriptBatch {
+        let didStartAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = values.fileSize,
+           fileSize > maxImportFileSizeBytes {
+            throw ScriptImportError.fileTooLarge(maxMB: maxImportFileSizeBytes / (1024 * 1024))
+        }
+
+        let data = try Data(contentsOf: url)
+        return try decodeImportData(data, filename: url.lastPathComponent)
+    }
+
+    /// Validated clipboard text decoder enforcing `maxClipboardBytes` (2MB) before parsing.
+    static func decodeClipboardText(
+        _ rawText: String,
+        filename: String? = nil
+    ) throws -> DecodedScriptBatch {
+        guard rawText.utf8.count <= maxClipboardBytes else {
+            throw ScriptImportError.fileTooLarge(maxMB: maxClipboardBytes / (1024 * 1024))
+        }
+        return decodeImportText(rawText, filename: filename, allowJSONRetry: true)
+    }
+
+    /// Detects and decodes plain text strictly in safe order:
+    /// 1) UTF-8 (strips optional UTF-8 BOM)
+    /// 2) UTF-16 LE/BE ONLY when explicit BOM (`FF FE` / `FE FF`) is present
+    /// 3) GB18030 with control-character / replacement-character validity check
+    static func detectAndDecodePlainText(from data: Data) -> (text: String, encodingName: String)? {
+        guard !data.isEmpty else { return nil }
+
+        // 1. UTF-8
         if let utf8 = String(data: data, encoding: .utf8) {
-            return utf8
+            let cleaned = stripLeadingBOM(utf8)
+            return (cleaned, "UTF-8")
         }
-        if let utf16 = String(data: data, encoding: .utf16) {
-            return utf16
+
+        // 2. Explicit UTF-16 BOM only (prevents even-length GB18030 from being misdecoded as UTF-16 mojibake!)
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            if b0 == 0xFF && b1 == 0xFE {
+                if let text = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) {
+                    return (stripLeadingBOM(text), "UTF-16LE")
+                }
+            } else if b0 == 0xFE && b1 == 0xFF {
+                if let text = String(data: data.dropFirst(2), encoding: .utf16BigEndian) {
+                    return (stripLeadingBOM(text), "UTF-16BE")
+                }
+            }
         }
+
+        // 3. GB18030 fallback with sanity check
         let gbEncoding = CFStringConvertEncodingToNSStringEncoding(
             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
         )
-        return String(data: data, encoding: String.Encoding(rawValue: gbEncoding))
+        if let gbText = String(data: data, encoding: String.Encoding(rawValue: gbEncoding)),
+           isPlausibleDecodedText(gbText) {
+            return (stripLeadingBOM(gbText), "GB18030")
+        }
+
+        return nil
+    }
+
+    static func decodePlainText(from data: Data) -> String? {
+        detectAndDecodePlainText(from: data)?.text
+    }
+
+    private static func stripLeadingBOM(_ text: String) -> String {
+        if text.hasPrefix("\u{FEFF}") {
+            return String(text.dropFirst())
+        }
+        return text
+    }
+
+    private static func isPlausibleDecodedText(_ text: String) -> Bool {
+        var totalScalars = 0
+        var invalidControlOrReplacement = 0
+        for scalar in text.unicodeScalars {
+            totalScalars += 1
+            let v = scalar.value
+            if v == 0 || v == 0xFFFD {
+                return false
+            }
+            // Reject non-whitespace ASCII control characters (< 0x20 except \t, \n, \r)
+            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D {
+                invalidControlOrReplacement += 1
+            }
+        }
+        guard totalScalars > 0 else { return false }
+        return Double(invalidControlOrReplacement) / Double(totalScalars) < 0.02
     }
 
     static func makeFlexibleJSONDecoder() -> JSONDecoder {

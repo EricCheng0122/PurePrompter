@@ -9,17 +9,41 @@ final class ScriptTextParserTests: XCTestCase {
 
     func testRolePrefixRecognizedAndExcludedFromSpokenTrack() {
         let script = """
-        小美：大家好欢迎来到直播间
+        演员：大家好欢迎来到直播间
         达人A: 今天给大家推荐好物
         """
         let parsed = ScriptTextParser.parse(script)
 
         let roleSegments = parsed.segments.filter { $0.kind == .rolePrefix }
-        XCTAssertEqual(roleSegments.map(\.text), ["小美：", "达人A: "])
+        XCTAssertEqual(roleSegments.map(\.text), ["演员：", "达人A: "])
 
         let spokenString = String(parsed.spokenCharacterMap.map(\.char))
         XCTAssertEqual(spokenString, "大家好欢迎来到直播间今天给大家推荐好物")
         XCTAssertEqual(parsed.spokenCharCount, 19)
+    }
+
+    func testUnknownColonLabelsRemainSpokenAndMixedLineStripsOnlyOuterRole() {
+        let script = """
+        核心成分：红参
+        适用人群：成人
+        食用方法：每日两次
+        """
+        let parsed = ScriptTextParser.parse(script)
+        XCTAssertTrue(parsed.segments.filter { $0.kind == .rolePrefix }.isEmpty)
+        XCTAssertEqual(String(parsed.spokenCharacterMap.map(\.char)), "核心成分红参适用人群成人食用方法每日两次")
+        XCTAssertEqual(parsed.spokenCharCount, 20)
+
+        let mixed = ScriptTextParser.parse("演员：适用人群：成人")
+        XCTAssertEqual(mixed.segments.filter { $0.kind == .rolePrefix }.map(\.text), ["演员："])
+        XCTAssertEqual(String(mixed.spokenCharacterMap.map(\.char)), "适用人群成人")
+
+        // Verify UTF-16 segment ranges are contiguous and cover the entire displayText
+        var cursor = 0
+        for seg in mixed.segments {
+            XCTAssertEqual(seg.utf16Range.location, cursor)
+            cursor += seg.utf16Range.length
+        }
+        XCTAssertEqual(cursor, mixed.displayText.utf16.count)
     }
 
     func testSpokenLeadInAndStepMarkersAreNotStrippedAsRolePrefix() {

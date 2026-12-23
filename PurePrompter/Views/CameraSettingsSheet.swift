@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum ProPanelTab: String, CaseIterable, Identifiable {
     case whiteBalance = "色温"
@@ -49,6 +50,7 @@ struct CameraSettingsSheet: View {
     @ObservedObject var telemetry: CameraTelemetryModel
     @Binding var selectedTab: ProPanelTab
     let onLockCurrentWhiteBalance: () -> Void
+    var onExportDiagnostics: (() throws -> URL)? = nil
     let onClose: () -> Void
 
     @State private var showPreferencesSheet = false
@@ -171,7 +173,10 @@ struct CameraSettingsSheet: View {
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
         .sheet(isPresented: $showPreferencesSheet) {
-            PreferencesSheet(settings: settings)
+            PreferencesSheet(
+                settings: settings,
+                onExportDiagnostics: onExportDiagnostics
+            )
         }
     }
 
@@ -610,9 +615,28 @@ struct CameraSettingsSheet: View {
 }
 
 // MARK: - Dedicated Preferences Sheet (Low-Frequency Shooting, Audio & Assist Toggles)
+private struct ExportedDiagnosticFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct DiagnosticActivityShareSheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 struct PreferencesSheet: View {
     @ObservedObject var settings: CameraSettings
+    var onExportDiagnostics: (() throws -> URL)? = nil
     @Environment(\.dismiss) private var dismiss
+
+    @State private var exportedDiagnosticFile: ExportedDiagnosticFile?
+    @State private var diagnosticExportError: String?
 
     var body: some View {
         NavigationStack {
@@ -695,6 +719,37 @@ struct PreferencesSheet: View {
                         compact: false
                     )
                 }
+
+                Section {
+                    Button {
+                        guard let onExportDiagnostics else {
+                            diagnosticExportError = "当前未连接到诊断服务，请返回拍摄界面后重试。"
+                            return
+                        }
+                        do {
+                            let url = try onExportDiagnostics()
+                            exportedDiagnosticFile = ExportedDiagnosticFile(url: url)
+                        } catch {
+                            diagnosticExportError = "导出诊断信息失败：\(error.localizedDescription)"
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "square.and.arrow.up")
+                                .foregroundColor(.yellow)
+                            Text("导出最近一次录制诊断")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Text("JSON")
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("技术诊断")
+                } footer: {
+                    Text("仅含镜头、编码器、音频路由与相册保存耗时等纯技术指标，不含任何脚本内容、音频或视频画面。")
+                }
             }
             .navigationTitle("偏好设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -705,6 +760,20 @@ struct PreferencesSheet: View {
                     }
                     .bold()
                 }
+            }
+            .sheet(item: $exportedDiagnosticFile) { file in
+                DiagnosticActivityShareSheet(activityItems: [file.url])
+            }
+            .alert(
+                "诊断导出提示",
+                isPresented: Binding(
+                    get: { diagnosticExportError != nil },
+                    set: { if !$0 { diagnosticExportError = nil } }
+                )
+            ) {
+                Button("知道了", role: .cancel) { diagnosticExportError = nil }
+            } message: {
+                Text(diagnosticExportError ?? "")
             }
         }
         .preferredColorScheme(.dark)

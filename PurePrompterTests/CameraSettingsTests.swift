@@ -18,15 +18,6 @@ final class CameraSettingsTests: XCTestCase {
         super.tearDown()
     }
 
-    func testPrompterWidthRatioPersistsAcrossInit() {
-        let settings = CameraSettings(defaults: testDefaults)
-        XCTAssertEqual(settings.prompterWidthRatio, 1.0, accuracy: 0.0001)
-
-        settings.prompterWidthRatio = 0.72
-        let reloaded = CameraSettings(defaults: testDefaults)
-        XCTAssertEqual(reloaded.prompterWidthRatio, 0.72, accuracy: 0.0001)
-    }
-
     func testNumericBoundaryClampingOnSetAndReload() {
         let settings = CameraSettings(defaults: testDefaults)
 
@@ -55,20 +46,15 @@ final class CameraSettingsTests: XCTestCase {
         settings.overlayOpacity = -0.5
         XCTAssertEqual(settings.overlayOpacity, 0.0, accuracy: 0.001)
 
-        settings.prompterWidthRatio = 0.2
-        XCTAssertEqual(settings.prompterWidthRatio, 0.55, accuracy: 0.001)
-        settings.prompterWidthRatio = 1.8
-        XCTAssertEqual(settings.prompterWidthRatio, 1.0, accuracy: 0.001)
-
         settings.prompterOffsetY = -40
         XCTAssertEqual(settings.prompterOffsetY, 0.0, accuracy: 0.001)
 
         // Verify out-of-range raw UserDefaults values are clamped during init
         testDefaults.set(Float(9999.0), forKey: "pp_wbKelvin")
-        testDefaults.set(Double(0.1), forKey: "pp_prompterWidthRatio")
+        testDefaults.set(Double(99.0), forKey: "pp_fontSize")
         let reloaded = CameraSettings(defaults: testDefaults)
         XCTAssertEqual(reloaded.wbKelvin, 7500.0, accuracy: 0.001)
-        XCTAssertEqual(reloaded.prompterWidthRatio, 0.55, accuracy: 0.001)
+        XCTAssertEqual(reloaded.fontSize, 46.0, accuracy: 0.001)
     }
 
     func testAntiFlickerShutterDenominatorAndBitrateCalculations() {

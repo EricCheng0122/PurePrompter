@@ -2,6 +2,13 @@ import Foundation
 import AVFoundation
 import os
 
+enum WriterAttemptTier: String, Codable, Equatable {
+    case customHEVC
+    case safeAppleHEVC
+    case appleDefault
+    case rescueH264
+}
+
 struct WriterArmConfig {
     let outputURL: URL
     let fps: Int
@@ -20,19 +27,71 @@ struct WriterFinishResult {
     let isPlayable: Bool
     let wasInterrupted: Bool
     let errorDescription: String?
+    /// Real media duration computed strictly from accepted video PTS (`endPTS - sessionStartPTS`).
+    /// `nil` when PTS is invalid/negative/NaN or no valid video frames were written (PP-002).
+    let mediaDuration: TimeInterval?
+    let writerTier: WriterAttemptTier?
+    let firstFrameWaitSeconds: TimeInterval?
+    let sessionStartPTSSeconds: Double?
+    let lastVideoEndPTSSeconds: Double?
+    let lastAudioEndPTSSeconds: Double?
+    let hasAudioTrack: Bool
+    let droppedVideoFrames: Int
+    let droppedAudioBuffers: Int
+    let audioSampleRate: Double
+    let audioChannels: Int
+
+    init(
+        outputURL: URL?,
+        isPlayable: Bool,
+        wasInterrupted: Bool,
+        errorDescription: String?,
+        mediaDuration: TimeInterval? = nil,
+        writerTier: WriterAttemptTier? = nil,
+        firstFrameWaitSeconds: TimeInterval? = nil,
+        sessionStartPTSSeconds: Double? = nil,
+        lastVideoEndPTSSeconds: Double? = nil,
+        lastAudioEndPTSSeconds: Double? = nil,
+        hasAudioTrack: Bool = false,
+        droppedVideoFrames: Int = 0,
+        droppedAudioBuffers: Int = 0,
+        audioSampleRate: Double = 0,
+        audioChannels: Int = 0
+    ) {
+        self.outputURL = outputURL
+        self.isPlayable = isPlayable
+        self.wasInterrupted = wasInterrupted
+        self.errorDescription = errorDescription
+        self.mediaDuration = mediaDuration
+        self.writerTier = writerTier
+        self.firstFrameWaitSeconds = firstFrameWaitSeconds
+        self.sessionStartPTSSeconds = sessionStartPTSSeconds
+        self.lastVideoEndPTSSeconds = lastVideoEndPTSSeconds
+        self.lastAudioEndPTSSeconds = lastAudioEndPTSSeconds
+        self.hasAudioTrack = hasAudioTrack
+        self.droppedVideoFrames = droppedVideoFrames
+        self.droppedAudioBuffers = droppedAudioBuffers
+        self.audioSampleRate = audioSampleRate
+        self.audioChannels = audioChannels
+    }
 }
 
 /// Owns all `AVAssetWriter` recording state exclusively on `writerQueue` (Iron Rules #1, #9, #10, #11).
 /// Implements 4-tier verified first-frame fallback, 10s fragmented `.mov` headers, zero-video-retain A/V sync,
-/// and synchronous `isFinishingWriter` guarding on `.failed` status to prevent append storms.
+/// PTS-derived media duration (PP-002), diagnostic stats (PP-009), and injectable `AssetWriterFactory`/`Clock` (PP-007).
 final class CaptureAssetWriterPipeline {
     private let logger = Logger(subsystem: "com.pureprompter.camera", category: "WriterPipeline")
     let writerQueue: DispatchQueue
+    private let writerFactory: AssetWriterFactory
+    private let clock: Clock
+    private let firstFrameTimeoutSeconds: TimeInterval
+    private let audioSyncWaitSeconds: TimeInterval
+    private let fileInspector: (URL) -> (exists: Bool, size: Int)
 
     // Strictly accessed on writerQueue
-    private var assetWriter: AVAssetWriter?
-    private var videoWriterInput: AVAssetWriterInput?
-    private var audioWriterInput: AVAssetWriterInput?
+    private var assetWriter: AssetWriterHandle?
+    private var videoWriterInput: AssetWriterInputHandle?
+    private var audioWriterInput: AssetWriterInputHandle?
     private var isWriterActive: Bool = false
     private var hasStartedWriterSession: Bool = false
     private var currentOutputURL: URL?
@@ -54,20 +113,35 @@ final class CaptureAssetWriterPipeline {
     private var lastWriterFailureReason: String?
     private var writerFirstFrameTimeoutWorkItem: DispatchWorkItem?
 
+    // Diagnostics stats (strictly accessed on writerQueue)
+    private var activeWriterTier: WriterAttemptTier?
+    private var firstFrameWaitSeconds: TimeInterval?
+    private var droppedVideoFramesCount: Int = 0
+    private var droppedAudioBuffersCount: Int = 0
+
     var onActiveURLChanged: ((URL?) -> Void)?
     var onFirstFrameStarted: (() -> Void)?
     var onFallbackWarning: ((String) -> Void)?
     var onFinished: ((WriterFinishResult) -> Void)?
 
-    private enum WriterAttemptTier: String {
-        case customHEVC
-        case safeAppleHEVC
-        case appleDefault
-        case rescueH264
-    }
-
-    init(writerQueue: DispatchQueue) {
+    init(
+        writerQueue: DispatchQueue,
+        writerFactory: AssetWriterFactory = SystemAssetWriterFactory(),
+        clock: Clock = SystemClock(),
+        firstFrameTimeoutSeconds: TimeInterval = 3.0,
+        audioSyncWaitSeconds: TimeInterval = 0.25,
+        fileInspector: ((URL) -> (exists: Bool, size: Int))? = nil
+    ) {
         self.writerQueue = writerQueue
+        self.writerFactory = writerFactory
+        self.clock = clock
+        self.firstFrameTimeoutSeconds = firstFrameTimeoutSeconds
+        self.audioSyncWaitSeconds = audioSyncWaitSeconds
+        self.fileInspector = fileInspector ?? { url in
+            let exists = FileManager.default.fileExists(atPath: url.path)
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            return (exists, size)
+        }
     }
 
     static func describeWriterError(_ error: Error?) -> String {
@@ -84,6 +158,15 @@ final class CaptureAssetWriterPipeline {
         return channels >= 2 ? 192_000 : 128_000
     }
 
+    /// Computes valid media duration from start/end `CMTime`, filtering NaN, infinite, invalid, and non-positive deltas.
+    static func computeValidMediaDuration(startPTS: CMTime, endPTS: CMTime) -> TimeInterval? {
+        guard startPTS.isValid, !startPTS.isIndefinite,
+              endPTS.isValid, !endPTS.isIndefinite else { return nil }
+        let delta = CMTimeSubtract(endPTS, startPTS).seconds
+        guard delta.isFinite, delta > 0 else { return nil }
+        return delta
+    }
+
     /// Arms the pipeline on `writerQueue` in FIFO order so arming always precedes any subsequent `finish`.
     func arm(_ config: WriterArmConfig) {
         writerQueue.async { [weak self] in
@@ -98,7 +181,7 @@ final class CaptureAssetWriterPipeline {
             self.pendingWriterFPS = config.fps
             self.pendingTargetBitrateBps = config.targetBitrateBps
             self.expectAudioTrackForSync = config.expectAudio
-            self.writerArmedAt = CFAbsoluteTimeGetCurrent()
+            self.writerArmedAt = self.clock.monotonicNow()
             self.pendingSyncAudioBuffers.removeAll(keepingCapacity: true)
             self.sessionStartPTS = .invalid
             self.lastVideoEndPTS = .invalid
@@ -110,8 +193,12 @@ final class CaptureAssetWriterPipeline {
             self.hasStartedWriterSession = false
             self.isFinishingWriter = false
             self.isWriterActive = true
+            self.activeWriterTier = nil
+            self.firstFrameWaitSeconds = nil
+            self.droppedVideoFramesCount = 0
+            self.droppedAudioBuffersCount = 0
 
-            // First-frame safety timeout (3.0s) so isStartingRecording can never hang forever
+            // First-frame safety timeout (default 3.0s) so isStartingRecording can never hang forever
             self.writerFirstFrameTimeoutWorkItem?.cancel()
             let timeoutItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -119,17 +206,22 @@ final class CaptureAssetWriterPipeline {
                 self.logger.error("Timed out waiting for first video frame on writerQueue")
                 self.isWriterActive = false
                 let urlToClean = self.currentOutputURL
+                let sr = self.pendingAudioSampleRate
+                let ch = self.pendingAudioChannels
                 self.cleanupOnWriterQueue()
                 if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
                 self.onFinished?(WriterFinishResult(
                     outputURL: nil,
                     isPlayable: false,
                     wasInterrupted: false,
-                    errorDescription: "相机首帧响应超时，请重试"
+                    errorDescription: "相机首帧响应超时，请重试",
+                    mediaDuration: nil,
+                    audioSampleRate: sr,
+                    audioChannels: ch
                 ))
             }
             self.writerFirstFrameTimeoutWorkItem = timeoutItem
-            self.writerQueue.asyncAfter(deadline: .now() + 3.0, execute: timeoutItem)
+            self.writerQueue.asyncAfter(deadline: .now() + self.firstFrameTimeoutSeconds, execute: timeoutItem)
         }
     }
 
@@ -158,27 +250,47 @@ final class CaptureAssetWriterPipeline {
               let outputURL = currentOutputURL,
               hasStartedWriterSession else {
             let urlToClean = currentOutputURL
+            let sr = pendingAudioSampleRate
+            let ch = pendingAudioChannels
             cleanupOnWriterQueue()
             if let urlToClean { try? FileManager.default.removeItem(at: urlToClean) }
             onFinished?(WriterFinishResult(
                 outputURL: nil,
                 isPlayable: false,
                 wasInterrupted: wasInterrupted,
-                errorDescription: "录制时间过短，未捕获到有效视频帧"
+                errorDescription: "录制时间过短，未捕获到有效视频帧",
+                mediaDuration: nil,
+                audioSampleRate: sr,
+                audioChannels: ch
             ))
             return
         }
 
+        // Resolve final end PTS & true media duration BEFORE finishWriting runs (PP-002)
+        let resolvedEndPTS: CMTime
+        if lastVideoEndPTS.isValid && lastAudioEndPTS.isValid {
+            let gap = CMTimeSubtract(lastVideoEndPTS, lastAudioEndPTS).seconds
+            // If audio dropped out > 0.5s early, do NOT truncate valid trailing video!
+            resolvedEndPTS = (gap > 0.5) ? lastVideoEndPTS : CMTimeMinimum(lastVideoEndPTS, lastAudioEndPTS)
+        } else {
+            resolvedEndPTS = lastVideoEndPTS
+        }
+
+        let capturedMediaDuration = Self.computeValidMediaDuration(startPTS: sessionStartPTS, endPTS: resolvedEndPTS)
+        let capturedStartSec: Double? = (sessionStartPTS.isValid && !sessionStartPTS.isIndefinite) ? sessionStartPTS.seconds : nil
+        let capturedVideoEndSec: Double? = (lastVideoEndPTS.isValid && !lastVideoEndPTS.isIndefinite) ? lastVideoEndPTS.seconds : nil
+        let capturedAudioEndSec: Double? = (lastAudioEndPTS.isValid && !lastAudioEndPTS.isIndefinite) ? lastAudioEndPTS.seconds : nil
+        let capturedTier = activeWriterTier
+        let capturedFirstFrameWait = firstFrameWaitSeconds
+        let capturedHasAudio = (audioWriterInput != nil)
+        let capturedDroppedVideo = droppedVideoFramesCount
+        let capturedDroppedAudio = droppedAudioBuffersCount
+        let capturedSampleRate = pendingAudioSampleRate
+        let capturedChannels = pendingAudioChannels
+
         if writer.status == .writing {
-            if lastVideoEndPTS.isValid && lastAudioEndPTS.isValid {
-                let gap = CMTimeSubtract(lastVideoEndPTS, lastAudioEndPTS).seconds
-                // If audio dropped out > 0.5s early, do NOT truncate valid trailing video!
-                let endPTS = (gap > 0.5) ? lastVideoEndPTS : CMTimeMinimum(lastVideoEndPTS, lastAudioEndPTS)
-                if sessionStartPTS.isValid && CMTimeCompare(endPTS, sessionStartPTS) > 0 {
-                    writer.endSession(atSourceTime: endPTS)
-                }
-            } else if lastVideoEndPTS.isValid && sessionStartPTS.isValid && CMTimeCompare(lastVideoEndPTS, sessionStartPTS) > 0 {
-                writer.endSession(atSourceTime: lastVideoEndPTS)
+            if resolvedEndPTS.isValid && sessionStartPTS.isValid && CMTimeCompare(resolvedEndPTS, sessionStartPTS) > 0 {
+                writer.endSession(atSourceTime: resolvedEndPTS)
             }
             videoWriterInput?.markAsFinished()
             audioWriterInput?.markAsFinished()
@@ -188,14 +300,13 @@ final class CaptureAssetWriterPipeline {
             guard let self else { return }
             let status = writer.status
             let errDesc: String? = writer.error.map { Self.describeWriterError($0) }
-            let fileExists = FileManager.default.fileExists(atPath: outputURL.path)
-            let fileSize = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            let isPlayable = (status == .completed) && fileExists && fileSize > 0
+            let inspection = self.fileInspector(outputURL)
+            let isPlayable = (status == .completed) && inspection.exists && inspection.size > 0
 
             if !isPlayable {
                 // Preserve any already-flushed 10s fragmented footage (>= 64KB) for crash/failure recovery
-                if fileExists && fileSize >= 64 * 1024 {
-                    self.logger.warning("Writer failed (\(errDesc ?? "unknown")), preserving \(fileSize) bytes for PendingRecordings recovery")
+                if inspection.exists && inspection.size >= 64 * 1024 {
+                    self.logger.warning("Writer failed (\(errDesc ?? "unknown")), preserving \(inspection.size) bytes for PendingRecordings recovery")
                 } else {
                     try? FileManager.default.removeItem(at: outputURL)
                 }
@@ -208,7 +319,18 @@ final class CaptureAssetWriterPipeline {
                 outputURL: isPlayable ? outputURL : nil,
                 isPlayable: isPlayable,
                 wasInterrupted: wasInterrupted,
-                errorDescription: isPlayable ? nil : (errDesc ?? "视频封装失败（已保留可抢救片段）")
+                errorDescription: isPlayable ? nil : (errDesc ?? "视频封装失败（已保留可抢救片段）"),
+                mediaDuration: isPlayable ? capturedMediaDuration : nil,
+                writerTier: capturedTier,
+                firstFrameWaitSeconds: capturedFirstFrameWait,
+                sessionStartPTSSeconds: capturedStartSec,
+                lastVideoEndPTSSeconds: capturedVideoEndSec,
+                lastAudioEndPTSSeconds: capturedAudioEndSec,
+                hasAudioTrack: capturedHasAudio,
+                droppedVideoFrames: capturedDroppedVideo,
+                droppedAudioBuffers: capturedDroppedAudio,
+                audioSampleRate: capturedSampleRate,
+                audioChannels: capturedChannels
             ))
         }
     }
@@ -225,12 +347,16 @@ final class CaptureAssetWriterPipeline {
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard !sessionStartPTS.isValid || CMTimeCompare(pts, sessionStartPTS) >= 0 else { return }
-        if let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
-            if vInput.append(sampleBuffer) {
-                let dur = CMSampleBufferGetDuration(sampleBuffer)
-                lastVideoEndPTS = (dur.isValid && dur.seconds > 0) ? CMTimeAdd(pts, dur) : pts
-            } else if assetWriter?.status == .failed {
-                finishOnWriterQueue(wasInterrupted: true)
+        if let vInput = videoWriterInput {
+            if vInput.isReadyForMoreMediaData {
+                if vInput.append(sampleBuffer) {
+                    let dur = CMSampleBufferGetDuration(sampleBuffer)
+                    lastVideoEndPTS = (dur.isValid && dur.seconds > 0) ? CMTimeAdd(pts, dur) : pts
+                } else if assetWriter?.status == .failed {
+                    finishOnWriterQueue(wasInterrupted: true)
+                }
+            } else {
+                droppedVideoFramesCount += 1
             }
         }
     }
@@ -250,12 +376,16 @@ final class CaptureAssetWriterPipeline {
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard !self.sessionStartPTS.isValid || CMTimeCompare(pts, self.sessionStartPTS) >= 0 else { return }
-            if let aInput = self.audioWriterInput, aInput.isReadyForMoreMediaData {
-                if aInput.append(sampleBuffer) {
-                    let dur = CMSampleBufferGetDuration(sampleBuffer)
-                    self.lastAudioEndPTS = (dur.isValid && dur.seconds > 0) ? CMTimeAdd(pts, dur) : pts
-                } else if self.assetWriter?.status == .failed {
-                    self.finishOnWriterQueue(wasInterrupted: true)
+            if let aInput = self.audioWriterInput {
+                if aInput.isReadyForMoreMediaData {
+                    if aInput.append(sampleBuffer) {
+                        let dur = CMSampleBufferGetDuration(sampleBuffer)
+                        self.lastAudioEndPTS = (dur.isValid && dur.seconds > 0) ? CMTimeAdd(pts, dur) : pts
+                    } else if self.assetWriter?.status == .failed {
+                        self.finishOnWriterQueue(wasInterrupted: true)
+                    }
+                } else {
+                    self.droppedAudioBuffersCount += 1
                 }
             }
         }
@@ -280,6 +410,10 @@ final class CaptureAssetWriterPipeline {
         lastVideoEndPTS = .invalid
         lastAudioEndPTS = .invalid
         lastWriterFailureReason = nil
+        activeWriterTier = nil
+        firstFrameWaitSeconds = nil
+        droppedVideoFramesCount = 0
+        droppedAudioBuffersCount = 0
     }
 
     // MARK: - 4-Tier Verified First-Frame Rescue Fallback (Iron Rule #10)
@@ -409,7 +543,7 @@ final class CaptureAssetWriterPipeline {
         tier: WriterAttemptTier
     ) -> Bool {
         do {
-            let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+            let writer = try writerFactory.makeWriter(outputURL: outputURL, fileType: .mov)
             // 10s fragmented headers so unexpected termination preserves recorded footage (Iron Rule #11)
             writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
 
@@ -467,7 +601,7 @@ final class CaptureAssetWriterPipeline {
                 return false
             }
 
-            let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+            let vInput = writerFactory.makeInput(mediaType: .video, outputSettings: videoSettings)
             vInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(vInput) else {
                 lastWriterFailureReason = "AVAssetWriter cannot add video input (tier=\(tier.rawValue))"
@@ -476,7 +610,7 @@ final class CaptureAssetWriterPipeline {
             }
             writer.add(vInput)
 
-            var createdAudioInput: AVAssetWriterInput?
+            var createdAudioInput: AssetWriterInputHandle?
             if expectAudioTrackForSync {
                 var audioCandidates: [[String: Any]] = []
                 if tier == .customHEVC, let customAudio = buildCustomAudioOutputSettings() {
@@ -491,7 +625,7 @@ final class CaptureAssetWriterPipeline {
                     guard writer.canApply(outputSettings: candidate, forMediaType: .audio) else {
                         continue
                     }
-                    let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: candidate)
+                    let aInput = writerFactory.makeInput(mediaType: .audio, outputSettings: candidate)
                     aInput.expectsMediaDataInRealTime = true
                     if writer.canAdd(aInput) {
                         writer.add(aInput)
@@ -528,6 +662,8 @@ final class CaptureAssetWriterPipeline {
             self.videoWriterInput = vInput
             self.audioWriterInput = createdAudioInput
             self.currentOutputURL = outputURL
+            self.activeWriterTier = tier
+            self.firstFrameWaitSeconds = max(0, clock.monotonicNow() - writerArmedAt)
             self.onActiveURLChanged?(outputURL)
             self.sessionStartPTS = startPTS
             self.hasStartedWriterSession = true
@@ -546,7 +682,7 @@ final class CaptureAssetWriterPipeline {
     private func startSynchronizedWriterOnFirstVideoFrame(_ videoSampleBuffer: CMSampleBuffer) {
         guard isWriterActive && !hasStartedWriterSession && !isFinishingWriter else { return }
 
-        let waitedEnough = (CFAbsoluteTimeGetCurrent() - writerArmedAt) >= 0.25
+        let waitedEnough = (clock.monotonicNow() - writerArmedAt) >= audioSyncWaitSeconds
         if expectAudioTrackForSync && pendingSyncAudioBuffers.isEmpty && !waitedEnough {
             return
         }
@@ -562,6 +698,8 @@ final class CaptureAssetWriterPipeline {
 
         guard setupAssetWriterOnWriterQueue(firstVideoSampleBuffer: videoSampleBuffer, startPTS: startPTS) else {
             let reason = lastWriterFailureReason
+            let sr = pendingAudioSampleRate
+            let ch = pendingAudioChannels
             isWriterActive = false
             let urlToClean = currentOutputURL
             cleanupOnWriterQueue()
@@ -571,7 +709,10 @@ final class CaptureAssetWriterPipeline {
                 outputURL: nil,
                 isPlayable: false,
                 wasInterrupted: false,
-                errorDescription: detail
+                errorDescription: detail,
+                mediaDuration: nil,
+                audioSampleRate: sr,
+                audioChannels: ch
             ))
             return
         }
@@ -583,13 +724,17 @@ final class CaptureAssetWriterPipeline {
         for aBuf in bufferedAudios {
             let pts = CMSampleBufferGetPresentationTimeStamp(aBuf)
             guard CMTimeCompare(pts, startPTS) >= 0 else { continue }
-            if let aInput = audioWriterInput, aInput.isReadyForMoreMediaData {
-                if aInput.append(aBuf) {
-                    let dur = CMSampleBufferGetDuration(aBuf)
-                    lastAudioEndPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
-                } else if assetWriter?.status == .failed {
-                    finishOnWriterQueue(wasInterrupted: true)
-                    return
+            if let aInput = audioWriterInput {
+                if aInput.isReadyForMoreMediaData {
+                    if aInput.append(aBuf) {
+                        let dur = CMSampleBufferGetDuration(aBuf)
+                        lastAudioEndPTS = dur.isValid && dur.seconds > 0 ? CMTimeAdd(pts, dur) : pts
+                    } else if assetWriter?.status == .failed {
+                        finishOnWriterQueue(wasInterrupted: true)
+                        return
+                    }
+                } else {
+                    droppedAudioBuffersCount += 1
                 }
             }
         }

@@ -33,10 +33,10 @@
 3. **L/R 双声道大疆麦电平 + 蓝牙防抢麦 + 录制期 100% 禁震**
    - 动态解析单声道/交错与非交错双声道（完美适配 **DJI Mic 双 TX 分轨**），提供 L/R 独立电平与 Peak Hold 监测；Auto 路由默认 `USB 外接麦 > 机内麦`，默认禁止蓝牙 HFP 静默抢麦（避免无意降成 16kHz 电话音质，仍支持手动切换蓝牙耳机麦）。
    - 外接麦仅连接收器 / 无电平波动时继续提供顶部脉冲提醒与开录前强拦截；**录制中严禁触发任何震动马达反馈**，彻底保护 OIS 镜头与收音纯净度。
-4. **Windows 多路批量进稿 + 离线中文语音跟读 v2 + 视线窄列与构图避让提词**
+4. **Windows 多路批量进稿 + 离线中文语音跟读 v2 + 全宽贴顶与构图避让提词**
    - **无摩擦批量进稿 & 全库备份**：支持微信/企微/文件 App「用原感提词打开」`{MMDD}提词导入.json` / 备份 JSON / `.txt`，剪贴板一键智能拆条与全库 JSON 导出备份（防 SideStore 重装丢稿）。
    - **片场顺拍队列**：动态产品线分类（废除硬编码）、拍摄日期场次、`#01` 顺序编号、拖拽调序、已拍 OK 标记、净字数与预计口播时长估算，主屏一键切「上一条 / 下一条」；支持「移动/归位」上下拖动提词框、「隐藏/显示提词」一键清屏查看全屏构图，以及「不滚动」静止提词模式。
-   - **防丢跟离线语音跟读 v2**：行首角色名（`演员：`）与括号动作/景别提示自动弱化为青灰小字并剔除出语音匹配与字数统计；升级词组级多音字注音（修 `红参/阿胶`）、数字双向展开（`99↔九十九`）、`n/l`/`f/h`/`r/l` 模糊音、增量尾窗分词、气口静音 48s 无感续租、**NG 原地重念宽窗自动回弹**与**已读渐暗（45%）**；新增 **55%–100% 视线窄列调节**紧贴前摄，统一底部暂停/继续控制权，严格保持零倒计时与分段不回顶习惯。
+   - **防丢跟离线语音跟读 v2**：行首角色名（`演员：`）与括号动作/景别提示自动弱化为青灰小字并剔除出语音匹配与字数统计；升级词组级多音字注音（修 `红参/阿胶`）、数字双向展开（`99↔九十九`）、`n/l`/`f/h`/`r/l` 模糊音、增量尾窗分词、气口静音 48s 无感续租、**NG 原地重念宽窗自动回弹**与**已读渐暗（45%）**；采用全宽贴顶提词布局紧贴前摄，统一底部暂停/继续控制权，严格保持零倒计时与分段不回顶习惯。
 5. **生产级防丢片抢救 + 回看强制扬声器外放与逐帧拖动**
    - **多重保片与崩溃抢救**：录制落盘迁至 `Application Support/PendingRecordings/`，系统来电/中断立即安全收尾 Writer，写入失败保留已落盘 10 秒分段，启动自动扫描并一键抢救断片入相册；录制中每 5 秒巡检余量防写满，入相册真正完成后才释放后台任务并即删暂存原片（告别双倍 4K 占用）。
    - **高效率现场回看**：进入回看页自动暂停相机降温并**强制切换手机扬声器外放**（彻底解决插大疆 USB-C 接收器回放静音）；配备高热区自定义逐帧精准拖动进度条与「删并重拍 / 保留并继续」两键清爽闭环，取消删除绝不误退。
@@ -59,24 +59,45 @@ PurePrompter/
 └── PurePrompter/
     ├── App/PurePrompterApp.swift         # App 入口与 onOpenURL 外部文件导入
     ├── Models/
-    │   ├── CameraSettings.swift          # 镜头、25-60fps、三档码率、防抖、安全区、窄列提词配置与线程安全快照
-    │   ├── LiveHUDModels.swift           # 隔离态 AudioMeterModel / RecordingStatusModel / PrompterRuntimeState / PendingRecoveryClip
-    │   └── ScriptItem.swift              # 容错 Codable 脚本模型、批量导入导出与 ScriptImportBus
+    │   ├── CameraSettings.swift          # 镜头、25-60fps、三档码率、防抖、安全区、全宽提词配置与线程安全快照
+    │   ├── LiveHUDModels.swift           # 隔离态 AudioMeterModel / RecordingTimerModel / CameraTelemetryModel / PrompterRuntimeState
+    │   ├── ScriptItem.swift              # 容错 Codable 脚本模型与导入 Wire Schema
+    │   ├── ScriptImportCodec.swift       # 纯 Foundation 导入编解码器（UTF-8/UTF-16 BOM/GB18030 + 2MB 剪贴板上限）
+    │   ├── ScriptStore.swift             # 后台异步脚本导入、世代去重与原子持久化存储
+    │   └── ScriptImportBus.swift         # 外部文件 URL 导入总线
     ├── Services/
-    │   ├── CameraManager.swift           # 原生 AVAssetWriter 4K/1080P SDR、L/R 双声道 vDSP 电平、中断保片与回看外放路由
+    │   ├── CameraManager.swift           # 相机门面与状态编排（委托下列单一职责协作者）
+    │   ├── Camera/
+    │   │   ├── CameraTestableProtocols.swift          # Clock / SessionRunning / PhotoSaving / AssetWriterFactory 可测边界
+    │   │   ├── CameraPermissionAndStartupCoordinator.swift # 零点击串行 TCC 权限状态机（相机→麦克风）
+    │   │   ├── CaptureSessionConfigurator.swift       # 镜头解析、SDR 格式优选与 RotationCoordinator
+    │   │   ├── CameraHardwareControlService.swift     # 白平衡、50Hz Auto-ISO、AF/AE 锁、EV 与变焦控制
+    │   │   ├── CameraAudioRouteCoordinator.swift      # AVAudioSession、回看强制外放与多麦路由热插拔
+    │   │   ├── RecordingLifecycleCoordinator.swift    # 回看光学快照、前后台暂停与 backgroundTaskID 编排
+    │   │   ├── CaptureAssetWriterPipeline.swift       # 4 级兜底 HEVC Writer 管线与 PTS 真实媒体时长计算
+    │   │   ├── AudioMeterDSP.swift                    # 零堆分配 vDSP 单/双声道电平与 Peak Hold
+    │   │   ├── AutoISOController.swift                # 50Hz 等比初值 + EMA + 低 ISO 相对步进控制器
+    │   │   ├── ExternalMicSilenceDetector.swift       # 外接麦静默滑动窗口检测状态机
+    │   │   ├── LevelMotionProcessor.swift             # 3D 重力→双轴水平仪纯算法状态机
+    │   │   ├── PendingRecordingStore.swift            # PendingRecordings 断片扫描与清理
+    │   │   └── RecordingDiagnosticsService.swift      # 本地技术诊断摘要（OSSignposter + MetricKit 零上传）
     │   ├── CameraHardwareSyncCoordinator.swift # Combine 去抖集中硬件参数同步（解耦抽屉副作用）
     │   ├── CameraLevelMotionManager.swift # CoreMotion 双轴水平仪与隔离态 LevelHUDModel（60Hz 死区去重）
-    │   ├── ScriptTextParser.swift        # 纯 Foundation 台词清洗与单一 UTF-16 坐标系解析器
-    │   ├── VoiceFollowEngine.swift       # 离线中文语音跟随 v2（多音字/数字展开/气口续租/NG 回弹/已读渐暗）
-    │   └── PhotoLibraryManager.swift     # 直存系统相册、即删暂存原片与一键删废片
+    │   ├── ScriptTextParser.swift        # 纯 Foundation 台词清洗、高置信角色白名单与单一 UTF-16 坐标系
+    │   ├── Voice/
+    │   │   ├── MandarinSpeechTokenizer.swift # 词组多音字、大小写不敏感单位、全角归一化与万/亿数词展开
+    │   │   └── VoiceScriptMatcher.swift      # 零分配 1D 滚动 DP 三层滑动窗口匹配器
+    │   ├── VoiceFollowEngine.swift       # 离线中文语音跟随 v2（气口续租/NG 回弹/已读渐暗）
+    │   └── PhotoLibraryManager.swift     # 直存系统相册、AVAsset 时长兜底、即删暂存原片与删废片
     ├── Views/
-    │   ├── MainCameraView.swift          # 录制纯净态主界面、待机遥测、断片抢救与隔离态子视图
+    │   ├── MainCameraView.swift          # 录制纯净态主界面与隔离态装配层
+    │   ├── MainCamera/                   # MainCameraViewModel、顶栏、底栏、单 Canvas 电平、横幅与纯布局计算
     │   ├── CompositionOverlayView.swift  # 三分网格 + 抖音/小红书安全区参考框（纯预览层）
     │   ├── CameraLevelHUDView.swift      # 独立 Canvas 双轴电子水平仪（仅订阅 LevelHUDModel）
-    │   ├── CameraPreviewView.swift       # 预览、真实反馈点按对焦、长按 AF/AE 锁、上下滑 EV 与捏合变焦
-    │   ├── TeleprompterOverlayView.swift # 视线窄列、拖动避让/一键隐藏、CADisplayLink 丝滑滚动与已读渐暗
-    │   ├── CameraSettingsSheet.swift     # 底部半透明实时调参抽屉（含构图 Tab）+ 独立偏好设置 Sheet
-    │   ├── ScriptListView.swift          # 拍摄场次队列、拖拽调序、文件/剪贴板批量导入与全库导出备份
+    │   ├── CameraPreviewView.swift       # 预览、点按对焦、长按 AF/AE 锁、上下滑 EV 与捏合变焦
+    │   ├── TeleprompterOverlayView.swift # 全宽贴顶提词、拖动避让/一键隐藏、CADisplayLink 丝滑滚动与已读渐暗
+    │   ├── CameraSettingsSheet.swift     # 底部半透明实时调参抽屉 + 偏好设置与技术诊断导出
+    │   ├── ScriptListView.swift          # 拍摄场次队列、后台异步导入与全库导出备份
     │   └── LastClipPlayerView.swift      # 停相机强制扬声器外放回看页 + 高热区逐帧精准进度条
     └── Resources/
         ├── Info.plist
@@ -108,7 +129,7 @@ PurePrompter/
 | **v2.0.3** | **构图查看优化（Build 32）**：提词框把手条新增左侧「移动/归位」上下自由拖动与右侧「隐藏/显示提词」一键清屏查看全屏构图与水平仪，恢复后保留滚动进度。 |
 | **v2.0.2** | **晨拍紧急修复（Build 31）**：修复 `ZStack` 缺 `.top` 对齐与顶栏 32pt 锁高彻底根治开录下沉；新增「不滚动」静止提词开关；回看页精简为「删并重拍 / 保留并继续」两键；移除提词框下方重复「换稿」按钮。 |
 | **v2.0.1** | **紧急真机修复（Build 30）**：根治 4K60 按录制瞬闪与 1080P60 无法录制（4 档真首帧兜底 + 音频 VBR 修复）；提词文字上移紧贴前摄；移除局域网传稿与顶栏电量标志，剩余可录时长移至右下角。 |
-| **v2.0.0** | **全面重构跃升版（Build 28）**：① **Windows 批量进稿与备份**：支持微信/企微/文件「用原感提词打开」筹备 JSON/TXT、剪贴板智能拆条与全库备份；废除硬编码产品线，支持 `#01` 顺序队列、拖拽调序、已拍标记与一键切下一条；② **语音跟读 v2 + 视线窄列 + 录制纯净态**：动作括号与角色名弱化显示并剔除出语音匹配/字数统计，升级多音字/数字展开/气口静音续租/NG 原地回弹/已读渐暗，新增 55%–100% 视线窄列宽调节与 2pt Tally 红框录制纯净态；③ **专业控光收音与全部 P0 稳定修复**：L/R 双声道 DJI Mic 电平表、默认禁蓝牙 HFP 静默抢麦、录制期 100% 禁震、回看停相机强制扬声器外放 + 高热区逐帧精准进度条、长按 AF/AE 锁 + 上下滑 EV + 捏合变焦、4K 25fps + 三档码率 + 后置三档防抖 + 三分网格与抖音/小红书安全区、系统中断保片与崩溃断片启动抢救、全屏零高频重绘。 |
+| **v2.0.0** | **全面重构跃升版（Build 28）**：① **Windows 批量进稿与备份**：支持微信/企微/文件「用原感提词打开」筹备 JSON/TXT、剪贴板智能拆条与全库备份；废除硬编码产品线，支持 `#01` 顺序队列、拖拽调序、已拍标记与一键切下一条；② **语音跟读 v2 + 录制纯净态**：动作括号与角色名弱化显示并剔除出语音匹配/字数统计，升级多音字/数字展开/气口静音续租/NG 原地回弹/已读渐暗，新增 2pt Tally 红框录制纯净态（注：初版窄列宽调节已于 v2.0.2/v2.1.1 统一收口为全宽贴顶布局）；③ **专业控光收音与全部 P0 稳定修复**：L/R 双声道 DJI Mic 电平表、默认禁蓝牙 HFP 静默抢麦、录制期 100% 禁震、回看停相机强制扬声器外放 + 高热区逐帧精准进度条、长按 AF/AE 锁 + 上下滑 EV + 捏合变焦、4K 25fps + 三档码率 + 后置三档防抖 + 三分网格与抖音/小红书安全区、系统中断保片与崩溃断片启动抢救、全屏零高频重绘。 |
 | **v1.5.2** | **全代码专项体检修复**：① 彻底修复 `1080P 60` 报 `-11800/-17691`（改用 `recommendedVideoSettings(forVideoCodecType: .hevc, ...)` 并剥离 H.264 专用字段，增加自动原生 HEVC 保底降级与 `writer.status` 异常防崩保护）；② 语音跟读黄色阅读基准线下移至第 2 行（第 1 行常驻保留刚读完的台词做 1 行安全区）+ 收紧防重复词误跳窗口（`+18` 字、大跨度需 ≥4 字高置信命中），彻底杜绝当前行未读完就消失；③ 前置开启提词框时电子水平仪自动下移避让 `语速/字号` 胶囊，切后置自动回屏幕正中。 |
 | **v1.5.1** | **修复电子水平仪（及待机震动）无震动问题**：`AVAudioSession` 在 `.playAndRecord` 录音会话激活时默认静音全部 Taptic Engine 触觉反馈，现显式开启 `setAllowHapticsAndSystemSoundsDuringRecording(true)` 解锁待机震动；同时将水平仪 `.rigid` 震动强度调至 `0.78`、磁吸容差放宽至 `±0.8°`（滞回 `±1.8°`）更跟手，录制中仍 100% 禁震。 |
 | **v1.5.0** | **专业双轴电子水平仪 + 顶部直达胶囊 + 参数抽屉分层减负**：① 新增基于 `CoreMotion` 与独立 `Canvas` 的专业双轴电子水平仪（重力矢量无万向节死锁、EMA 低通滤波、±0.4° 磁吸归零 / ±1.2° 滞回防连震、±18° 斜构图自动淡出、>75° 自动切换俯仰拍双十字准星、待机 `.rigid` 机械卡扣轻震、录制中完全静默并淡化为 0.28 幽灵参考态且降频省电，严守零主界面重绘铁律）；② 顶部状态栏拆分为「画质·快门」与「色温」两个独立胶囊，点击直达对应参数 Tab 防拥挤截断，录制计时胶囊旁新增基于真实码率的预计可录时长；③ 底部悬浮抽屉精简为纯高频实时调参，6 项低频偏好开关统一收进抽屉右上角齿轮入口的独立「偏好设置」Sheet。 |

@@ -93,6 +93,21 @@ enum ScriptTextParser {
         "钩子", "痛点", "CTA", "口播", "画外音", "旁白", "备注", "提示", "道具", "服装", "场景"
     ]
 
+    /// High-confidence whitelist of known speaker/role prefixes (optionally followed by a short identifier suffix such as `A`/`1`/`甲`).
+    /// Arbitrary unknown `标签：内容` (e.g. `核心成分：红参`, `适用人群：成人`, `食用方法：每日两次`) remain `.spoken`.
+    private static let knownRolePrefixes: Set<String> = [
+        "演员", "旁白", "画外音", "口播", "主播", "主持人", "达人",
+        "女声", "男声", "女生", "男生", "女主", "男主",
+        "配音", "客服", "医生", "专家", "老师", "老板",
+        "顾客", "用户", "博主", "嘉宾", "解说", "字幕"
+    ]
+
+    private static let knownRolePrefixesByLengthDesc: [String] = knownRolePrefixes.sorted { $0.count > $1.count }
+
+    private static let roleSuffixRegex = try! NSRegularExpression(
+        pattern: #"^[A-Za-z0-9甲乙丙丁一二三四五六七八九十#\-]{1,3}$"#
+    )
+
     /// High-frequency spoken lead-in phrases followed by `：` / `:` that must NOT be stripped as speaker role prefixes.
     private static let spokenLeadInPrefixes: Set<String> = [
         "记住", "记住啊", "注意", "注意看", "注意听", "重点", "重点是", "重点来",
@@ -356,6 +371,8 @@ enum ScriptTextParser {
                 if label.unicodeScalars.contains(where: { rolePrefixForbiddenChars.contains($0) }) {
                     return nil
                 }
+                // Only match high-confidence known speaker roles (optionally with short suffix like `演员A` / `达人1`)
+                guard isKnownRoleLabel(label) else { return nil }
 
                 var afterColon = line.index(after: idx)
                 // Consume optional horizontal spaces right after colon
@@ -369,6 +386,23 @@ enum ScriptTextParser {
             idx = line.index(after: idx)
         }
         return nil
+    }
+
+    private static func isKnownRoleLabel(_ label: String) -> Bool {
+        if knownRolePrefixes.contains(label) {
+            return true
+        }
+        for base in knownRolePrefixesByLengthDesc {
+            if label.hasPrefix(base) {
+                let suffix = String(label.dropFirst(base.count))
+                guard !suffix.isEmpty, suffix.count <= 3 else { continue }
+                let nsSuffix = suffix as NSString
+                if roleSuffixRegex.firstMatch(in: suffix, range: NSRange(location: 0, length: nsSuffix.length)) != nil {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func closingDelimiter(for opener: Character) -> Character? {

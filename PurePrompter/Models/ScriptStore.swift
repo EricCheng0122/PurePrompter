@@ -29,6 +29,8 @@ final class ScriptStore: ObservableObject {
     /// Background serial I/O queue for non-blocking JSON encoding & atomic disk writes.
     private let ioQueue = DispatchQueue(label: "com.pureprompter.scriptstore.io", qos: .utility)
     private let saveGenerationLock = OSAllocatedUnfairLock(initialState: 0)
+    /// Monotonically increasing generation counter ensuring stale async imports never overwrite newer imports.
+    private let importGenerationLock = OSAllocatedUnfairLock(initialState: 0)
 
     init(
         fileURL: URL? = nil,
@@ -304,26 +306,82 @@ final class ScriptStore: ObservableObject {
 
     // MARK: - Batch Import & Backup Export
 
+    /// Asynchronous file import: performs security-scoped file read & decoding on a background `.userInitiated` task,
+    /// then commits once on `@MainActor`. Returns `nil` if superseded by a newer import.
+    @MainActor
+    @discardableResult
+    func importFromFileURLAsync(
+        _ url: URL,
+        replaceMode: ScriptImportReplaceMode = .append
+    ) async throws -> BatchImportResult? {
+        let myGen = nextImportGeneration()
+        let batch = try await Task.detached(priority: .userInitiated) {
+            try ScriptImportCodec.readAndDecodeFileURL(url)
+        }.value
+
+        guard isCurrentImportGeneration(myGen) else { return nil }
+        let result = commitImportedBatch(batch, replaceMode: replaceMode)
+        pendingImportNotice = result.summary
+        return result
+    }
+
+    /// Asynchronous data import: decodes off the main thread and commits once on `@MainActor`.
+    /// Returns `nil` if superseded by a newer import.
+    @MainActor
+    @discardableResult
+    func importFromDataAsync(
+        _ data: Data,
+        filename: String? = nil,
+        replaceMode: ScriptImportReplaceMode = .append,
+        beforeCommit: (@Sendable () async -> Void)? = nil
+    ) async throws -> BatchImportResult? {
+        let myGen = nextImportGeneration()
+        let batch = try await Task.detached(priority: .userInitiated) {
+            try ScriptImportCodec.decodeImportData(data, filename: filename)
+        }.value
+
+        if let beforeCommit {
+            await beforeCommit()
+        }
+
+        guard isCurrentImportGeneration(myGen) else { return nil }
+        return commitImportedBatch(batch, replaceMode: replaceMode)
+    }
+
+    /// Asynchronous clipboard/text import: validates size limit (`ScriptImportCodec.maxClipboardBytes`)
+    /// and parses off the main thread, then commits once on `@MainActor`. Returns `nil` if superseded.
+    @MainActor
+    @discardableResult
+    func importFromTextAsync(
+        _ rawText: String,
+        filename: String? = nil,
+        replaceMode: ScriptImportReplaceMode = .append,
+        beforeCommit: (@Sendable () async -> Void)? = nil
+    ) async throws -> BatchImportResult? {
+        let myGen = nextImportGeneration()
+        let batch = try await Task.detached(priority: .userInitiated) {
+            try ScriptImportCodec.decodeClipboardText(rawText, filename: filename)
+        }.value
+
+        if let beforeCommit {
+            await beforeCommit()
+        }
+
+        guard isCurrentImportGeneration(myGen) else { return nil }
+        guard !batch.items.isEmpty else {
+            return BatchImportResult(importedCount: 0, sessionDate: nil, firstImportedID: nil, summary: "没有可导入的文本内容")
+        }
+        return commitImportedBatch(batch, replaceMode: replaceMode)
+    }
+
     @discardableResult
     func importFromFileURL(
         _ url: URL,
         replaceMode: ScriptImportReplaceMode = .append
     ) throws -> BatchImportResult {
-        let didStartAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-           let fileSize = values.fileSize,
-           fileSize > ScriptImportCodec.maxImportFileSizeBytes {
-            throw ScriptImportError.fileTooLarge(maxMB: ScriptImportCodec.maxImportFileSizeBytes / (1024 * 1024))
-        }
-
-        let data = try Data(contentsOf: url)
-        let result = try importFromData(data, filename: url.lastPathComponent, replaceMode: replaceMode)
+        _ = nextImportGeneration()
+        let batch = try ScriptImportCodec.readAndDecodeFileURL(url)
+        let result = commitImportedBatch(batch, replaceMode: replaceMode)
         pendingImportNotice = result.summary
         return result
     }
@@ -339,6 +397,7 @@ final class ScriptStore: ObservableObject {
         filename: String? = nil,
         replaceMode: ScriptImportReplaceMode = .append
     ) throws -> BatchImportResult {
+        _ = nextImportGeneration()
         let batch = try ScriptImportCodec.decodeImportData(data, filename: filename)
         return commitImportedBatch(batch, replaceMode: replaceMode)
     }
@@ -363,11 +422,23 @@ final class ScriptStore: ObservableObject {
         filename: String? = nil,
         replaceMode: ScriptImportReplaceMode = .append
     ) -> BatchImportResult {
+        _ = nextImportGeneration()
         let batch = ScriptImportCodec.decodeImportText(rawText, filename: filename, allowJSONRetry: true)
         guard !batch.items.isEmpty else {
             return BatchImportResult(importedCount: 0, sessionDate: nil, firstImportedID: nil, summary: "没有可导入的文本内容")
         }
         return commitImportedBatch(batch, replaceMode: replaceMode)
+    }
+
+    private func nextImportGeneration() -> Int {
+        importGenerationLock.withLock { gen -> Int in
+            gen += 1
+            return gen
+        }
+    }
+
+    private func isCurrentImportGeneration(_ generation: Int) -> Bool {
+        importGenerationLock.withLock { $0 == generation }
     }
 
     @discardableResult

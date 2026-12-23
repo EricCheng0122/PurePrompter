@@ -305,6 +305,9 @@ struct MainCameraView: View {
                             onLockCurrentWhiteBalance: {
                                 cameraManager.lockCurrentWhiteBalance(into: settings)
                             },
+                            onExportDiagnostics: {
+                                try cameraManager.exportDiagnosticSummaryJSONFileURL()
+                            },
                             onClose: {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     showSettingsPanel = false
@@ -450,6 +453,9 @@ struct MainCameraView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 cameraManager.handleEnterForeground(with: settings)
+                if !cameraManager.isSessionRunning && viewModel.presentingClip == nil {
+                    cameraManager.start(with: settings, forcePrompt: true)
+                }
                 levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
             } else if newPhase == .background {
                 viewModel.cancelPendingTasks()
@@ -466,7 +472,11 @@ struct MainCameraView: View {
             voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
             levelMotionManager.stop()
             scriptStore.flushPendingSaves()
-            viewModel.unbindCallbacks(cameraManager: cameraManager, scriptStore: scriptStore)
+            viewModel.unbindCallbacks(
+                cameraManager: cameraManager,
+                scriptStore: scriptStore,
+                photoManager: photoManager
+            )
             hardwareSync.unbind()
             cameraManager.stop()
         }

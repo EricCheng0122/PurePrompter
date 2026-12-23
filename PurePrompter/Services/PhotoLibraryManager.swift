@@ -2,6 +2,7 @@ import Foundation
 import Photos
 import AVFoundation
 import UIKit
+import os
 
 enum ClipDeleteResult: Equatable {
     case deleted
@@ -65,7 +66,11 @@ final class PhotoLibraryManager: ObservableObject {
     @Published var statusMessage: String?
 
     private let fileManager: FileManager
+    private let signposter = OSSignposter(subsystem: "com.pureprompter.camera", category: "PhotoLibrary")
     private var lastLimitedBlockedClipID: String?
+
+    /// Optional telemetry hook (PP-009): reports `(durationSeconds, errorCategoryOrNil)` after each Photos save.
+    var onSaveMetricsRecorded: ((TimeInterval, String?) -> Void)?
 
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
@@ -127,8 +132,14 @@ final class PhotoLibraryManager: ObservableObject {
     /// then immediately deletes the local staging copy to eliminate 4K double-storage footprint.
     /// Writes to Photos FIRST before decoding a thumbnail so background saves commit as fast as possible.
     func saveVideoToPhotos(fileURL: URL, duration: TimeInterval) async throws -> RecordedClipInfo {
+        let saveStart = CFAbsoluteTimeGetCurrent()
+        let signpostID = signposter.makeSignpostID()
+        let signpostInterval = signposter.beginInterval("PhotoLibrarySave", id: signpostID)
+        defer { signposter.endInterval("PhotoLibrarySave", signpostInterval) }
+
         let allowed = await requestPermissionIfNeeded()
         guard allowed else {
+            onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), "permissionDenied")
             throw NSError(
                 domain: "PhotoLibraryManager",
                 code: 1,
@@ -136,9 +147,9 @@ final class PhotoLibraryManager: ObservableObject {
             )
         }
 
-        // Resolve actual duration if caller passed 0 (e.g. crash-recovery clip)
+        // Resolve actual duration if caller passed 0 (e.g. crash-recovery clip or invalid PTS fallback)
         let resolvedDuration: TimeInterval
-        if duration > 0 {
+        if duration.isFinite && duration > 0 {
             resolvedDuration = duration
         } else {
             let asset = AVURLAsset(url: fileURL)
@@ -148,12 +159,18 @@ final class PhotoLibraryManager: ObservableObject {
 
         // Commit to Photos library FIRST so background suspension never loses footage during thumbnail decode
         var createdLocalID: String?
-        try await PHPhotoLibrary.shared().performChanges {
-            let request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
-            createdLocalID = request?.placeholderForCreatedAsset?.localIdentifier
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+                createdLocalID = request?.placeholderForCreatedAsset?.localIdentifier
+            }
+        } catch {
+            onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), "photosPerformChangesError")
+            throw error
         }
 
         guard let localID = createdLocalID else {
+            onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), "missingLocalIdentifier")
             throw NSError(
                 domain: "PhotoLibraryManager",
                 code: 2,
@@ -185,6 +202,7 @@ final class PhotoLibraryManager: ObservableObject {
         if let staleTempURL {
             try? fileManager.removeItem(at: staleTempURL)
         }
+        onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), nil)
         return info
     }
 

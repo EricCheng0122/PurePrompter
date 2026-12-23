@@ -767,12 +767,12 @@ struct TeleprompterOverlayView: View {
         return min(max(raw, 0), max(0, maxVerticalOffset))
     }
 
-    /// Full width matching v1.5.2 (zero narrow-column shrinking so maximum characters fit on each line).
+    /// Full-width teleprompter container layout maximizing characters per line.
     private var activeWindowWidth: CGFloat {
         containerWidth > 100 ? max(260, containerWidth - 20) : 360
     }
 
-    /// Exact v1.5.2 Line-2 reading guide band (keeps Line 1 visible above as a full-line "just-read" buffer).
+    /// Line-2 reading guide band (keeps Line 1 visible above as a full-line "just-read" buffer).
     private var guideTopPadding: CGFloat {
         let approxLineH = CGFloat(settings.fontSize) * 1.28 + CGFloat(settings.lineSpacing)
         return 14 + approxLineH
@@ -784,7 +784,7 @@ struct TeleprompterOverlayView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 1. Full-Width Prompt Window (exact v1.5.2 geometry & position right below top status bar)
+            // 1. Full-Width Prompt Window (positioned directly below top status bar)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(Color.black.opacity(settings.overlayOpacity))
