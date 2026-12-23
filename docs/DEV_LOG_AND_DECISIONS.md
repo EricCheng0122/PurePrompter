@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.1.1-beta.1）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.1.1）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -47,7 +47,7 @@
 | **v2.0.3** | 32 | **构图查看优化**：① 提词框下方把手条左侧新增「移动」拖动把手（按住可上下自由拖动整块提词框与下方提示/控制区，开拍后留在原位；拖离默认位置后显示「归位」一键弹回顶部贴镜头）；② 把手条右侧新增「隐藏」一键清屏（隐藏提词框、控制区与刚拍回看条，左上角留极小「显示提词」胶囊 1 秒恢复且保留当前滚词进度）。 |
 | **v2.0.4** | 33 | **曝光与防误触修复**：① 根治回看返回后画面变暗/偏色问题（进回看前完整记录 ISO/快门/白平衡增益/测光点/变焦/AE-AF 锁光学快照，返回后 1:1 精准复原，不再用冷启动快门把 ISO 算崩）；② 解除 50Hz 防频闪低 ISO（<47）永久卡死变暗的数学死锁（改为 1% 相对步进阈值与自适应追平）；③ 新增录制键及底部控制区/顶栏对焦防误触禁区（底部 184pt 待机 / 136pt 录制中禁触对焦与长按锁焦），并将录制键触控热区扩大至 92×92。 |
 | **v2.1.0** | 38 | **全量 27 项深度代码审查重构 + 50 项单测 + 隐私合规 + 双 Job CI 正式版**：① 相机与主界面高频状态彻底拆分隔离（`RecordingTimerModel` / `CameraTelemetryModel` / `AudioMeterLevels` / `MainCameraViewModel` + 独立子视图），消除录制期 1Hz 重绘与调参整页 diff，音频电平改单 `Canvas`、Tally 红框改 1Hz 低频步进；② 相机/音频/水平仪/剧本/语音引擎全面模块化拆解（`AudioMeterDSP` / `AutoISOController` / `ExternalMicSilenceDetector` / `LevelMotionProcessor` / `PendingRecordingStore` / `CaptureAssetWriterPipeline` / `ScriptImportCodec` / `ScriptStore` / `MandarinSpeechTokenizer` / `VoiceScriptMatcher`），根治 `LastClipPlayerView` 幽灵播放、EV 双触发、多场次 UUID 冲突等全部高/中危问题；③ 移除底部「前置/后置相机待启动」诊断弹窗（保留权限被拒遮罩），正式版显示名称保持 `原感相机`（`com.pureprompter.camera`）；④ `project.yml` 对齐 `xcodeVersion: "16.4"`、开启 `SWIFT_STRICT_CONCURRENCY: targeted`、Release 输出 `dwarf-with-dsym`、新增 50 项 iOS Simulator 单元测试；补齐 `PrivacyInfo.xcprivacy` 与 `ITSAppUsesNonExemptEncryption=false`；CI 拆分为只读 `build` 与 `release` 双 Job（支持预发布 `--prerelease` 隔离与正式版 SideStore 自动更新）。 |
-| **v2.1.1-beta.1** | CI自增 | **PP-001 ~ PP-009 深度体验与工程加固测试版（`com.pureprompter.camera.beta` / `PurePrompter Beta`）**：首次安装零点击串行权限自动启动、媒体 PTS 真实成片时长、移除未使用窄列配置并统一全宽贴顶提词布局、语音跟随单位/全角/大数规范化、高置信角色白名单防误删口播标签、后台异步脚本导入与 GB18030/UTF-16 编码探测修复、`CameraManager` 进一步职责拆分与本地技术诊断摘要（含 MetricKit 零上传）。 |
+| **v2.1.1** | CI自增 | **PP-001 ~ PP-009 深度体验与工程加固正式版（`com.pureprompter.camera` / `原感相机`）**：① 修复首次安装零点击串行权限自动启动死锁（`CameraPermissionAndStartupCoordinator`，严格 `相机 → 麦克风` 串行且绝不触碰语音识别权限）；② 媒体 PTS 真实成片时长计算（不受 `finishWriting` 延迟影响，零值由 `AVAsset` 兜底）；③ 移除未使用窄列配置 `prompterWidthRatio` 并统一全宽贴顶提词布局与文档；④ 语音跟随支持大小写不敏感单位、全角等长归一化与万/亿大数展开；⑤ 收紧角色前缀为高置信白名单防误删口播标签；⑥ 脚本导入迁至后台异步 Task + 世代去重、修复无 BOM GB18030 误判 UTF-16 乱码并增加 2MB 剪贴板上限；⑦ `CameraManager` 进一步按单一职责拆分为 13 个协作者并新增本地技术诊断摘要导出（`OSSignposter` + `MetricKit` 零上传）；⑧ 自动化单元测试扩充至 73 项全绿通过。 |
 
 ---
 

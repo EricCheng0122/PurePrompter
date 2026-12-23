@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     permissions:
       contents: read
     outputs:

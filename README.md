@@ -4,7 +4,7 @@
 
 > 换电脑继续开发或查看完整历史决策，请直接阅读：
 > - 产品背景与完整需求：[docs/PROJECT_CONTEXT.md](docs/PROJECT_CONTEXT.md)
-> - v1.0.0 → v2.1.0 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
+> - v1.0.0 → v2.1.1 开发与真机排坑日志：[docs/DEV_LOG_AND_DECISIONS.md](docs/DEV_LOG_AND_DECISIONS.md)
 > - 任意电脑 Antigravity 无缝接力指南：[docs/CONTINUE_IN_ANTIGRAVITY.md](docs/CONTINUE_IN_ANTIGRAVITY.md)
 
 ### 换电脑 / 新对话继续开发：一键接力提示词（点右上角直接复制）
@@ -20,7 +20,7 @@
 
 ---
 
-## 核心特性（v2.1.0）
+## 核心特性（v2.1.1）
 
 1. **前后置多帧率多码率原生 4K / 1080P SDR 直出（零美颜、零 B 帧闪烁）**
    - 直接调用苹果底层硬件编码管线（HEVC Main Profile，关闭 B 帧重排输出纯 `IPPP...`，GOP = 帧率，锁定 `420v` 8-bit Video Range + Rec.709 色彩属性），强制输出标准 SDR（关闭杜比 HDR，导入剪映/PR 不发灰）；支持 **4K 60 / 50 / 30 / 25fps 与 1080P 60fps**（其中 4K 25fps + 1/50s 原生契合国内 50Hz 灯光），并提供 **标准（45M）/ 高清（65M）/ 电影（88M）** 三档码率自由切换。
@@ -52,7 +52,7 @@ PurePrompter/
 ├── .github/workflows/build-ipa.yml       # GitHub Actions 双 Job CI（单测 + 编译校验 + Release / SideStore 分流）
 ├── docs/
 │   ├── PROJECT_CONTEXT.md                # 业务背景与完整需求规格
-│   ├── DEV_LOG_AND_DECISIONS.md          # v1.0.0 → v2.1.0 迭代记录与 10 条真机铁律
+│   ├── DEV_LOG_AND_DECISIONS.md          # v1.0.0 → v2.1.1 迭代记录与 10 条真机铁律
 │   ├── CONTINUE_IN_ANTIGRAVITY.md        # 换电脑 Antigravity 一键接力指南
 │   └── apps.json                         # SideStore / AltStore 正式版一键更新订阅源
 ├── PurePrompterTests/                    # XCTest 单元测试（iOS Simulator CI 自动运行）
@@ -124,6 +124,7 @@ PurePrompter/
 
 | 版本 | 核心更新内容 |
 | :--- | :--- |
+| **v2.1.1** | **PP-001 ~ PP-009 深度体验与工程加固正式版（应用名：`原感相机`）**：① 修复首次安装零点击串行权限死锁（严格 `相机 → 麦克风` 串行且后台返回自动恢复）；② 媒体 PTS 真实成片时长计算（不受封包延迟影响）；③ 移除未用窄列配置并统一全宽贴顶布局；④ 语音跟读大小写单位（`500G`/`250ML`/`10000mAh`）、万级大数与全角字符等长归一化；⑤ 高置信角色白名单防误删「核心成分：/适用人群：」等口播标签；⑥ 脚本导入迁后台异步并修复无 BOM GB18030 乱码 + 2MB 剪贴板上限；⑦ `CameraManager` 进一步职责拆分、新增偏好页本地技术诊断 JSON 导出（含 MetricKit 零上传）与 73 项全量单元测试。 |
 | **v2.1.0** | **全量 27 项深度优化重构 + 50 项单测 + 隐私合规正式版（应用名：`原感相机`）**：① 彻底隔离 1Hz 计时与高频遥测/电平/水平仪，消灭录制期预览与主界面整页重绘；② 模块化拆分相机、DSP、水平仪、剧本编解码与语音跟读核心并根治回放幽灵播放、EV 双触发、多场次 UUID 冲突等问题；③ 移除底部「相机待启动」提示弹窗，保持取景界面纯净；④ CI 升级双 Job（iOS Simulator 50 项单测 + SwiftLint + `PlistBuddy` 验签 + `.dSYM` 归档 + 预发布隔离），补齐 `PrivacyInfo.xcprivacy` 与加密合规声明。 |
 | **v2.0.4** | **曝光与防误触修复（Build 33）**：进出回看 1:1 精准复原曝光/白平衡/变焦/对焦光学快照防变暗偏色；解除 50Hz 防频闪低 ISO (<47) 数学死锁；新增底栏/顶栏对焦防误触禁区（底部待机 184pt / 录制 136pt）并将录制键热区扩至 92×92。 |
 | **v2.0.3** | **构图查看优化（Build 32）**：提词框把手条新增左侧「移动/归位」上下自由拖动与右侧「隐藏/显示提词」一键清屏查看全屏构图与水平仪，恢复后保留滚动进度。 |
