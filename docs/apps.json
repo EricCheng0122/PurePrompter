@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.1.1",
+          "buildVersion": "44",
+          "date": "2026-12-23T12:59:51+08:00",
+          "localizedDescription": "ci: use macos-15-intel runner while macos-15 arm64 pool is congested",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.1.1/PurePrompter.ipa",
+          "size": 1281737,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.1.0",
           "buildVersion": "38",
           "date": "2026-12-21T15:03:38+08:00",
