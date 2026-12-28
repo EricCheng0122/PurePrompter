@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 /// Central bridge delivering incoming JSON/TXT files from `PurePrompterApp.onOpenURL`
-/// safely into the active `ScriptStore` (including cold-launch URL buffering).
+/// safely and asynchronously into the active `ScriptStore` (including cold-launch FIFO URL buffering).
 final class ScriptImportBus: ObservableObject {
     static let shared = ScriptImportBus()
 
@@ -11,16 +11,18 @@ final class ScriptImportBus: ObservableObject {
 
     private weak var store: ScriptStore?
     private var pendingFileURLs: [URL] = []
+    private var isDrainingURLQueue: Bool = false
+    private var activeDrainTask: Task<Void, Never>?
+
+    /// Optional test hook invoked right before each queued URL commits on `@MainActor`.
+    var beforeURLCommitHook: (@Sendable (URL) async -> Void)?
+
+    init() {}
 
     func attach(store: ScriptStore) {
         let performAttach = {
             self.store = store
-            guard !self.pendingFileURLs.isEmpty else { return }
-            let queued = self.pendingFileURLs
-            self.pendingFileURLs.removeAll()
-            for url in queued {
-                self.processFileURLOnMain(url)
-            }
+            self.drainPendingURLsIfNeededOnMain()
         }
         if Thread.isMainThread {
             performAttach()
@@ -31,16 +33,24 @@ final class ScriptImportBus: ObservableObject {
 
     func handleIncomingFileURL(_ url: URL) {
         let work = {
-            guard self.store != nil else {
-                self.pendingFileURLs.append(url)
-                return
-            }
-            self.processFileURLOnMain(url)
+            self.pendingFileURLs.append(url)
+            self.drainPendingURLsIfNeededOnMain()
         }
         if Thread.isMainThread {
             work()
         } else {
             DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    /// Awaits completion of all currently queued external URL imports (primarily for deterministic unit tests).
+    @MainActor
+    func waitForPendingImports() async {
+        while let task = activeDrainTask {
+            await task.value
+            if !isDrainingURLQueue && pendingFileURLs.isEmpty {
+                break
+            }
         }
     }
 
@@ -110,15 +120,40 @@ final class ScriptImportBus: ObservableObject {
         }
     }
 
-    private func processFileURLOnMain(_ url: URL) {
-        guard let store else { return }
-        do {
-            let result = try store.importFromFileURL(url, replaceMode: .append)
-            latestError = nil
-            latestResult = result
-        } catch {
-            latestError = error.localizedDescription
-            store.pendingImportNotice = "导入失败：\(error.localizedDescription)"
+    private func drainPendingURLsIfNeededOnMain() {
+        guard store != nil, !isDrainingURLQueue, !pendingFileURLs.isEmpty else { return }
+        isDrainingURLQueue = true
+
+        activeDrainTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isDrainingURLQueue = false
+                self.activeDrainTask = nil
+                if self.store != nil && !self.pendingFileURLs.isEmpty {
+                    self.drainPendingURLsIfNeededOnMain()
+                }
+            }
+
+            while !self.pendingFileURLs.isEmpty {
+                guard let store = self.store else { break }
+                let url = self.pendingFileURLs.removeFirst()
+                let hook = self.beforeURLCommitHook
+                do {
+                    let result = try await store.importFromFileURLAsync(
+                        url,
+                        replaceMode: .append,
+                        beforeCommit: hook.map { fn in { await fn(url) } }
+                    )
+                    // Nil result means a newer concurrent import superseded this generation; do not overwrite latest state.
+                    if let result {
+                        self.latestError = nil
+                        self.latestResult = result
+                    }
+                } catch {
+                    self.latestError = error.localizedDescription
+                    store.pendingImportNotice = "导入失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 }

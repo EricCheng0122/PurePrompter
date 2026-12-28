@@ -262,4 +262,58 @@ final class ScriptImportCodecTests: XCTestCase {
         XCTAssertNil(olderResult, "Stale older import must be dropped and return nil")
         XCTAssertEqual(store.scripts.map(\.content), ["新任务台词内容"])
     }
+
+    @MainActor
+    func testScriptImportBusColdLaunchFIFOQueueImportsInOrderAndSurvivesBadFile() async throws {
+        let storageURL = tempDir.appendingPathComponent("bus_fifo_scripts.json")
+        let store = ScriptStore(fileURL: storageURL, userDefaults: testDefaults)
+        store.scripts = []
+
+        let url1 = tempDir.appendingPathComponent("01_first.txt")
+        let badURL = tempDir.appendingPathComponent("02_broken.json")
+        let url3 = tempDir.appendingPathComponent("03_third.txt")
+
+        try "第一条冷启动台词".write(to: url1, atomically: true, encoding: .utf8)
+        try "{ invalid json !!!".write(to: badURL, atomically: true, encoding: .utf8)
+        try "第三条冷启动台词".write(to: url3, atomically: true, encoding: .utf8)
+
+        let bus = ScriptImportBus()
+        // Enqueue BEFORE store is attached (simulating cold-launch onOpenURL)
+        bus.handleIncomingFileURL(url1)
+        bus.handleIncomingFileURL(badURL)
+        bus.handleIncomingFileURL(url3)
+
+        bus.attach(store: store)
+        await bus.waitForPendingImports()
+
+        XCTAssertEqual(store.scripts.map(\.content), ["第一条冷启动台词", "第三条冷启动台词"])
+        XCTAssertNil(bus.latestError, "Later valid file in FIFO queue should clear earlier bad-file error")
+        XCTAssertEqual(bus.latestResult?.importedCount, 1)
+    }
+
+    @MainActor
+    func testScriptImportBusConcurrentNewerImportSupersedesStaleQueuedURL() async throws {
+        let storageURL = tempDir.appendingPathComponent("bus_concurrent_scripts.json")
+        let store = ScriptStore(fileURL: storageURL, userDefaults: testDefaults)
+        store.scripts = []
+
+        let slowURL = tempDir.appendingPathComponent("slow_external.txt")
+        try "慢速外部文件台词".write(to: slowURL, atomically: true, encoding: .utf8)
+
+        let bus = ScriptImportBus()
+        bus.beforeURLCommitHook = { _ in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+        }
+        bus.attach(store: store)
+        bus.handleIncomingFileURL(slowURL)
+
+        // Wait until slowURL enters beforeCommit sleep, then trigger a newer direct import on the store
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        let newerResult = try await store.importFromTextAsync("最新剪贴板台词", replaceMode: .replaceAll)
+        await bus.waitForPendingImports()
+
+        XCTAssertEqual(newerResult?.importedCount, 1)
+        XCTAssertEqual(store.scripts.map(\.content), ["最新剪贴板台词"])
+        XCTAssertNil(bus.latestResult, "Superseded external URL import must not overwrite latestResult")
+    }
 }

@@ -138,11 +138,27 @@ jobs:
           if [ -n "$INPUT_NOTES" ]; then
             NOTES="$INPUT_NOTES"
           elif [ -n "$RELEASE_TAG" ]; then
-            TAG_MSG="$(git tag -l --format='%(contents)' "$RELEASE_TAG" 2>/dev/null || true)"
-            if [ -n "$TAG_MSG" ]; then
-              NOTES="$TAG_MSG"
-            else
-              NOTES="$(git log -1 --pretty=%B)"
+            TAG_TYPE="$(git cat-file -t "refs/tags/$RELEASE_TAG" 2>/dev/null || true)"
+            RAW_TAG_MSG=""
+            if [ "$TAG_TYPE" = "tag" ]; then
+              RAW_TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG" 2>/dev/null || true)"
+            fi
+            NOTES="$(python3 - "$RELEASE_TAG" "$RAW_TAG_MSG" <<'PYNOTES'
+          import re
+          import sys
+
+          tag = sys.argv[1].strip()
+          raw = sys.argv[2].strip()
+          # Reject raw conventional-commit / CI subject lines so internal commit headers never leak into SideStore release notes
+          conventional_re = re.compile(r'^(feat|fix|chore|ci|docs|refactor|test|build|style|perf)(\([^)]+\))?!?:\s*', re.I)
+          if raw and not conventional_re.match(raw.splitlines()[0].strip()):
+              print(raw)
+          else:
+              print(f"原感相机 {tag} 更新：详见 GitHub Release 说明。")
+          PYNOTES
+            )"
+            if [ "$TAG_TYPE" != "tag" ] || [ -z "$RAW_TAG_MSG" ]; then
+              echo "::warning::Tag $RELEASE_TAG is lightweight or has no user-facing annotation; using safe fallback release notes instead of raw commit subject."
             fi
           else
             NOTES=""

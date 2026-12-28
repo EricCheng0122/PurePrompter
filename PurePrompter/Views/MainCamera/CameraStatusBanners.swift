@@ -282,6 +282,57 @@ struct FailedSaveRetryBarView: View {
     }
 }
 
+// MARK: - Lightweight Camera Startup / Runtime Error Banner (Shown ONLY on genuine failure; never a startup diagnostics card)
+struct CameraRuntimeErrorBannerView: View {
+    let message: String
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.yellow)
+
+            Text(message)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            Button(action: onRetry) {
+                Text("重试")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(Color.yellow)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 26, height: 26)
+                    .background(Color.white.opacity(0.16))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.84))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.24), lineWidth: 1)
+        )
+    }
+}
+
 // MARK: - Permission Error Overlay
 struct PermissionErrorOverlayView: View {
     let error: String

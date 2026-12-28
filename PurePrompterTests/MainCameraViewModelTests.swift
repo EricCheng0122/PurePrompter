@@ -14,18 +14,34 @@ final class MainCameraViewModelTests: XCTestCase {
     private final class MockPhotoSaver: PhotoSaving, @unchecked Sendable {
         var shouldFail = false
         var savedDurations: [TimeInterval] = []
+        var savedRecordingIDs: [UInt64?] = []
+        var delayByFileName: [String: UInt64] = [:]
+        var onSaveStarted: (@Sendable (String) -> Void)?
+        var onSaveCompleted: (@Sendable (String) -> Void)?
 
         func saveVideoToPhotos(fileURL: URL, duration: TimeInterval) async throws -> RecordedClipInfo {
+            try await saveVideoToPhotos(fileURL: fileURL, duration: duration, recordingID: nil)
+        }
+
+        func saveVideoToPhotos(fileURL: URL, duration: TimeInterval, recordingID: UInt64?) async throws -> RecordedClipInfo {
+            let name = fileURL.lastPathComponent
+            onSaveStarted?(name)
+            if let delayNs = delayByFileName[name], delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
             savedDurations.append(duration)
+            savedRecordingIDs.append(recordingID)
             if shouldFail {
                 throw NSError(domain: "MockPhotoSaver", code: -1, userInfo: [NSLocalizedDescriptionKey: "Disk full"])
             }
+            onSaveCompleted?(name)
             return RecordedClipInfo(
-                id: "mock-asset-\(savedDurations.count)",
+                id: "mock-asset-\(name)",
                 tempFileURL: nil,
                 thumbnail: nil,
                 duration: duration,
-                recordedAt: Date()
+                recordedAt: Date(),
+                recordingID: recordingID
             )
         }
 
@@ -36,7 +52,7 @@ final class MainCameraViewModelTests: XCTestCase {
         ) {
             Task {
                 do {
-                    let clip = try await saveVideoToPhotos(fileURL: fileURL, duration: duration)
+                    let clip = try await saveVideoToPhotos(fileURL: fileURL, duration: duration, recordingID: nil)
                     completion(.success(clip))
                 } catch {
                     completion(.failure(error))
@@ -178,5 +194,128 @@ final class MainCameraViewModelTests: XCTestCase {
 
         // Latest selection (.rearTelephoto) must remain intact!
         XCTAssertEqual(settings.selectedLens, .rearTelephoto)
+    }
+
+    // 6. Slow take A + fast take B: FIFO serial queue guarantees A finishes first, B commits last, and lastClip points to B
+    func testSlowTakeAAndFastTakeBPreservesTakeBAsLatestClip() async {
+        let vm = MainCameraViewModel(clock: MockClock())
+        let saver = MockPhotoSaver()
+        let urlA = FileManager.default.temporaryDirectory.appendingPathComponent("takeA_slow.mov")
+        let urlB = FileManager.default.temporaryDirectory.appendingPathComponent("takeB_fast.mov")
+        saver.delayByFileName["takeA_slow.mov"] = 140_000_000 // 140ms slow save
+        saver.delayByFileName["takeB_fast.mov"] = 10_000_000  // 10ms fast save
+
+        let completionOrder = OSAllocatedUnfairLock(initialState: [String]())
+        saver.onSaveCompleted = { name in
+            completionOrder.withLock { $0.append(name) }
+        }
+
+        let taskA = vm.saveRecordedClipToPhotos(
+            photoSaver: saver,
+            recordingID: 1,
+            fileURL: urlA,
+            duration: 42.0,
+            wasInterrupted: false
+        )
+        let taskB = vm.saveRecordedClipToPhotos(
+            photoSaver: saver,
+            recordingID: 2,
+            fileURL: urlB,
+            duration: 5.0,
+            wasInterrupted: false
+        )
+
+        await taskA.value
+        await taskB.value
+
+        XCTAssertEqual(completionOrder.withLock { $0 }, ["takeA_slow.mov", "takeB_fast.mov"])
+        XCTAssertEqual(vm.latestConfirmedClip?.id, "mock-asset-takeB_fast.mov")
+        XCTAssertEqual(vm.latestConfirmedClip?.recordingID, 2)
+        XCTAssertEqual(saver.savedRecordingIDs, [1, 2])
+    }
+
+    // 7. User starts & stops take B while take A save is still in flight; both commit cleanly and B wins lastClip
+    func testTakeBStartedWhileTakeASaveInFlightPreservesTakeBAsLatest() async {
+        let clock = MockClock()
+        let vm = MainCameraViewModel(clock: clock)
+        let saver = MockPhotoSaver()
+        let urlA = FileManager.default.temporaryDirectory.appendingPathComponent("takeA_inflight.mov")
+        let urlB = FileManager.default.temporaryDirectory.appendingPathComponent("takeB_next.mov")
+        saver.delayByFileName["takeA_inflight.mov"] = 120_000_000
+        saver.delayByFileName["takeB_next.mov"] = 15_000_000
+
+        let taskA = vm.saveRecordedClipToPhotos(
+            photoSaver: saver,
+            recordingID: 10,
+            fileURL: urlA,
+            duration: 30.0,
+            wasInterrupted: false
+        )
+
+        // While A is still saving, user starts take B immediately
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        var startedTakeB = false
+        let settings = CameraSettings(defaults: testDefaults)
+        let prompterRuntime = PrompterRuntimeState()
+        let voiceFollow = VoiceFollowEngine()
+        var isStarting = false
+        let context = MainCameraViewModel.RecordActionContext(
+            isStartingRecording: { isStarting },
+            setStartingRecording: { isStarting = $0 },
+            isRecording: { false },
+            isSessionRunning: { true },
+            startSession: {},
+            stopRecording: {},
+            checkAudioReady: { completion in completion(.ready) },
+            dismissExternalMicNoSignalAlert: {},
+            startRecording: { startedTakeB = true },
+            triggerWarningHaptic: {}
+        )
+        vm.handleRecordButtonTap(context: context, settings: settings, prompterRuntime: prompterRuntime, voiceFollowEngine: voiceFollow)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(startedTakeB, "User must be able to start take B while take A is still saving")
+
+        let taskB = vm.saveRecordedClipToPhotos(
+            photoSaver: saver,
+            recordingID: 11,
+            fileURL: urlB,
+            duration: 6.0,
+            wasInterrupted: false
+        )
+
+        await taskA.value
+        await taskB.value
+
+        XCTAssertEqual(vm.latestConfirmedClip?.id, "mock-asset-takeB_next.mov")
+        XCTAssertEqual(vm.latestConfirmedClip?.recordingID, 11)
+    }
+
+    // 8. PhotoLibraryManager direct recordingID guard: out-of-order late arrival of take A cannot clobber take B
+    func testPhotoLibraryManagerIgnoresOutOfOrderOlderRecordingID() {
+        let photoManager = PhotoLibraryManager()
+        let clipB = RecordedClipInfo(
+            id: "asset-B",
+            tempFileURL: nil,
+            thumbnail: nil,
+            duration: 4.5,
+            recordedAt: Date(),
+            recordingID: 2
+        )
+        let clipA = RecordedClipInfo(
+            id: "asset-A",
+            tempFileURL: nil,
+            thumbnail: nil,
+            duration: 38.0,
+            recordedAt: Date(),
+            recordingID: 1
+        )
+
+        photoManager.commitSavedClipIfLatest(clipB)
+        XCTAssertEqual(photoManager.lastClip?.id, "asset-B")
+
+        // Late completion of older take A must NOT overwrite lastClip
+        photoManager.commitSavedClipIfLatest(clipA)
+        XCTAssertEqual(photoManager.lastClip?.id, "asset-B")
+        XCTAssertEqual(photoManager.lastClip?.recordingID, 2)
     }
 }

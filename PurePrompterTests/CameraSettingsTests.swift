@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 @testable import PurePrompter
 
 final class CameraSettingsTests: XCTestCase {
@@ -87,5 +88,81 @@ final class CameraSettingsTests: XCTestCase {
         XCTAssertEqual(updated.selectedLens, .rearTelephoto)
         XCTAssertEqual(updated.frameRate, .fps25)
         XCTAssertEqual(updated.wbKelvin, 5600, accuracy: 0.001)
+    }
+
+    func testResolvedStabilizationModeMatchesPreviewAndRecordingPolicyMatrix() {
+        // Front camera: off vs standard
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: true,
+                frontVideoStabilization: false,
+                rearStabilization: .cinematicExtended,
+                supportsCinematicExtended: true,
+                supportsCinematic: true
+            ),
+            .off
+        )
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: true,
+                frontVideoStabilization: true,
+                rearStabilization: .off,
+                supportsCinematicExtended: true,
+                supportsCinematic: true
+            ),
+            .standard
+        )
+
+        // Rear camera: off / standard / cinematicExtended (with graceful hardware fallback)
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: false,
+                frontVideoStabilization: true,
+                rearStabilization: .off,
+                supportsCinematicExtended: true,
+                supportsCinematic: true
+            ),
+            .off
+        )
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: false,
+                frontVideoStabilization: false,
+                rearStabilization: .standard,
+                supportsCinematicExtended: true,
+                supportsCinematic: true
+            ),
+            .standard
+        )
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: false,
+                frontVideoStabilization: false,
+                rearStabilization: .cinematicExtended,
+                supportsCinematicExtended: true,
+                supportsCinematic: true
+            ),
+            .cinematicExtended
+        )
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: false,
+                frontVideoStabilization: false,
+                rearStabilization: .cinematicExtended,
+                supportsCinematicExtended: false,
+                supportsCinematic: true
+            ),
+            .cinematic
+        )
+        XCTAssertEqual(
+            CaptureSessionConfigurator.resolvedStabilizationMode(
+                isFrontCamera: false,
+                frontVideoStabilization: false,
+                rearStabilization: .cinematicExtended,
+                supportsCinematicExtended: false,
+                supportsCinematic: false
+            ),
+            .standard
+        )
     }
 }

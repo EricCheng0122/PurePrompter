@@ -6,6 +6,14 @@ struct PendingFailedSave: Equatable {
     let url: URL
     let duration: TimeInterval
     let errorMessage: String
+    let recordingID: UInt64?
+
+    init(url: URL, duration: TimeInterval, errorMessage: String, recordingID: UInt64? = nil) {
+        self.url = url
+        self.duration = duration
+        self.errorMessage = errorMessage
+        self.recordingID = recordingID
+    }
 }
 
 /// ViewModel orchestrating transient UI workflows for `MainCameraView`:
@@ -53,6 +61,12 @@ final class MainCameraViewModel: ObservableObject {
     private var lastRecordTapTime: Date = .distantPast
     private var hasTriggeredSequentialPhotosAuth: Bool = false
     private var lensSwitchGeneration: Int = 0
+    /// Strictly FIFO serial save queue so rapid consecutive takes commit to Photos in stop order.
+    private var activeSaveTailTask: Task<Void, Never>?
+    private var localSaveSequenceID: UInt64 = 0
+    private var latestConfirmedRecordingID: UInt64 = 0
+    /// Most recently confirmed clip tracked by the ViewModel (mirrors `PhotoLibraryManager.lastClip` ordering invariant).
+    @Published private(set) var latestConfirmedClip: RecordedClipInfo? = nil
 
     private enum Constants {
         static let startupDelayNanoseconds: UInt64 = 300_000_000
@@ -114,8 +128,9 @@ final class MainCameraViewModel: ObservableObject {
             }
         }
 
-        photoManager.onSaveMetricsRecorded = { [weak cameraManager] durationSeconds, errorCategory in
+        photoManager.onSaveMetricsRecorded = { [weak cameraManager] recordingID, durationSeconds, errorCategory in
             cameraManager?.diagnosticsService.recordPhotoSaveResult(
+                recordingID: recordingID,
                 durationSeconds: durationSeconds,
                 errorCategory: errorCategory
             )
@@ -137,7 +152,7 @@ final class MainCameraViewModel: ObservableObject {
             }
         }
 
-        cameraManager.onRecordingFinished = { [weak self, weak cameraManager, weak photoManager] fileURL, duration, wasInterrupted in
+        cameraManager.onRecordingFinished = { [weak self, weak cameraManager, weak photoManager] recordingID, fileURL, duration, wasInterrupted in
             Task { @MainActor [weak self, weak cameraManager, weak photoManager] in
                 guard let photoManager else {
                     cameraManager?.notifyBackgroundSaveCompleted()
@@ -146,6 +161,7 @@ final class MainCameraViewModel: ObservableObject {
                 self?.saveRecordedClipToPhotos(
                     cameraManager: cameraManager,
                     photoManager: photoManager,
+                    recordingID: recordingID,
                     fileURL: fileURL,
                     duration: duration,
                     wasInterrupted: wasInterrupted
@@ -435,11 +451,12 @@ final class MainCameraViewModel: ObservableObject {
         )
     }
 
-    // MARK: - Photos Save / Retry / Delete
+    // MARK: - Photos Save / Retry / Delete (FIFO Serial + RecordingID Guard)
     @discardableResult
     func saveRecordedClipToPhotos(
         cameraManager: CameraManager?,
         photoManager: any PhotoSaving,
+        recordingID: UInt64? = nil,
         fileURL: URL,
         duration: TimeInterval,
         wasInterrupted: Bool
@@ -447,6 +464,7 @@ final class MainCameraViewModel: ObservableObject {
         let resolutionLabel = cameraManager?.activeResolutionLabel ?? "4K SDR"
         return saveRecordedClipToPhotos(
             photoSaver: photoManager,
+            recordingID: recordingID,
             fileURL: fileURL,
             duration: duration,
             wasInterrupted: wasInterrupted,
@@ -460,24 +478,49 @@ final class MainCameraViewModel: ObservableObject {
     @discardableResult
     func saveRecordedClipToPhotos(
         photoSaver: any PhotoSaving,
+        recordingID: UInt64? = nil,
         fileURL: URL,
         duration: TimeInterval,
         wasInterrupted: Bool,
         resolutionLabel: String = "4K SDR",
         onBackgroundSaveCompleted: (@Sendable () -> Void)? = nil
     ) -> Task<Void, Never> {
-        Task { [weak self, weak photoSaver] in
+        let resolvedRecordingID: UInt64
+        if let recordingID {
+            resolvedRecordingID = recordingID
+            if recordingID > localSaveSequenceID {
+                localSaveSequenceID = recordingID
+            }
+        } else {
+            localSaveSequenceID += 1
+            resolvedRecordingID = localSaveSequenceID
+        }
+
+        let previousTask = activeSaveTailTask
+        let jobTask = Task { [weak self, weak photoSaver] in
+            // FIFO serialization: wait for earlier stop-order save to finish before committing this take.
+            if let previousTask {
+                await previousTask.value
+            }
             defer {
                 onBackgroundSaveCompleted?()
             }
             guard let photoSaver else { return }
             do {
-                _ = try await photoSaver.saveVideoToPhotos(fileURL: fileURL, duration: duration)
+                let savedClip = try await photoSaver.saveVideoToPhotos(
+                    fileURL: fileURL,
+                    duration: duration,
+                    recordingID: resolvedRecordingID
+                )
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isRetryingSave = false
                     if self.pendingFailedSave?.url == fileURL {
                         self.pendingFailedSave = nil
+                    }
+                    if resolvedRecordingID >= self.latestConfirmedRecordingID {
+                        self.latestConfirmedRecordingID = resolvedRecordingID
+                        self.latestConfirmedClip = savedClip
                     }
                     let prefix = wasInterrupted ? "✓ 因中断已自动保存至相册" : "✓ 已自动存进系统相册"
                     self.showToast("\(prefix)（\(resolutionLabel)）", isError: false)
@@ -489,12 +532,15 @@ final class MainCameraViewModel: ObservableObject {
                     self.pendingFailedSave = PendingFailedSave(
                         url: fileURL,
                         duration: duration,
-                        errorMessage: error.localizedDescription
+                        errorMessage: error.localizedDescription,
+                        recordingID: resolvedRecordingID
                     )
                     self.showToast(error.localizedDescription, isError: true)
                 }
             }
         }
+        activeSaveTailTask = jobTask
+        return jobTask
     }
 
     @discardableResult
@@ -518,6 +564,7 @@ final class MainCameraViewModel: ObservableObject {
         isRetryingSave = true
         return saveRecordedClipToPhotos(
             photoSaver: photoSaver,
+            recordingID: failed.recordingID,
             fileURL: failed.url,
             duration: failed.duration,
             wasInterrupted: false,
@@ -550,8 +597,21 @@ final class MainCameraViewModel: ObservableObject {
     /// Respects user habit: deleting a bad take NEVER auto-resets teleprompter to top.
     func performDeleteLastClip(photoManager: PhotoLibraryManager) async -> Bool {
         let result = await photoManager.deleteLastClip()
+        return handleDeleteClipResult(result, deletedClipID: latestConfirmedClip?.id)
+    }
+
+    /// Deletes a specific confirmed clip (e.g. the exact clip currently open in `LastClipPlayerView`).
+    func performDeleteClip(_ clip: RecordedClipInfo, photoManager: PhotoLibraryManager) async -> Bool {
+        let result = await photoManager.deleteClip(clip)
+        return handleDeleteClipResult(result, deletedClipID: clip.id)
+    }
+
+    private func handleDeleteClipResult(_ result: DeleteClipResult, deletedClipID: String?) -> Bool {
         switch result {
         case .deleted:
+            if let deletedClipID, latestConfirmedClip?.id == deletedClipID {
+                latestConfirmedClip = nil
+            }
             showToast("🗑 已从相册删除废片，随时重拍", isError: false)
             return true
         case .cancelledOrFailed:

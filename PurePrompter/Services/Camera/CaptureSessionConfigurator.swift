@@ -17,8 +17,9 @@ final class CaptureSessionConfigurator {
     private var portraitCaptureBaselineAngle: CGFloat?
     private var liveHorizonCaptureAngle: CGFloat = 0
 
-    /// Provided by `CameraManager` so rotation KVO callbacks can query current portrait lock & recording state.
+    /// Provided by `CameraManager` so rotation/preview callbacks can query current portrait lock & stabilization settings.
     var isLockPortraitEnabled: (() -> Bool)?
+    var currentSettingsSnapshot: (() -> CameraSettingsSnapshot)?
     var onApplyCaptureRotationRequested: (() -> Void)?
 
     init(sessionQueue: DispatchQueue) {
@@ -178,6 +179,9 @@ final class CaptureSessionConfigurator {
         let initialPortraitBaseline = coordinator.videoRotationAngleForHorizonLevelPreview
         let initialHorizonCapture = coordinator.videoRotationAngleForHorizonLevelCapture
         applyPreviewAngle(initialPortraitBaseline)
+        if let snapshot = currentSettingsSnapshot?() {
+            applyPreviewStabilizationOnMain(device: device, snapshot: snapshot)
+        }
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -363,6 +367,67 @@ final class CaptureSessionConfigurator {
         return (actualFPS, "\(fallbackResTag) \(actualFPS)P SDR")
     }
 
+    /// Pure stabilization mode resolver shared by BOTH `videoDataOutput` and `previewLayer` connections
+    /// so preview FOV/cropping matches recorded output across front/rear lenses and stabilization presets.
+    static func resolvedStabilizationMode(
+        isFrontCamera: Bool,
+        frontVideoStabilization: Bool,
+        rearStabilization: RearStabilizationMode,
+        supportsCinematicExtended: Bool,
+        supportsCinematic: Bool
+    ) -> AVCaptureVideoStabilizationMode {
+        if isFrontCamera {
+            return frontVideoStabilization ? .standard : .off
+        }
+        switch rearStabilization {
+        case .off:
+            return .off
+        case .standard:
+            return .standard
+        case .cinematicExtended:
+            if supportsCinematicExtended {
+                return .cinematicExtended
+            } else if supportsCinematic {
+                return .cinematic
+            } else {
+                return .standard
+            }
+        }
+    }
+
+    static func resolvedStabilizationMode(
+        for device: AVCaptureDevice,
+        snapshot: CameraSettingsSnapshot
+    ) -> AVCaptureVideoStabilizationMode {
+        resolvedStabilizationMode(
+            isFrontCamera: device.position == .front,
+            frontVideoStabilization: snapshot.frontVideoStabilization,
+            rearStabilization: snapshot.rearStabilization,
+            supportsCinematicExtended: device.activeFormat.isVideoStabilizationModeSupported(.cinematicExtended),
+            supportsCinematic: device.activeFormat.isVideoStabilizationModeSupported(.cinematic)
+        )
+    }
+
+    /// Applies the exact same stabilization policy to `previewLayer.connection` on the main thread when supported.
+    func applyPreviewStabilizationOnMain(
+        device: AVCaptureDevice,
+        snapshot: CameraSettingsSnapshot
+    ) {
+        let desiredStab = Self.resolvedStabilizationMode(for: device, snapshot: snapshot)
+        let apply = { [weak self] in
+            guard let connection = self?.previewLayer?.connection,
+                  connection.isVideoStabilizationSupported else { return }
+            if connection.preferredVideoStabilizationMode != desiredStab {
+                connection.preferredVideoStabilizationMode = desiredStab
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     func configureVideoDataConnection(
         videoDataOutput: AVCaptureVideoDataOutput,
         device: AVCaptureDevice,
@@ -388,29 +453,14 @@ final class CaptureSessionConfigurator {
             }
         }
 
+        let desiredStab = Self.resolvedStabilizationMode(for: device, snapshot: snapshot)
         if videoConnection.isVideoStabilizationSupported {
-            let desiredStab: AVCaptureVideoStabilizationMode
-            if isFrontCamera {
-                desiredStab = snapshot.frontVideoStabilization ? .standard : .off
-            } else {
-                switch snapshot.rearStabilization {
-                case .off:
-                    desiredStab = .off
-                case .standard:
-                    desiredStab = .standard
-                case .cinematicExtended:
-                    if device.activeFormat.isVideoStabilizationModeSupported(.cinematicExtended) {
-                        desiredStab = .cinematicExtended
-                    } else if device.activeFormat.isVideoStabilizationModeSupported(.cinematic) {
-                        desiredStab = .cinematic
-                    } else {
-                        desiredStab = .standard
-                    }
-                }
-            }
             if videoConnection.preferredVideoStabilizationMode != desiredStab {
                 videoConnection.preferredVideoStabilizationMode = desiredStab
             }
         }
+
+        // Keep preview connection stabilization/crop aligned with recording connection
+        applyPreviewStabilizationOnMain(device: device, snapshot: snapshot)
     }
 }

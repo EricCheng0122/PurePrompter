@@ -14,6 +14,7 @@ struct MetricKitDiagnosticSnapshot: Codable, Equatable {
 /// Privacy-safe technical summary of the most recent recording & save lifecycle (PP-009).
 /// Contains STRICTLY technical telemetry — never script text, speech transcripts, audio, or photos.
 struct LastRecordingDiagnosticSummary: Codable, Equatable {
+    var recordingID: UInt64?
     var recordedAtISO8601: String
     var lens: String
     var resolutionLabel: String
@@ -49,6 +50,7 @@ final class RecordingDiagnosticsService: NSObject, MXMetricManagerSubscriber {
     private let clock: Clock
 
     private var currentSummary: LastRecordingDiagnosticSummary?
+    private var nextInternalTraceID: UInt64 = 0
     private var recentAudioRouteEvents: [String] = []
     private var latestMetricKit: MetricKitDiagnosticSnapshot?
     private var activeWriterSignpost: OSSignpostIntervalState?
@@ -117,28 +119,49 @@ final class RecordingDiagnosticsService: NSObject, MXMetricManagerSubscriber {
         lock.unlock()
     }
 
-    func recordLowStorageTriggered() {
+    func recordLowStorageTriggered(forRecordingID recordingID: UInt64? = nil) {
         lock.lock()
-        currentSummary?.lowStorageTriggered = true
-        lock.unlock()
+        defer { lock.unlock() }
+        guard var summary = currentSummary, summary.stopReason == "in_progress" else {
+            return
+        }
+        if let recordingID, summary.recordingID != recordingID {
+            return
+        }
+        summary.lowStorageTriggered = true
+        currentSummary = summary
     }
 
+    @discardableResult
     func beginRecordingTrace(
+        recordingID: UInt64? = nil,
         lens: String,
         resolutionLabel: String,
         requestedFPS: Int,
         actualFPS: Int,
         targetBitrateBps: Int,
-        thermalState: ProcessInfo.ThermalState
-    ) {
+        thermalState: ProcessInfo.ThermalState,
+        lowStorageTriggered: Bool = false
+    ) -> UInt64 {
         let signpostID = signposter.makeSignpostID()
         let interval = signposter.beginInterval("AssetWriterRecording", id: signpostID)
         let nowISO = Self.isoFormatter.string(from: clock.now())
         let thermalStr = Self.thermalLabel(thermalState)
 
         lock.lock()
+        let resolvedID: UInt64
+        if let recordingID {
+            resolvedID = recordingID
+            if recordingID > nextInternalTraceID {
+                nextInternalTraceID = recordingID
+            }
+        } else {
+            nextInternalTraceID += 1
+            resolvedID = nextInternalTraceID
+        }
         activeWriterSignpost = interval
         currentSummary = LastRecordingDiagnosticSummary(
+            recordingID: resolvedID,
             recordedAtISO8601: nowISO,
             lens: lens,
             resolutionLabel: resolutionLabel,
@@ -160,13 +183,15 @@ final class RecordingDiagnosticsService: NSObject, MXMetricManagerSubscriber {
             photoSaveDurationMs: nil,
             photoSaveErrorCategory: nil,
             peakThermalState: thermalStr,
-            lowStorageTriggered: false,
+            lowStorageTriggered: lowStorageTriggered,
             latestMetricKitSummary: latestMetricKit
         )
         lock.unlock()
+        return resolvedID
     }
 
     func finishRecordingTrace(
+        recordingID: UInt64? = nil,
         result: WriterFinishResult,
         stopReason: String,
         thermalState: ProcessInfo.ThermalState
@@ -174,13 +199,29 @@ final class RecordingDiagnosticsService: NSObject, MXMetricManagerSubscriber {
         let thermalStr = Self.thermalLabel(thermalState)
 
         lock.lock()
+        if let recordingID,
+           let activeID = currentSummary?.recordingID,
+           activeID != recordingID {
+            lock.unlock()
+            logger.info("Ignoring stale finishRecordingTrace for recordingID=\(recordingID) (active=\(activeID))")
+            return
+        }
+
         if let interval = activeWriterSignpost {
             signposter.endInterval("AssetWriterRecording", interval)
             activeWriterSignpost = nil
         }
 
         if currentSummary == nil {
+            let fallbackID: UInt64
+            if let recordingID {
+                fallbackID = recordingID
+            } else {
+                nextInternalTraceID += 1
+                fallbackID = nextInternalTraceID
+            }
             currentSummary = LastRecordingDiagnosticSummary(
+                recordingID: fallbackID,
                 recordedAtISO8601: Self.isoFormatter.string(from: clock.now()),
                 lens: "unknown",
                 resolutionLabel: "unknown",
@@ -233,9 +274,20 @@ final class RecordingDiagnosticsService: NSObject, MXMetricManagerSubscriber {
         }
     }
 
-    func recordPhotoSaveResult(durationSeconds: TimeInterval, errorCategory: String?) {
+    func recordPhotoSaveResult(
+        recordingID: UInt64? = nil,
+        durationSeconds: TimeInterval,
+        errorCategory: String?
+    ) {
         let durationMs = max(0, Int((durationSeconds * 1000.0).rounded()))
         lock.lock()
+        if let recordingID,
+           let activeID = currentSummary?.recordingID,
+           activeID != recordingID {
+            lock.unlock()
+            logger.info("Ignoring stale PhotoLibrary save metrics for recordingID=\(recordingID) (active=\(activeID))")
+            return
+        }
         currentSummary?.photoSaveDurationMs = durationMs
         currentSummary?.photoSaveErrorCategory = errorCategory ?? "none"
         lock.unlock()
@@ -279,6 +331,7 @@ final class RecordingDiagnosticsService: NSObject, MXMetricManagerSubscriber {
     func exportSummaryJSONFileURL() throws -> URL {
         lock.lock()
         let summary = currentSummary ?? LastRecordingDiagnosticSummary(
+            recordingID: nil,
             recordedAtISO8601: Self.isoFormatter.string(from: clock.now()),
             lens: "none",
             resolutionLabel: "none",

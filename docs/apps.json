@@ -21,7 +21,7 @@
           "version": "2.1.2",
           "buildVersion": "46",
           "date": "2026-12-28T16:41:21+08:00",
-          "localizedDescription": "feat(camera): WYSIWYG 9:16 preview, thumb-zone prompter toggle, green level HUD (v2.1.2)",
+          "localizedDescription": "v2.1.2 实拍手感优化：1. 修复拍摄预览比成片更紧的问题（预览改用 9:16 真实画幅，所见即所得，九宫格与抖音/小红书安全区同步对齐真实成片范围）；2. 放大并移动「隐藏提词 / 显示提词」按钮至右下角拇指热区，拍摄中自动隐藏；3. 电子水平仪回正指示条由黄色改为高对比度绿色。",
           "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.1.2/PurePrompter.ipa",
           "size": 1284737,
           "minOSVersion": "17.0"
@@ -30,7 +30,7 @@
           "version": "2.1.1",
           "buildVersion": "44",
           "date": "2026-12-23T12:59:51+08:00",
-          "localizedDescription": "ci: use macos-15-intel runner while macos-15 arm64 pool is congested",
+          "localizedDescription": "v2.1.1 稳定性与体验加固：1. 修复首次安装零点击串行权限启动死锁，后台返回自动恢复；2. 成片时长改为媒体 PTS 真实计算；3. 语音跟读新增大小写单位（500G/250ML/mAh）、万级大数与全角归一化，并收紧角色名白名单防误删口播标签；4. 脚本导入迁至后台异步并修复无 BOM 中文编码乱码；5. 偏好页新增本地技术诊断摘要导出（零网络上传）。",
           "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.1.1/PurePrompter.ipa",
           "size": 1281737,
           "minOSVersion": "17.0"
@@ -39,7 +39,7 @@
           "version": "2.1.0",
           "buildVersion": "38",
           "date": "2026-12-21T15:03:38+08:00",
-          "localizedDescription": "chore(release): prepare v2.1.0 production bundle ID, display name 原感相机, and remove startup diagnostics card",
+          "localizedDescription": "v2.1.0 深度重构正式版（应用名：原感相机）：1. 彻底隔离 1Hz 计时、音频电平、遥测与水平仪刷新，消除录制期整页重绘；2. 修复回放幽灵播放、EV 重复下发与多场次导入冲突；3. 移除底部待启动诊断提示卡，保持取景界面纯净。",
           "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.1.0/PurePrompter.ipa",
           "size": 1191514,
           "minOSVersion": "17.0"

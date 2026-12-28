@@ -23,12 +23,19 @@ extension AVCaptureSession: SessionRunning {}
 
 /// Minimal photo-saving boundary for recording-save & retry lifecycle tests.
 protocol PhotoSaving: AnyObject {
+    func saveVideoToPhotos(fileURL: URL, duration: TimeInterval, recordingID: UInt64?) async throws -> RecordedClipInfo
     func saveVideoToPhotos(fileURL: URL, duration: TimeInterval) async throws -> RecordedClipInfo
     func saveVideoToPhotos(
         fileURL: URL,
         duration: TimeInterval,
         completion: @escaping (Result<RecordedClipInfo, Error>) -> Void
     )
+}
+
+extension PhotoSaving {
+    func saveVideoToPhotos(fileURL: URL, duration: TimeInterval, recordingID: UInt64?) async throws -> RecordedClipInfo {
+        try await saveVideoToPhotos(fileURL: fileURL, duration: duration)
+    }
 }
 
 extension PhotoLibraryManager: PhotoSaving {}

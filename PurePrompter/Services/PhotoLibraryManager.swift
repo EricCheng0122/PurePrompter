@@ -19,6 +19,23 @@ struct RecordedClipInfo: Identifiable, Equatable {
     let thumbnail: UIImage?
     let duration: TimeInterval
     let recordedAt: Date
+    let recordingID: UInt64?
+
+    init(
+        id: String,
+        tempFileURL: URL?,
+        thumbnail: UIImage?,
+        duration: TimeInterval,
+        recordedAt: Date,
+        recordingID: UInt64? = nil
+    ) {
+        self.id = id
+        self.tempFileURL = tempFileURL
+        self.thumbnail = thumbnail
+        self.duration = duration
+        self.recordedAt = recordedAt
+        self.recordingID = recordingID
+    }
 }
 
 /// Thread-safe state box for bridging PHImageManager async callbacks + Swift Task cancellation + timeout
@@ -68,9 +85,11 @@ final class PhotoLibraryManager: ObservableObject {
     private let fileManager: FileManager
     private let signposter = OSSignposter(subsystem: "com.pureprompter.camera", category: "PhotoLibrary")
     private var lastLimitedBlockedClipID: String?
+    /// Highest `recordingID` already committed to `lastClip` on MainActor; prevents slower older saves from clobbering newer takes.
+    private var latestAppliedRecordingID: UInt64 = 0
 
-    /// Optional telemetry hook (PP-009): reports `(durationSeconds, errorCategoryOrNil)` after each Photos save.
-    var onSaveMetricsRecorded: ((TimeInterval, String?) -> Void)?
+    /// Optional telemetry hook (PP-009): reports `(recordingID, durationSeconds, errorCategoryOrNil)` after each Photos save.
+    var onSaveMetricsRecorded: ((UInt64?, TimeInterval, String?) -> Void)?
 
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
@@ -128,10 +147,35 @@ final class PhotoLibraryManager: ObservableObject {
         }
     }
 
+    /// Applies a saved clip to `lastClip` on MainActor only when its `recordingID` is not older than the latest applied take.
+    /// Returns any stale temp staging URL that should be deleted off MainActor.
+    @MainActor
+    @discardableResult
+    func commitSavedClipIfLatest(_ info: RecordedClipInfo, incomingFileURL: URL? = nil) -> URL? {
+        if let incomingID = info.recordingID {
+            guard incomingID >= latestAppliedRecordingID else {
+                return nil
+            }
+            latestAppliedRecordingID = incomingID
+        }
+        let previousURL = self.lastClip?.tempFileURL
+        self.lastClip = info
+        self.lastLimitedBlockedClipID = nil
+        return (previousURL != incomingFileURL) ? previousURL : nil
+    }
+
+    func saveVideoToPhotos(fileURL: URL, duration: TimeInterval) async throws -> RecordedClipInfo {
+        try await saveVideoToPhotos(fileURL: fileURL, duration: duration, recordingID: nil)
+    }
+
     /// Saves recorded video directly to iPhone system Photos library (no custom album creation),
     /// then immediately deletes the local staging copy to eliminate 4K double-storage footprint.
     /// Writes to Photos FIRST before decoding a thumbnail so background saves commit as fast as possible.
-    func saveVideoToPhotos(fileURL: URL, duration: TimeInterval) async throws -> RecordedClipInfo {
+    func saveVideoToPhotos(
+        fileURL: URL,
+        duration: TimeInterval,
+        recordingID: UInt64?
+    ) async throws -> RecordedClipInfo {
         let saveStart = CFAbsoluteTimeGetCurrent()
         let signpostID = signposter.makeSignpostID()
         let signpostInterval = signposter.beginInterval("PhotoLibrarySave", id: signpostID)
@@ -139,7 +183,7 @@ final class PhotoLibraryManager: ObservableObject {
 
         let allowed = await requestPermissionIfNeeded()
         guard allowed else {
-            onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), "permissionDenied")
+            onSaveMetricsRecorded?(recordingID, max(0, CFAbsoluteTimeGetCurrent() - saveStart), "permissionDenied")
             throw NSError(
                 domain: "PhotoLibraryManager",
                 code: 1,
@@ -165,12 +209,12 @@ final class PhotoLibraryManager: ObservableObject {
                 createdLocalID = request?.placeholderForCreatedAsset?.localIdentifier
             }
         } catch {
-            onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), "photosPerformChangesError")
+            onSaveMetricsRecorded?(recordingID, max(0, CFAbsoluteTimeGetCurrent() - saveStart), "photosPerformChangesError")
             throw error
         }
 
         guard let localID = createdLocalID else {
-            onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), "missingLocalIdentifier")
+            onSaveMetricsRecorded?(recordingID, max(0, CFAbsoluteTimeGetCurrent() - saveStart), "missingLocalIdentifier")
             throw NSError(
                 domain: "PhotoLibraryManager",
                 code: 2,
@@ -189,20 +233,16 @@ final class PhotoLibraryManager: ObservableObject {
             tempFileURL: nil,
             thumbnail: thumb,
             duration: resolvedDuration,
-            recordedAt: Date()
+            recordedAt: Date(),
+            recordingID: recordingID
         )
 
-        let staleTempURL: URL? = await MainActor.run {
-            let previousURL = self.lastClip?.tempFileURL
-            self.lastClip = info
-            self.lastLimitedBlockedClipID = nil
-            return (previousURL != fileURL) ? previousURL : nil
-        }
+        let staleTempURL = await commitSavedClipIfLatest(info, incomingFileURL: fileURL)
 
         if let staleTempURL {
             try? fileManager.removeItem(at: staleTempURL)
         }
-        onSaveMetricsRecorded?(max(0, CFAbsoluteTimeGetCurrent() - saveStart), nil)
+        onSaveMetricsRecorded?(recordingID, max(0, CFAbsoluteTimeGetCurrent() - saveStart), nil)
         return info
     }
 
@@ -228,11 +268,14 @@ final class PhotoLibraryManager: ObservableObject {
     }
 
     /// Deletes the exact last recorded video directly from iPhone system Photos library.
-    /// Distinguishes genuine deletion from `.limited` Photos access where the asset cannot be fetched or deleted,
-    /// while preventing an infinite stuck state if the user externally deleted the clip in Photos under `.limited` access.
     func deleteLastClip() async -> DeleteClipResult {
         guard let clip = await MainActor.run(body: { self.lastClip }) else { return .cancelledOrFailed }
+        return await deleteClip(clip)
+    }
 
+    /// Deletes a specific confirmed `RecordedClipInfo` from iPhone system Photos library,
+    /// clearing `lastClip` ONLY when `lastClip` still points to that exact clip (prevents deleting or clearing a newer take).
+    func deleteClip(_ clip: RecordedClipInfo) async -> DeleteClipResult {
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
         guard let asset = fetchResult.firstObject else {
             let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -244,7 +287,9 @@ final class PhotoLibraryManager: ObservableObject {
                 // a repeated attempt on the same missing clip clears the stale reference so UI never stays stuck.
                 let alreadyWarned = await MainActor.run { () -> Bool in
                     if self.lastLimitedBlockedClipID == clip.id {
-                        self.lastClip = nil
+                        if self.lastClip?.id == clip.id {
+                            self.lastClip = nil
+                        }
                         self.lastLimitedBlockedClipID = nil
                         return true
                     }
@@ -259,8 +304,12 @@ final class PhotoLibraryManager: ObservableObject {
             }
             if let url = clip.tempFileURL { try? fileManager.removeItem(at: url) }
             await MainActor.run {
-                self.lastClip = nil
-                self.lastLimitedBlockedClipID = nil
+                if self.lastClip?.id == clip.id {
+                    self.lastClip = nil
+                }
+                if self.lastLimitedBlockedClipID == clip.id {
+                    self.lastLimitedBlockedClipID = nil
+                }
             }
             return .deleted
         }
@@ -271,8 +320,12 @@ final class PhotoLibraryManager: ObservableObject {
             }
             if let url = clip.tempFileURL { try? fileManager.removeItem(at: url) }
             await MainActor.run {
-                self.lastClip = nil
-                self.lastLimitedBlockedClipID = nil
+                if self.lastClip?.id == clip.id {
+                    self.lastClip = nil
+                }
+                if self.lastLimitedBlockedClipID == clip.id {
+                    self.lastLimitedBlockedClipID = nil
+                }
             }
             return .deleted
         } catch {

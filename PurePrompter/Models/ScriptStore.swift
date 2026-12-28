@@ -312,12 +312,17 @@ final class ScriptStore: ObservableObject {
     @discardableResult
     func importFromFileURLAsync(
         _ url: URL,
-        replaceMode: ScriptImportReplaceMode = .append
+        replaceMode: ScriptImportReplaceMode = .append,
+        beforeCommit: (@Sendable () async -> Void)? = nil
     ) async throws -> BatchImportResult? {
         let myGen = nextImportGeneration()
         let batch = try await Task.detached(priority: .userInitiated) {
             try ScriptImportCodec.readAndDecodeFileURL(url)
         }.value
+
+        if let beforeCommit {
+            await beforeCommit()
+        }
 
         guard isCurrentImportGeneration(myGen) else { return nil }
         let result = commitImportedBatch(batch, replaceMode: replaceMode)

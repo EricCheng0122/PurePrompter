@@ -55,6 +55,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var cachedIsFrontCamera: Bool = true
     private var cachedSystemPressureLevel: AVCaptureDevice.SystemPressureState.Level = .nominal
     private var activeRecordingURLOnLock: URL?
+    private var recordingSequenceIDOnLock: UInt64 = 0
+    private var activeRecordingIDOnLock: UInt64?
     private var lastStopReasonOnLock: String = "normal"
 
     // Thread-safe audio format, speech handler & forwarding gate (eliminates sessionQueue / main / audioDataQueue races)
@@ -90,6 +92,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isStartingRecording = false
     @Published var isRecording = false
     @Published var permissionError: String?
+    /// Lightweight user-visible error shown ONLY on genuine startup failure or runtime/interruption error (never shown during normal startup).
+    @Published var cameraErrorMessage: String?
     @Published var startupStatusText: String? = "等待激活相机..."
     @Published var videoAuthSummary: String = "未检测"
     @Published var audioAuthSummary: String = "未检测"
@@ -101,8 +105,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// Orphaned / interrupted fragmented clips found in `Application Support/PendingRecordings/`
     @Published var pendingRecoveryClips: [PendingRecoveryClip] = []
 
-    /// Called when recording finishes with a playable file: (fileURL, mediaDuration, wasInterrupted)
-    var onRecordingFinished: ((URL, TimeInterval, Bool) -> Void)?
+    /// Called when recording finishes with a playable file: (recordingID, fileURL, mediaDuration, wasInterrupted)
+    var onRecordingFinished: ((UInt64, URL, TimeInterval, Bool) -> Void)?
     var onRecordingError: ((String) -> Void)?
     var onLowDiskSpaceWarning: ((String) -> Void)?
     var onSessionInterrupted: (() -> Void)?
@@ -195,21 +199,27 @@ final class CameraManager: NSObject, ObservableObject {
                     break
                 case .requestingVideo:
                     self.permissionError = nil
+                    self.cameraErrorMessage = nil
                     self.startupStatusText = "正在向系统请求相机权限..."
                 case .requestingAudio:
                     self.permissionError = nil
+                    self.cameraErrorMessage = nil
                     self.startupStatusText = "正在向系统请求麦克风权限..."
                 case .startingSession:
                     self.permissionError = nil
+                    self.cameraErrorMessage = nil
                     self.startupStatusText = "正在直连 4K 相机硬件..."
                 case .running:
                     self.permissionError = nil
+                    self.cameraErrorMessage = nil
                     self.startupStatusText = nil
                 case .denied:
                     self.startupStatusText = nil
+                    self.cameraErrorMessage = nil
                     self.permissionError = "相机权限已被拒绝，请在「设置 → 原感提词」中开启相机"
                 case .failed(let message):
                     self.startupStatusText = message
+                    self.cameraErrorMessage = message
                 }
             }
         }
@@ -224,6 +234,9 @@ final class CameraManager: NSObject, ObservableObject {
 
         sessionConfigurator.isLockPortraitEnabled = { [weak self] in
             self?.currentSnapshot().lockPortraitOrientation ?? true
+        }
+        sessionConfigurator.currentSettingsSnapshot = { [weak self] in
+            self?.currentSnapshot() ?? CameraSettings().snapshot()
         }
         sessionConfigurator.onApplyCaptureRotationRequested = { [weak self] in
             guard let self else { return }
@@ -470,7 +483,10 @@ final class CameraManager: NSObject, ObservableObject {
                 sessionQueue.async { [weak self] in
                     guard let self, self.lifecycleCoordinator.isRecordingOnSessionQueue else { return }
                     self.logger.error("Critically low disk space during recording (\(freeBytes) bytes); auto-stopping to preserve footage")
-                    self.diagnosticsService.recordLowStorageTriggered()
+                    self.stateLock.lock()
+                    let currentRecID = self.activeRecordingIDOnLock
+                    self.stateLock.unlock()
+                    self.diagnosticsService.recordLowStorageTriggered(forRecordingID: currentRecID)
                     self.setStopReason("lowDiskSpace")
                     self.writerPipeline.finish(wasInterrupted: true)
                     DispatchQueue.main.async { [weak self] in
@@ -638,10 +654,15 @@ final class CameraManager: NSObject, ObservableObject {
                 self.isSessionRunning = running
                 if running {
                     self.startupStatusText = nil
+                    self.cameraErrorMessage = nil
                     self.refreshAudioRouteInfo()
                     self.onCameraAndMicPermissionsReady?()
                 } else {
-                    self.startupStatusText = "直连启动失败（请检查系统相机权限）"
+                    let errMsg = "相机启动失败，请重试或检查系统相机权限"
+                    self.startupStatusText = errMsg
+                    if self.permissionError == nil {
+                        self.cameraErrorMessage = errMsg
+                    }
                 }
             }
 
@@ -737,6 +758,13 @@ final class CameraManager: NSObject, ObservableObject {
 
             let running = self.session.isRunning
             if running {
+                if let device = self.videoDevice {
+                    self.sessionConfigurator.configureVideoDataConnection(
+                        videoDataOutput: self.videoDataOutput,
+                        device: device,
+                        snapshot: latest
+                    )
+                }
                 self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
                 let saved = self.lifecycleCoordinator.consumePrePlaybackOpticalState()
 
@@ -751,6 +779,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.isSessionRunning = running
                 if running {
                     self.startupStatusText = nil
+                    self.cameraErrorMessage = nil
                     self.refreshAudioRouteInfo()
                 }
             }
@@ -1209,8 +1238,10 @@ final class CameraManager: NSObject, ObservableObject {
     @objc private func handleSessionRuntimeError(_ notification: Notification) {
         guard let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError else { return }
         logger.error("AVCaptureSession runtime error: \(error.localizedDescription)")
+        let errMsg = "相机运行异常：\(error.localizedDescription)"
         DispatchQueue.main.async {
-            self.startupStatusText = "相机异常：\(error.localizedDescription)"
+            self.startupStatusText = errMsg
+            self.cameraErrorMessage = errMsg
         }
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -1227,6 +1258,7 @@ final class CameraManager: NSObject, ObservableObject {
                         self.isSessionRunning = running
                         if running {
                             self.startupStatusText = nil
+                            self.cameraErrorMessage = nil
                         }
                     }
                 }
@@ -1245,6 +1277,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         DispatchQueue.main.async {
             self.startupStatusText = "相机被系统暂时中断..."
+            self.cameraErrorMessage = "相机被系统暂时中断，等待恢复..."
             self.onSessionInterrupted?()
         }
     }
@@ -1255,6 +1288,7 @@ final class CameraManager: NSObject, ObservableObject {
             guard self.isConfigured else {
                 DispatchQueue.main.async {
                     self.startupStatusText = nil
+                    self.cameraErrorMessage = nil
                 }
                 return
             }
@@ -1262,6 +1296,7 @@ final class CameraManager: NSObject, ObservableObject {
             if self.lifecycleCoordinator.isInPlaybackModeOnSessionQueue {
                 DispatchQueue.main.async {
                     self.startupStatusText = nil
+                    self.cameraErrorMessage = nil
                 }
                 return
             }
@@ -1282,6 +1317,13 @@ final class CameraManager: NSObject, ObservableObject {
 
             let running = self.session.isRunning
             if running {
+                if let device = self.videoDevice {
+                    self.sessionConfigurator.configureVideoDataConnection(
+                        videoDataOutput: self.videoDataOutput,
+                        device: device,
+                        snapshot: latest
+                    )
+                }
                 self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
                 if !self.lifecycleCoordinator.isRecordingOnSessionQueue && !self.hardwareControl.isUserAEAFLockedOnSessionQueue {
                     self.reapplyOpticalControlsOnSessionQueue(snapshot: latest)
@@ -1292,6 +1334,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.isSessionRunning = running
                 self.startupStatusText = nil
                 if running {
+                    self.cameraErrorMessage = nil
                     self.refreshAudioRouteInfo()
                 }
             }
@@ -1454,6 +1497,11 @@ final class CameraManager: NSObject, ObservableObject {
             let isSamePhysicalDevice = (self.videoDevice?.uniqueID == targetDevice.uniqueID)
             if isSamePhysicalDevice {
                 self.hardwareControl.applyZoomFactor(lens.targetZoomFactor, to: targetDevice)
+                self.sessionConfigurator.configureVideoDataConnection(
+                    videoDataOutput: self.videoDataOutput,
+                    device: targetDevice,
+                    snapshot: snap
+                )
                 self.appliedLensOnSessionQueue = lens
                 self.updateCachedCapabilitiesOnSessionQueue(for: targetDevice)
                 if self.session.isRunning {
@@ -1810,17 +1858,18 @@ final class CameraManager: NSObject, ObservableObject {
 
             let minHardLimitBytes: Int64 = 500 * 1024 * 1024
             let lowWarningThresholdBytes: Int64 = 1024 * 1024 * 1024
+            var lowStorageWarnedBeforeStart = false
             if let freeBytes = self.availableDiskSpaceBytes() {
                 let freeMB = max(0, freeBytes / (1024 * 1024))
                 if freeBytes < minHardLimitBytes {
-                    self.diagnosticsService.recordLowStorageTriggered()
+                    // Pre-record storage block MUST NOT overwrite the previous completed recording's diagnostic summary.
                     DispatchQueue.main.async {
                         self.isStartingRecording = false
                         self.onRecordingError?("手机剩余空间不足 500MB（约 \(freeMB)MB），无法录制视频，请先清理存储")
                     }
                     return
                 } else if freeBytes < lowWarningThresholdBytes {
-                    self.diagnosticsService.recordLowStorageTriggered()
+                    lowStorageWarnedBeforeStart = true
                     DispatchQueue.main.async {
                         self.onLowDiskSpaceWarning?("⚠️ 手机剩余空间不足 1GB（约 \(freeMB)MB），请尽快清理以防录影中断")
                     }
@@ -1836,6 +1885,9 @@ final class CameraManager: NSObject, ObservableObject {
 
             let outputURL = self.pendingRecordingStore.makeNewOutputURL()
             self.stateLock.lock()
+            self.recordingSequenceIDOnLock += 1
+            let recordingID = self.recordingSequenceIDOnLock
+            self.activeRecordingIDOnLock = recordingID
             self.activeRecordingURLOnLock = outputURL
             self.lastStopReasonOnLock = "normal"
             self.stateLock.unlock()
@@ -1872,12 +1924,14 @@ final class CameraManager: NSObject, ObservableObject {
 
             let resLabel = snap.frameRate.is4K ? "4K \(actualFPS)P SDR" : "1080P \(actualFPS)P SDR"
             self.diagnosticsService.beginRecordingTrace(
+                recordingID: recordingID,
                 lens: snap.selectedLens.rawValue,
                 resolutionLabel: resLabel,
                 requestedFPS: snap.frameRate.actualFPS,
                 actualFPS: actualFPS,
                 targetBitrateBps: scaledBitrate,
-                thermalState: ProcessInfo.processInfo.thermalState
+                thermalState: ProcessInfo.processInfo.thermalState,
+                lowStorageTriggered: lowStorageWarnedBeforeStart
             )
 
             self.writerPipeline.arm(WriterArmConfig(
@@ -1932,11 +1986,14 @@ final class CameraManager: NSObject, ObservableObject {
         audioStateLock.unlock()
 
         stateLock.lock()
+        let finishedRecordingID = activeRecordingIDOnLock ?? recordingSequenceIDOnLock
+        activeRecordingIDOnLock = nil
         activeRecordingURLOnLock = nil
         stateLock.unlock()
 
         let stopReason = consumeStopReason(defaultReason: result.wasInterrupted ? "interrupted" : (result.isPlayable ? "normal" : "writerFailed"))
         diagnosticsService.finishRecordingTrace(
+            recordingID: finishedRecordingID,
             result: result,
             stopReason: stopReason,
             thermalState: ProcessInfo.processInfo.thermalState
@@ -1972,7 +2029,7 @@ final class CameraManager: NSObject, ObservableObject {
                 // PP-002: Strictly pass PTS-derived mediaDuration (or 0 so PhotoLibraryManager reads AVAsset duration).
                 // Iron Rule #11: NEVER end backgroundTaskID here; wait for notifyBackgroundSaveCompleted().
                 let mediaDuration = result.mediaDuration ?? 0
-                self.onRecordingFinished?(url, mediaDuration, result.wasInterrupted)
+                self.onRecordingFinished?(finishedRecordingID, url, mediaDuration, result.wasInterrupted)
             } else {
                 if let errorDescription = result.errorDescription {
                     self.onRecordingError?("录制出错：\(errorDescription)")

@@ -146,6 +146,25 @@ struct MainCameraView: View {
                     // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
                     ExternalMicNoSignalBannerView(meter: cameraManager.audioMeter)
 
+                    // Lightweight Camera Failure / Runtime Error Banner (strictly shown ONLY on real failure/runtime error)
+                    if cameraManager.permissionError == nil,
+                       let cameraError = cameraManager.cameraErrorMessage,
+                       !cameraError.isEmpty {
+                        CameraRuntimeErrorBannerView(
+                            message: cameraError,
+                            onRetry: {
+                                cameraManager.cameraErrorMessage = nil
+                                cameraManager.start(with: settings, forcePrompt: true)
+                            },
+                            onDismiss: {
+                                cameraManager.cameraErrorMessage = nil
+                            }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
                     // Startup Crash/Interruption Recovery Banner (standby only)
                     if !isRecordEngaged, let firstRecovery = cameraManager.pendingRecoveryClips.first {
                         PendingRecoveryBannerView(
@@ -529,7 +548,7 @@ struct MainCameraView: View {
                     cameraManager.exitPlaybackMode()
                     levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
                 },
-                onDelete: { await viewModel.performDeleteLastClip(photoManager: photoManager) }
+                onDelete: { await viewModel.performDeleteClip(clip, photoManager: photoManager) }
             )
         }
         .alert("未开启相册权限", isPresented: $viewModel.showPhotosDeniedAlert) {
