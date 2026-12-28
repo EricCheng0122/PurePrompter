@@ -34,7 +34,7 @@ struct CameraLevelHUDView: View {
         static let flatDriftGain: Double = 3.0
     }
 
-    private let cameraYellow = Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0) // #FFD60A
+    private let levelGreen = Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0) // #30D158
     private let idleWhite = Color.white.opacity(0.72)
     private let contrastUnderlay = Color.black.opacity(0.45)
 
@@ -99,8 +99,8 @@ struct CameraLevelHUDView: View {
     // MARK: - Mode 1: Dual-Axis Horizon HUD (Roll + Pitch, Center-Hollow)
     private var horizonHUD: some View {
         let hud = state
-        let rollColor = hud.isRollLevel ? cameraYellow : idleWhite
-        let pitchColor = hud.isPitchLevel ? cameraYellow : idleWhite
+        let rollColor = hud.isRollLevel ? levelGreen : idleWhite
+        let pitchColor = hud.isPitchLevel ? levelGreen : idleWhite
 
         return ZStack {
             Canvas { context, size in
@@ -119,7 +119,7 @@ struct CameraLevelHUDView: View {
                 context.stroke(fixedRefPath, with: .color(contrastUnderlay), style: underlayStyle)
                 context.stroke(
                     fixedRefPath,
-                    with: .color(hud.isRollLevel ? cameraYellow : idleWhite.opacity(0.82)),
+                    with: .color(hud.isRollLevel ? levelGreen : idleWhite.opacity(0.82)),
                     style: strokeStyle
                 )
 
@@ -186,7 +186,7 @@ struct CameraLevelHUDView: View {
     private var flatSurfaceCrosshairHUD: some View {
         let hud = state
         let locked = hud.isFlatLocked
-        let activeColor = locked ? cameraYellow : idleWhite
+        let activeColor = locked ? levelGreen : idleWhite
 
         return Canvas { context, size in
             let cx = size.width / 2.0
@@ -203,7 +203,7 @@ struct CameraLevelHUDView: View {
             context.stroke(fixedCross, with: .color(contrastUnderlay), style: underlayStyle)
             context.stroke(
                 fixedCross,
-                with: .color(locked ? cameraYellow : idleWhite.opacity(0.75)),
+                with: .color(locked ? levelGreen : idleWhite.opacity(0.75)),
                 style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
             )
 

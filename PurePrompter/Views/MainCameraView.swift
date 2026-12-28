@@ -33,10 +33,10 @@ struct MainCameraView: View {
             && (!showSettingsPanel || settingsPanelTab == .prompter)
     }
 
-    /// Shows a tiny corner restore pill when the user hid the prompter to check framing.
-    private var showRestorePrompterPill: Bool {
+    /// Shows a prominent thumb-zone toggle pill to hide/restore the prompter in standby only (never shown while recording).
+    private var showPrompterVisibilityTogglePill: Bool {
         settings.selectedLens.isFront
-            && isPrompterHiddenForFraming
+            && !isRecordEngaged
             && (!showSettingsPanel || settingsPanelTab == .prompter)
     }
 
@@ -172,7 +172,7 @@ struct MainCameraView: View {
 
                     // Middle Preview & Teleprompter Area
                     // Keeps TeleprompterOverlayView mounted across lens switches & framing-hide so scroll position is never lost.
-                    ZStack(alignment: .topLeading) {
+                    ZStack(alignment: .bottomTrailing) {
                         TeleprompterOverlayView(
                             script: scriptStore.activeScript,
                             scriptOrderBadge: currentScriptOrderBadge,
@@ -203,47 +203,58 @@ struct MainCameraView: View {
                                 }
                                 voiceFollowEngine.setEnabled(nextEnabled, script: scriptStore.activeScript)
                             },
-                            onHidePrompter: {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    isPrompterHiddenForFraming = true
-                                    prompterRuntime.pauseAll()
-                                }
-                            },
                             onTotalHeightChange: { height in
                                 if abs(prompterTotalHeight - height) > 1.0 {
                                     prompterTotalHeight = height
                                 }
                             }
                         )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .padding(.top, 6)
                         .opacity(isPrompterVisible ? 1 : 0)
                         .allowsHitTesting(isPrompterVisible)
                         .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
 
-                        // Tiny corner restore pill when prompter is hidden for framing check (never blocks actor face!)
-                        if showRestorePrompterPill {
+                        // Prominent thumb-zone toggle button (standby only, hidden during recording)
+                        if showPrompterVisibilityTogglePill {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) {
-                                    isPrompterHiddenForFraming = false
+                                    isPrompterHiddenForFraming.toggle()
+                                    if isPrompterHiddenForFraming {
+                                        prompterRuntime.pauseAll()
+                                    }
                                 }
                             } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "eye.fill")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(.yellow)
-                                    Text("显示提词")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundColor(.white)
+                                HStack(spacing: 6) {
+                                    Image(systemName: isPrompterHiddenForFraming ? "eye.fill" : "eye.slash.fill")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(isPrompterHiddenForFraming ? .black : .yellow)
+                                    Text(isPrompterHiddenForFraming ? "显示提词" : "隐藏提词")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(isPrompterHiddenForFraming ? .black : .white)
                                 }
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
-                                .background(Color.black.opacity(isRecordEngaged ? 0.45 : 0.62))
+                                .padding(.horizontal, 16)
+                                .frame(height: 40)
+                                .background(
+                                    isPrompterHiddenForFraming
+                                        ? Color.yellow
+                                        : Color.black.opacity(0.74)
+                                )
                                 .clipShape(Capsule())
-                                .overlay(Capsule().stroke(Color.yellow.opacity(0.55), lineWidth: 1))
+                                .overlay(
+                                    Capsule().stroke(
+                                        isPrompterHiddenForFraming
+                                            ? Color.white.opacity(0.35)
+                                            : Color.yellow.opacity(0.8),
+                                        lineWidth: 1.5
+                                    )
+                                )
+                                .shadow(color: Color.black.opacity(0.45), radius: 6, x: 0, y: 2)
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .padding(.top, 8)
-                            .padding(.leading, 12)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 10)
                             .transition(.opacity)
                         }
                     }

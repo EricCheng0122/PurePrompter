@@ -716,7 +716,6 @@ struct TeleprompterOverlayView: View {
     let onPreviousScript: () -> Void
     let onNextScript: () -> Void
     let onToggleVoiceFollow: () -> Void
-    let onHidePrompter: () -> Void
     let onTotalHeightChange: ((CGFloat) -> Void)?
 
     @State private var dragStartHeight: Double? = nil
@@ -739,7 +738,6 @@ struct TeleprompterOverlayView: View {
         onPreviousScript: @escaping () -> Void,
         onNextScript: @escaping () -> Void,
         onToggleVoiceFollow: @escaping () -> Void,
-        onHidePrompter: @escaping () -> Void,
         onTotalHeightChange: ((CGFloat) -> Void)? = nil
     ) {
         self.script = script
@@ -754,7 +752,6 @@ struct TeleprompterOverlayView: View {
         self.onPreviousScript = onPreviousScript
         self.onNextScript = onNextScript
         self.onToggleVoiceFollow = onToggleVoiceFollow
-        self.onHidePrompter = onHidePrompter
         self.onTotalHeightChange = onTotalHeightChange
     }
 
@@ -933,81 +930,15 @@ struct TeleprompterOverlayView: View {
 
     private var standbyControlsSection: some View {
         VStack(spacing: 7) {
-            // Move / Resize / Hide Handle Strip (left: drag to move entire prompter+controls; center: drag to resize height; right: 1-tap hide for framing)
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    // Drag handle to move the entire prompter & prompt controls vertically
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "arrow.up.and.down")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text(liveDragOffsetY != nil ? "拖动中" : "移动")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundColor(liveDragOffsetY != nil ? .black : .white.opacity(0.92))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(liveDragOffsetY != nil ? Color.yellow : Color.black.opacity(0.58))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(
-                            liveDragOffsetY != nil ? Color.yellow : Color.white.opacity(0.2),
-                            lineWidth: 1
-                        )
-                    )
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                            .onChanged { value in
-                                if dragStartOffsetY == nil {
-                                    dragStartOffsetY = Double(activeOffsetY)
-                                }
-                                let base = dragStartOffsetY ?? Double(activeOffsetY)
-                                let upper = Double(max(0, maxVerticalOffset))
-                                liveDragOffsetY = min(max(base + Double(value.translation.height), 0), upper)
-                            }
-                            .onEnded { value in
-                                let base = dragStartOffsetY ?? Double(activeOffsetY)
-                                let upper = Double(max(0, maxVerticalOffset))
-                                let finalY = min(max(base + Double(value.translation.height), 0), upper)
-                                settings.prompterOffsetY = finalY
-                                dragStartOffsetY = nil
-                                liveDragOffsetY = nil
-                            }
-                    )
-
-                    if activeOffsetY > 2.0 {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                settings.prompterOffsetY = 0
-                                liveDragOffsetY = nil
-                            }
-                        } label: {
-                            HStack(spacing: 2.5) {
-                                Image(systemName: "arrow.uturn.up")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("归位")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundColor(.yellow)
-                            .padding(.horizontal, 8)
-                            .frame(height: 26)
-                            .background(Color.black.opacity(0.58))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.yellow.opacity(0.5), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
+            // Move / Resize Handle Strip (left: drag to move entire prompter+controls; center: drag to resize height)
+            ZStack {
                 // Center resize strip (drag vertically to adjust prompter box height)
                 VStack(spacing: 0) {
                     Capsule()
                         .fill(Color.white.opacity(liveDragHeight != nil ? 0.95 : 0.6))
-                        .frame(width: 48, height: 5)
+                        .frame(width: 52, height: 5)
                 }
-                .frame(width: 72, height: 28)
+                .frame(width: 84, height: 28)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .global)
@@ -1028,24 +959,73 @@ struct TeleprompterOverlayView: View {
                         }
                 )
 
-                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        // Drag handle to move the entire prompter & prompt controls vertically
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "arrow.up.and.down")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(liveDragOffsetY != nil ? "拖动中" : "移动")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(liveDragOffsetY != nil ? .black : .white.opacity(0.92))
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(liveDragOffsetY != nil ? Color.yellow : Color.black.opacity(0.58))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(
+                                liveDragOffsetY != nil ? Color.yellow : Color.white.opacity(0.2),
+                                lineWidth: 1
+                            )
+                        )
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                                .onChanged { value in
+                                    if dragStartOffsetY == nil {
+                                        dragStartOffsetY = Double(activeOffsetY)
+                                    }
+                                    let base = dragStartOffsetY ?? Double(activeOffsetY)
+                                    let upper = Double(max(0, maxVerticalOffset))
+                                    liveDragOffsetY = min(max(base + Double(value.translation.height), 0), upper)
+                                }
+                                .onEnded { value in
+                                    let base = dragStartOffsetY ?? Double(activeOffsetY)
+                                    let upper = Double(max(0, maxVerticalOffset))
+                                    let finalY = min(max(base + Double(value.translation.height), 0), upper)
+                                    settings.prompterOffsetY = finalY
+                                    dragStartOffsetY = nil
+                                    liveDragOffsetY = nil
+                                }
+                        )
 
-                // Right 1-tap Hide button (clears entire prompter & prompt controls to inspect actor framing)
-                Button(action: onHidePrompter) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "eye.slash")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text("隐藏")
-                            .font(.system(size: 11, weight: .semibold))
+                        if activeOffsetY > 2.0 {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    settings.prompterOffsetY = 0
+                                    liveDragOffsetY = nil
+                                }
+                            } label: {
+                                HStack(spacing: 2.5) {
+                                    Image(systemName: "arrow.uturn.up")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("归位")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundColor(.yellow)
+                                .padding(.horizontal, 8)
+                                .frame(height: 26)
+                                .background(Color.black.opacity(0.58))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color.yellow.opacity(0.5), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .foregroundColor(.white.opacity(0.92))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(Color.black.opacity(0.58))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+
+                    Spacer(minLength: 4)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.top, 5)
 

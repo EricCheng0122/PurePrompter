@@ -32,7 +32,8 @@ struct CameraPreviewView: UIViewRepresentable {
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
         view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
+        // WYSIWYG framing: match exact recorded 9:16 video aspect without 19.5:9 side cropping
+        view.previewLayer.videoGravity = .resizeAspect
         syncViewProps(view, context: context)
         context.coordinator.lastSession = session
         context.coordinator.lastIsSessionRunning = isSessionRunning
@@ -208,7 +209,17 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
     private func isPointInFocusAllowedZone(_ point: CGPoint) -> Bool {
         guard !isInteractionDisabled else { return false }
         let topExclusion = safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset
-        return point.y > topExclusion && point.y < (bounds.height - effectiveBottomExclusion)
+        guard point.y > topExclusion && point.y < (bounds.height - effectiveBottomExclusion) else {
+            return false
+        }
+        // Guard against tapping inside top/bottom letterbox bars when using .resizeAspect
+        let videoRect = previewLayer.layerRectConverted(
+            fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1)
+        )
+        if videoRect.width > 1.0 && videoRect.height > 1.0 {
+            return videoRect.contains(point)
+        }
+        return true
     }
 
     private func resolveHardwareMaxZoomFactor() -> CGFloat {

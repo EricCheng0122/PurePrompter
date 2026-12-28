@@ -43,6 +43,9 @@ struct CompositionOverlayView: View {
                 xiaohongshuSafetyGuide
             }
         }
+        // Align composition guides strictly to the true 9:16 recorded video frame (.resizeAspect)
+        .aspectRatio(9.0 / 16.0, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
     }
 
