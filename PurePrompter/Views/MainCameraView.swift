@@ -246,29 +246,40 @@ struct MainCameraView: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: isPrompterHiddenForFraming ? "eye.fill" : "eye.slash.fill")
-                                        .font(.system(size: 14, weight: .bold))
-                                        .foregroundColor(isPrompterHiddenForFraming ? .black : .yellow)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(isPrompterHiddenForFraming ? .black : AppleNativeTheme.cameraYellow)
                                     Text(isPrompterHiddenForFraming ? "显示提词" : "隐藏提词")
-                                        .font(.system(size: 14, weight: .bold))
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
                                         .foregroundColor(isPrompterHiddenForFraming ? .black : .white)
                                 }
                                 .padding(.horizontal, 16)
                                 .frame(height: 40)
                                 .background(
-                                    isPrompterHiddenForFraming
-                                        ? Color.yellow
-                                        : Color.black.opacity(0.74)
+                                    Capsule(style: .continuous)
+                                        .fill(.ultraThinMaterial)
+                                        .overlay(
+                                            Capsule(style: .continuous)
+                                                .fill(
+                                                    isPrompterHiddenForFraming
+                                                        ? AppleNativeTheme.cameraYellow
+                                                        : Color.black.opacity(0.32)
+                                                )
+                                        )
                                 )
-                                .clipShape(Capsule())
+                                .clipShape(Capsule(style: .continuous))
                                 .overlay(
-                                    Capsule().stroke(
+                                    Capsule(style: .continuous).strokeBorder(
                                         isPrompterHiddenForFraming
-                                            ? Color.white.opacity(0.35)
-                                            : Color.yellow.opacity(0.8),
-                                        lineWidth: 1.5
+                                            ? LinearGradient(
+                                                colors: [Color.white.opacity(0.5), AppleNativeTheme.cameraYellow.opacity(0.4)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                            : AppleNativeTheme.warmGlassRim,
+                                        lineWidth: 1.15
                                     )
                                 )
-                                .shadow(color: Color.black.opacity(0.45), radius: 6, x: 0, y: 2)
+                                .shadow(color: Color.black.opacity(0.36), radius: 10, x: 0, y: 3)
                                 .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
@@ -279,16 +290,18 @@ struct MainCameraView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                    // Floating Toast Message
+                    // Floating Toast Message (Apple Liquid Glass Capsule)
                     if let toastMessage = viewModel.toastMessage {
                         Text(toastMessage)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundColor(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
-                            .background(viewModel.toastIsError ? Color.red.opacity(0.92) : Color.black.opacity(0.8))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                            .liquidGlassCapsule(
+                                tint: viewModel.toastIsError ? Color.red.opacity(0.62) : Color.black.opacity(0.42),
+                                isHighlighted: viewModel.toastIsError,
+                                highlightColor: .red
+                            )
                             .padding(.bottom, 10)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }

@@ -81,21 +81,24 @@ struct CameraSettingsSheet: View {
                     HStack(spacing: 4) {
                         ForEach(ProPanelTab.allCases) { tab in
                             Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
                                     selectedTab = tab
                                 }
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: tab.icon)
-                                        .font(.system(size: 10, weight: .semibold))
+                                        .font(.system(size: 10.5, weight: .semibold))
                                     Text(tab.rawValue)
-                                        .font(.system(size: 12, weight: .bold))
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                                 }
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 9)
                                 .frame(height: 32)
-                                .background(selectedTab == tab ? Color.yellow : Color.white.opacity(0.09))
-                                .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.88))
-                                .clipShape(Capsule())
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(selectedTab == tab ? AppleNativeTheme.cameraYellow : Color.white.opacity(0.08))
+                                )
+                                .foregroundColor(selectedTab == tab ? .black : .white.opacity(0.9))
+                                .clipShape(Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -108,21 +111,20 @@ struct CameraSettingsSheet: View {
                     } label: {
                         Image(systemName: "gearshape.fill")
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.9))
+                            .foregroundColor(.white.opacity(0.92))
                             .frame(width: 32, height: 32)
-                            .background(Color.white.opacity(0.14))
-                            .clipShape(Circle())
+                            .liquidGlassCircle(tint: Color.white.opacity(0.10))
                     }
                     .buttonStyle(.plain)
 
                     Button(action: onClose) {
                         Text("完成")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundColor(.black)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 13)
                             .frame(height: 32)
-                            .background(Color.white)
-                            .clipShape(Capsule())
+                            .background(Color.white.opacity(0.95))
+                            .clipShape(Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -158,18 +160,7 @@ struct CameraSettingsSheet: View {
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(Color.black.opacity(0.66))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 1)
-                )
-        )
+        .liquidGlassCard(cornerRadius: 28, tint: Color.black.opacity(0.46))
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
         .sheet(isPresented: $showPreferencesSheet) {
