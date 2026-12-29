@@ -50,12 +50,14 @@ final class ClipPlayerController: ObservableObject {
     @Published private(set) var loadState: LoadState = .loading
     @Published private(set) var player: AVPlayer?
     @Published var isPlaying: Bool = false
+    @Published var isFastForward2x: Bool = false
     @Published var currentTime: Double = 0.0
     @Published private(set) var totalDuration: Double = 0.0
     @Published var isScrubbing: Bool = false
     @Published var playOverlayOpacity: Double = 0.0
 
     private var wasPlayingBeforeScrub: Bool = false
+    private var wasPlayingBeforeFast2x: Bool = true
     private var isSeekInFlight: Bool = false
     private var pendingSeekTime: Double? = nil
     private var isTornDown: Bool = false
@@ -144,9 +146,38 @@ final class ClipPlayerController: ObservableObject {
         cleanupBox.teardown()
         player = nil
         isPlaying = false
+        isFastForward2x = false
         isSeekInFlight = false
         pendingSeekTime = nil
         isScrubbing = false
+    }
+
+    /// UI-09: Press-and-hold 2.0x fast review; releasing immediately restores normal 1.0x speed.
+    func setFastForward2x(_ active: Bool) {
+        guard !isTornDown, let activePlayer = player else {
+            isFastForward2x = false
+            return
+        }
+        if active {
+            guard !isFastForward2x else { return }
+            wasPlayingBeforeFast2x = isPlaying
+            isFastForward2x = true
+            if totalDuration > 0 && currentTime >= totalDuration - 0.1 {
+                activePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                currentTime = 0
+            }
+            activePlayer.playImmediately(atRate: 2.0)
+            isPlaying = true
+        } else if isFastForward2x {
+            isFastForward2x = false
+            if wasPlayingBeforeFast2x {
+                activePlayer.rate = 1.0
+                isPlaying = true
+            } else {
+                activePlayer.pause()
+                isPlaying = false
+            }
+        }
     }
 
     func pause() {
@@ -569,8 +600,8 @@ struct LastClipPlayerView: View {
     }
 }
 
-// MARK: - Lightweight Edge-to-Edge AVPlayerLayer Container
-private struct PureAVPlayerLayerView: UIViewRepresentable {
+// MARK: - Lightweight Edge-to-Edge AVPlayerLayer Container (Shared by LastClipPlayerView & HurricaneMediaHubView)
+struct PureAVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
 
     func makeUIView(context: Context) -> PlayerLayerContainerUIView {
@@ -587,13 +618,13 @@ private struct PureAVPlayerLayerView: UIViewRepresentable {
     }
 }
 
-private final class PlayerLayerContainerUIView: UIView {
+final class PlayerLayerContainerUIView: UIView {
     override class var layerClass: AnyClass {
         AVPlayerLayer.self
     }
 
     var playerLayer: AVPlayerLayer {
-        layer as! AVPlayerLayer
+        (layer as? AVPlayerLayer) ?? AVPlayerLayer()
     }
 
     override init(frame: CGRect) {

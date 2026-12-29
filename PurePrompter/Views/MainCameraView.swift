@@ -10,6 +10,7 @@ struct MainCameraView: View {
 
     @StateObject private var settings = CameraSettings()
     @StateObject private var scriptStore = ScriptStore()
+    @StateObject private var clipLibraryStore = ClipLibraryStore()
     @StateObject private var cameraManager = CameraManager()
     @StateObject private var photoManager = PhotoLibraryManager()
     @StateObject private var voiceFollowEngine = VoiceFollowEngine()
@@ -57,6 +58,11 @@ struct MainCameraView: View {
             let screenH = screenProxy.size.height
             let safeTop = screenProxy.safeAreaInsets.top
             let safeBottom = screenProxy.safeAreaInsets.bottom
+            let viewfinder = CameraViewfinderGeometry.compute(
+                screenSize: screenProxy.size,
+                safeTop: safeTop,
+                safeBottom: safeBottom
+            )
             let levelHUDInput = LevelHUDLayoutCalculator.Input(
                 screenHeight: screenH,
                 safeTop: safeTop,
@@ -65,7 +71,7 @@ struct MainCameraView: View {
                 prompterOffsetY: CGFloat(settings.prompterOffsetY),
                 prompterTotalHeight: prompterTotalHeight,
                 isRecording: isRecordEngaged,
-                hasLastClip: photoManager.lastClip != nil
+                hasLastClip: true
             )
             let levelOffsetY = LevelHUDLayoutCalculator.computeOffsetY(levelHUDInput)
             let maxPrompterOffsetY = LevelHUDLayoutCalculator.computeMaxPrompterOffsetY(
@@ -76,27 +82,38 @@ struct MainCameraView: View {
             )
             let previewBottomExclusion = CameraPreviewLayout.computeBottomExclusion(
                 isRecording: isRecordEngaged,
-                hasLastClip: photoManager.lastClip != nil,
+                hasLastClip: true,
                 showSettingsPanel: showSettingsPanel
             )
 
-            ZStack {
-                // 1. Full-screen Native 4K Camera Preview (subscribes to low-frequency telemetryModel — ZERO 1Hz updateUIView!)
-                IsolatedPreviewSurfaceView(
-                    cameraManager: cameraManager,
-                    telemetry: cameraManager.telemetryModel,
-                    settings: settings,
-                    isRecording: isRecordEngaged,
-                    isInteractionDisabled: showSettingsPanel,
-                    bottomExclusionHeight: previewBottomExclusion
-                )
-                .ignoresSafeArea()
+            ZStack(alignment: .top) {
+                Color.black.ignoresSafeArea()
 
-                // 1.25 Pure Preview-Only Composition Aids (Rule-of-Thirds Grid & Douyin/Xiaohongshu Safe Area)
-                CompositionOverlayView(
-                    showGrid: settings.showGrid,
-                    safetyGuideMode: settings.safetyGuideMode
-                )
+                // 1. True 9:16 Recorded Viewfinder Stage (UI-01: Aligned cleanly below 28pt Liquid Glass top bar!)
+                ZStack {
+                    IsolatedPreviewSurfaceView(
+                        cameraManager: cameraManager,
+                        telemetry: cameraManager.telemetryModel,
+                        settings: settings,
+                        isRecording: isRecordEngaged,
+                        isInteractionDisabled: showSettingsPanel,
+                        bottomExclusionHeight: previewBottomExclusion
+                    )
+
+                    CompositionOverlayView(
+                        showGrid: settings.showGrid,
+                        safetyGuideMode: settings.safetyGuideMode
+                    )
+
+                    RecordingTallyBorderView(
+                        isRecording: isRecordEngaged,
+                        timer: cameraManager.recordingTimer,
+                        cornerRadius: viewfinder.cornerRadius
+                    )
+                }
+                .frame(width: viewfinder.width, height: viewfinder.height)
+                .clipShape(RoundedRectangle(cornerRadius: viewfinder.cornerRadius, style: .continuous))
+                .padding(.top, viewfinder.topOffset)
                 .ignoresSafeArea()
 
                 // 1.5 Isolated Pro Dual-Axis Electronic Spirit Level HUD (dynamically avoids real teleprompter height & bottom dock)
@@ -105,20 +122,14 @@ struct MainCameraView: View {
                     isRecording: isRecordEngaged,
                     isEnabled: settings.showSpiritLevel && cameraManager.isSessionRunning && !showSettingsPanel
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .offset(y: levelOffsetY)
                 .animation(.easeInOut(duration: 0.2), value: levelOffsetY)
                 .ignoresSafeArea()
 
-                // 1.75 1-Meter Readable 2.5pt 1Hz Stepped Red Tally Border during Recording
-                RecordingTallyBorderView(
-                    isRecording: isRecordEngaged,
-                    timer: cameraManager.recordingTimer
-                )
-                .ignoresSafeArea()
-
                 // 2. Main Interactive Overlay Stack
                 VStack(spacing: 0) {
-                    // Top Status Bar (Strict fixed 32pt height — ZERO vertical jump when pressing Record!)
+                    // Top Status Bar (Strict fixed 32pt container height — ZERO vertical jump when pressing Record!)
                     CameraTopBarView(
                         isRecordEngaged: isRecordEngaged,
                         frameRateLabel: settings.frameRate.label,
@@ -141,7 +152,7 @@ struct MainCameraView: View {
                     )
                     .frame(height: LevelHUDLayoutCalculator.Constants.topBarHeight)
                     .padding(.top, 4)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
 
                     // Isolated Strong Alert Banner when External Mic (e.g. DJI Mic RX) has no audio fluctuation
                     ExternalMicNoSignalBannerView(meter: cameraManager.audioMeter)
@@ -180,7 +191,8 @@ struct MainCameraView: View {
                                 viewModel.recoverPendingClip(
                                     firstRecovery,
                                     cameraManager: cameraManager,
-                                    photoManager: photoManager
+                                    photoManager: photoManager,
+                                    clipLibraryStore: clipLibraryStore
                                 )
                             }
                         )
@@ -234,58 +246,16 @@ struct MainCameraView: View {
                         .allowsHitTesting(isPrompterVisible)
                         .animation(.easeInOut(duration: 0.18), value: isPrompterVisible)
 
-                        // Prominent thumb-zone toggle button (standby only, hidden during recording)
-                        if showPrompterVisibilityTogglePill {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    isPrompterHiddenForFraming.toggle()
-                                    if isPrompterHiddenForFraming {
-                                        prompterRuntime.pauseAll()
+                        // UI-07: Tap anywhere on the preview space above the Pro Settings Drawer to dismiss it immediately
+                        if showSettingsPanel && !isRecordEngaged {
+                            Color.black.opacity(0.001)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showSettingsPanel = false
                                     }
                                 }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: isPrompterHiddenForFraming ? "eye.fill" : "eye.slash.fill")
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(isPrompterHiddenForFraming ? .black : AppleNativeTheme.cameraYellow)
-                                    Text(isPrompterHiddenForFraming ? "显示提词" : "隐藏提词")
-                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                        .foregroundColor(isPrompterHiddenForFraming ? .black : .white)
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(height: 40)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(.ultraThinMaterial)
-                                        .overlay(
-                                            Capsule(style: .continuous)
-                                                .fill(
-                                                    isPrompterHiddenForFraming
-                                                        ? AppleNativeTheme.cameraYellow
-                                                        : Color.black.opacity(0.32)
-                                                )
-                                        )
-                                )
-                                .clipShape(Capsule(style: .continuous))
-                                .overlay(
-                                    Capsule(style: .continuous).strokeBorder(
-                                        isPrompterHiddenForFraming
-                                            ? LinearGradient(
-                                                colors: [Color.white.opacity(0.5), AppleNativeTheme.cameraYellow.opacity(0.4)],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            )
-                                            : AppleNativeTheme.warmGlassRim,
-                                        lineWidth: 1.15
-                                    )
-                                )
-                                .shadow(color: Color.black.opacity(0.36), radius: 10, x: 0, y: 3)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 14)
-                            .padding(.bottom, 10)
-                            .transition(.opacity)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -315,7 +285,8 @@ struct MainCameraView: View {
                             onRetry: {
                                 viewModel.retryFailedSave(
                                     cameraManager: cameraManager,
-                                    photoManager: photoManager
+                                    photoManager: photoManager,
+                                    clipLibraryStore: clipLibraryStore
                                 )
                             }
                         )
@@ -359,33 +330,66 @@ struct MainCameraView: View {
                         )
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else {
-                        // Standby Quick Review Pill (auto-hides during framing inspection when prompter is hidden!)
-                        if !isRecordEngaged && !isPrompterHiddenForFraming, let clip = photoManager.lastClip {
-                            LastClipReviewPillView(clip: clip) {
-                                viewModel.presentingClip = clip
+                        // UI-02 (Revisions #3 & #4): Strictly Symmetrical 126x42pt Twin Liquid Glass Wings!
+                        // Left Wing = Media Library / Filmstrip Quick Review | Right Wing = Large Easy-to-Tap Hide/Show Teleprompter
+                        if !isRecordEngaged {
+                            HStack(alignment: .center) {
+                                MediaLibraryWingButton(
+                                    latestClip: photoManager.lastClip,
+                                    isFreshHighlight: viewModel.isFreshClipHighlighted
+                                ) {
+                                    if let clip = photoManager.lastClip {
+                                        viewModel.mediaHubLaunch = .player(initialClipID: clip.id, fallbackClip: clip)
+                                    } else {
+                                        viewModel.mediaHubLaunch = .grid(initialScope: .systemVideos)
+                                    }
+                                }
+
+                                Spacer(minLength: 8)
+
+                                if showPrompterVisibilityTogglePill {
+                                    PrompterVisibilityWingButton(
+                                        isPrompterHidden: isPrompterHiddenForFraming
+                                    ) {
+                                        viewModel.triggerStandbyHaptic(.light, isRecordEngaged: false)
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            isPrompterHiddenForFraming.toggle()
+                                            if isPrompterHiddenForFraming {
+                                                prompterRuntime.pauseAll()
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             .padding(.horizontal, 14)
-                            .padding(.bottom, 10)
+                            .padding(.bottom, 8)
                         }
 
-                        // Physical Lens Switcher Capsule (dynamically shows real telephoto zoom factor)
-                        if !isRecordEngaged && cameraManager.isSessionRunning {
-                            LensSwitcherBarView(
-                                availableLenses: cameraManager.availableLenses,
-                                selectedLens: settings.selectedLens,
-                                telemetry: cameraManager.telemetryModel,
-                                onSelectLens: { lens in
-                                    viewModel.switchToLens(
-                                        lens,
-                                        settings: settings,
-                                        cameraManager: cameraManager,
-                                        prompterRuntime: prompterRuntime,
-                                        isRecordEngaged: isRecordEngaged
-                                    )
-                                }
-                            )
-                            .padding(.bottom, 12)
+                        // UI-02 (Revision #4 Swapped): Physical Lens Switcher Bar + Compact Remaining Storage Pill on the Right!
+                        HStack(alignment: .center, spacing: 6) {
+                            if !isRecordEngaged && cameraManager.isSessionRunning {
+                                LensSwitcherBarView(
+                                    availableLenses: cameraManager.availableLenses,
+                                    selectedLens: settings.selectedLens,
+                                    telemetry: cameraManager.telemetryModel,
+                                    onSelectLens: { lens in
+                                        viewModel.switchToLens(
+                                            lens,
+                                            settings: settings,
+                                            cameraManager: cameraManager,
+                                            prompterRuntime: prompterRuntime,
+                                            isRecordEngaged: isRecordEngaged
+                                        )
+                                    }
+                                )
+                            }
+
+                            Spacer(minLength: 0)
+
+                            RemainingStoragePillView(telemetry: cameraManager.telemetryModel)
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
 
                         // Bottom Shutter & Recording Dock
                         BottomControlDockView(
@@ -450,6 +454,8 @@ struct MainCameraView: View {
                 cameraManager: cameraManager,
                 photoManager: photoManager,
                 scriptStore: scriptStore,
+                clipLibraryStore: clipLibraryStore,
+                settings: settings,
                 prompterRuntime: prompterRuntime,
                 voiceFollowEngine: voiceFollowEngine
             )
@@ -457,6 +463,9 @@ struct MainCameraView: View {
             cameraManager.scanPendingRecoveryClips()
             levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
             viewModel.scheduleCameraStartup(cameraManager: cameraManager, settings: settings)
+            Task {
+                await photoManager.hydrateLatestClipIfAuthorized(from: clipLibraryStore)
+            }
         }
         .onChange(of: isRecordEngaged) { _, engaged in
             levelMotionManager.updateState(isRecording: engaged, enabled: settings.showSpiritLevel)
@@ -495,9 +504,9 @@ struct MainCameraView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
-                cameraManager.handleEnterForeground(with: settings)
-                if !cameraManager.isSessionRunning && viewModel.presentingClip == nil {
-                    cameraManager.start(with: settings, forcePrompt: true)
+                // CODE-03: Single idempotent foreground entry — eliminates duplicate synchronous `cameraManager.start()` double flash
+                if viewModel.mediaHubLaunch == nil && viewModel.presentingClip == nil {
+                    cameraManager.handleEnterForeground(with: settings)
                 }
                 levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
             } else if newPhase == .background {
@@ -506,6 +515,7 @@ struct MainCameraView: View {
                 voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
                 levelMotionManager.stop()
                 scriptStore.flushPendingSaves()
+                clipLibraryStore.flushPendingSaves()
                 cameraManager.handleEnterBackground()
             }
         }
@@ -515,6 +525,7 @@ struct MainCameraView: View {
             voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
             levelMotionManager.stop()
             scriptStore.flushPendingSaves()
+            clipLibraryStore.flushPendingSaves()
             viewModel.unbindCallbacks(
                 cameraManager: cameraManager,
                 scriptStore: scriptStore,
@@ -546,11 +557,11 @@ struct MainCameraView: View {
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
         }
-        .fullScreenCover(item: $viewModel.presentingClip) { clip in
-            LastClipPlayerView(
-                clip: clip,
-                scriptTitle: scriptStore.activeScript?.title,
-                fetchAsset: { await photoManager.fetchLastClipAVAsset() },
+        .fullScreenCover(item: $viewModel.mediaHubLaunch) { launchMode in
+            HurricaneMediaHubView(
+                launchMode: launchMode,
+                photoManager: photoManager,
+                clipStore: clipLibraryStore,
                 onEnterPlayback: {
                     prompterRuntime.pauseAll()
                     voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
@@ -561,20 +572,43 @@ struct MainCameraView: View {
                     cameraManager.exitPlaybackMode()
                     levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
                 },
-                onDelete: { await viewModel.performDeleteClip(clip, photoManager: photoManager) }
+                onOpenSystemSettings: {
+                    viewModel.openSystemSettings()
+                },
+                onShowLimitedDeleteAlert: {
+                    viewModel.showLimitedPhotosDeleteAlert = true
+                }
+            )
+        }
+        .fullScreenCover(item: $viewModel.presentingClip) { clip in
+            LastClipPlayerView(
+                clip: clip,
+                scriptTitle: scriptStore.activeScript?.title,
+                fetchAsset: { await photoManager.fetchAVAsset(for: clip) },
+                onEnterPlayback: {
+                    prompterRuntime.pauseAll()
+                    voiceFollowEngine.setEnabled(false, script: scriptStore.activeScript)
+                    levelMotionManager.stop()
+                    cameraManager.enterPlaybackMode()
+                },
+                onExitPlayback: {
+                    cameraManager.exitPlaybackMode()
+                    levelMotionManager.start(isRecording: isRecordEngaged, enabled: settings.showSpiritLevel)
+                },
+                onDelete: { await viewModel.performDeleteClip(clip, photoManager: photoManager, clipLibraryStore: clipLibraryStore) }
             )
         }
         .alert("未开启相册权限", isPresented: $viewModel.showPhotosDeniedAlert) {
             Button("去系统设置开启") { viewModel.openSystemSettings() }
             Button("稍后再说", role: .cancel) {}
         } message: {
-            Text("录完视频将无法自动存入系统相册。建议前往「设置 → 原感提词 → 照片」开启完全访问，防止素材无法保存。")
+            Text("录完视频将无法自动存入系统相册。建议前往「设置 → 原感相机 → 照片」开启完全访问，防止素材无法保存。")
         }
         .alert("相册权限受限，无法删除该视频", isPresented: $viewModel.showLimitedPhotosDeleteAlert) {
             Button("去系统设置修改") { viewModel.openSystemSettings() }
             Button("知道了", role: .cancel) {}
         } message: {
-            Text("当前相册为「有限访问」权限，App 无权读取或删除刚刚保存的视频。请前往「设置 → 原感提词 → 照片」将权限改为「完全访问」。")
+            Text("当前相册为「有限访问」权限，App 无权读取或删除该视频。请前往「设置 → 原感相机 → 照片」将权限改为「完全访问」。")
         }
         .alert("当前没有声音，录出来是无声视频", isPresented: $viewModel.showNoAudioWarningAlert) {
             Button("去设置开启") {
@@ -593,7 +627,7 @@ struct MainCameraView: View {
                 prompterRuntime.isAutoScrolling = false
             }
         } message: {
-            Text("未检测到可用的麦克风音频输入（可能未开启麦克风权限）。建议前往「设置 → 原感提词」开启麦克风后再拍，避免录出无声素材。")
+            Text("未检测到可用的麦克风音频输入（可能未开启麦克风权限）。建议前往「设置 → 原感相机」开启麦克风后再拍，避免录出无声素材。")
         }
         .alert("外接麦没有声音波动！", isPresented: $viewModel.showExternalMicNoSignalAlert) {
             Button("先去检查", role: .cancel) {

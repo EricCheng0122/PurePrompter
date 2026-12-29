@@ -271,7 +271,7 @@ final class VoiceFollowEngine: NSObject, ObservableObject, SFSpeechRecognizerDel
                 if newStatus == .authorized {
                     self.startListeningAuthorized(expectedAuthGen: authGen)
                 } else {
-                    let msg = "未开启「语音识别」权限，请前往「设置 → 原感提词 → 语音识别」开启"
+                    let msg = "未开启「语音识别」权限，请前往「设置 → 原感相机 → 语音识别」开启"
                     DispatchQueue.main.async {
                         self.state.isEnabled = false
                         self.state.isListening = false
@@ -283,7 +283,7 @@ final class VoiceFollowEngine: NSObject, ObservableObject, SFSpeechRecognizerDel
                 }
             }
         case .denied, .restricted:
-            let msg = "「语音识别」权限已关闭，请前往「设置 → 原感提词 → 语音识别」开启"
+            let msg = "「语音识别」权限已关闭，请前往「设置 → 原感相机 → 语音识别」开启"
             DispatchQueue.main.async {
                 self.state.isEnabled = false
                 self.state.isListening = false

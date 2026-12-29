@@ -12,6 +12,7 @@ struct ScriptListView: View {
     @State private var searchText: String = ""
     @State private var selectedCategory: String = "全部"
     @State private var selectedSessionDate: String? = nil
+    @State private var didInitDefaultSession: Bool = false
     @State private var onlyUndone: Bool = false
     @State private var editMode: EditMode = .inactive
 
@@ -21,6 +22,7 @@ struct ScriptListView: View {
 
     @State private var pendingDeleteScript: ScriptItem? = nil
     @State private var pendingDeleteSession: String? = nil
+    @State private var pendingDuplicateBatch: (batch: DecodedScriptBatch, targetSession: String, sourceTitle: String)? = nil
     @State private var importFeedbackTitle: String = ""
     @State private var importFeedbackMessage: String = ""
     @State private var showImportFeedbackAlert: Bool = false
@@ -59,41 +61,83 @@ struct ScriptListView: View {
         }
     }
 
-    private var isFiltered: Bool {
+    /// True when secondary content filters (search, category, undone) are active.
+    /// Session-day filtering still supports manual drag-reordering (`调序`) within that day's shoot queue!
+    private var hasSecondaryFilter: Bool {
         selectedCategory != "全部"
-            || selectedSessionDate != nil
             || onlyUndone
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var isFiltered: Bool {
+        hasSecondaryFilter || selectedSessionDate != nil
+    }
+
+    private var resolvePreferredDefaultSessionDate: String? {
+        guard !store.scripts.isEmpty else { return nil }
+        let today = store.todaySessionDate
+        if store.allSessionDates.contains(today) {
+            return today
+        }
+        if let active = store.activeScript {
+            let activeSession = store.effectiveSessionDate(for: active)
+            if store.allSessionDates.contains(activeSession) {
+                return activeSession
+            }
+        }
+        return store.allSessionDates.first
+    }
+
+    /// Scripts belonging to the active session (or all sessions if user tapped "全部场次").
+    private var currentSessionScripts: [ScriptItem] {
+        guard let session = selectedSessionDate else { return store.scripts }
+        return store.scripts.filter { store.effectiveSessionDate(for: $0) == session }
+    }
+
     private var indexedFilteredScripts: [(fullIndex: Int, item: ScriptItem)] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.scripts.enumerated().compactMap { idx, item in
-            if selectedCategory != "全部" && item.category != selectedCategory {
+        var sessionCounter = 0
+        let rawMatches: [(fullIndex: Int, item: ScriptItem)] = store.scripts.compactMap { item in
+            if let session = selectedSessionDate, store.effectiveSessionDate(for: item) != session {
                 return nil
             }
-            if let session = selectedSessionDate, item.sessionDate != session {
+            let localSessionOrder = sessionCounter
+            sessionCounter += 1
+
+            if selectedCategory != "全部" && item.category != selectedCategory {
                 return nil
             }
             if onlyUndone && item.isDone {
                 return nil
             }
             if !query.isEmpty {
+                let effSession = store.effectiveSessionDate(for: item)
                 let matched = item.title.localizedCaseInsensitiveContains(query)
                     || item.category.localizedCaseInsensitiveContains(query)
-                    || (item.sessionDate?.localizedCaseInsensitiveContains(query) ?? false)
+                    || effSession.localizedCaseInsensitiveContains(query)
                     || (item.actor?.localizedCaseInsensitiveContains(query) ?? false)
                     || item.content.localizedCaseInsensitiveContains(query)
                 if !matched {
                     return nil
                 }
             }
-            return (idx, item)
+            return (localSessionOrder, item)
         }
+
+        // UI-08: Pin the currently active shooting script to the top of the list (disabled during manual drag reorder so indices stay 1:1)
+        return ScriptStore.orderedSessionQueue(
+            items: rawMatches,
+            activeSelectedID: activeSelectedID,
+            pinActiveToTop: editMode != .active
+        )
     }
 
-    private var doneCount: Int {
-        store.scripts.filter(\.isDone).count
+    private var doneCountInScope: Int {
+        currentSessionScripts.filter(\.isDone).count
+    }
+
+    private var totalCountInScope: Int {
+        currentSessionScripts.count
     }
 
     var body: some View {
@@ -101,6 +145,12 @@ struct ScriptListView: View {
             attachAlertsAndObservers(to: attachSheetsAndToolbar(to: mainContent))
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            if !didInitDefaultSession {
+                didInitDefaultSession = true
+                selectedSessionDate = resolvePreferredDefaultSessionDate
+            }
+        }
     }
 
     private func attachSheetsAndToolbar<Content: View>(to content: Content) -> some View {
@@ -155,7 +205,7 @@ struct ScriptListView: View {
                 Button("删除该日全部脚本", role: .destructive) {
                     store.deleteSession(sessionDate: session)
                     if selectedSessionDate == session {
-                        selectedSessionDate = nil
+                        selectedSessionDate = resolvePreferredDefaultSessionDate
                     }
                     setSelectedScriptID(store.selectedScriptID)
                     pendingDeleteSession = nil
@@ -164,7 +214,33 @@ struct ScriptListView: View {
                     pendingDeleteSession = nil
                 }
             } message: { session in
-                Text("将清空「\(session)」场次的全部口播脚本，请确认已拍完或已备份。")
+                Text("将清空「\(session)」场次的全部口播脚本，请确认已拍完。")
+            }
+            .confirmationDialog(
+                "检测到「\(pendingDuplicateBatch?.targetSession ?? "") 场次」已有脚本",
+                isPresented: Binding(
+                    get: { pendingDuplicateBatch != nil },
+                    set: { if !$0 { pendingDuplicateBatch = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let pending = pendingDuplicateBatch {
+                    Button("覆盖更新 \(pending.targetSession) 场次（推荐）") {
+                        commitPendingDecodedBatch(pending.batch, targetSession: pending.targetSession, replaceMode: .replaceSession(pending.targetSession), feedbackTitle: pending.sourceTitle)
+                        pendingDuplicateBatch = nil
+                    }
+                    Button("追加到 \(pending.targetSession) 队列末尾") {
+                        commitPendingDecodedBatch(pending.batch, targetSession: pending.targetSession, replaceMode: .append, feedbackTitle: pending.sourceTitle)
+                        pendingDuplicateBatch = nil
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    pendingDuplicateBatch = nil
+                }
+            } message: {
+                if let pending = pendingDuplicateBatch {
+                    Text("当前「\(pending.targetSession) 场次」已有 \(store.scriptCount(inSession: pending.targetSession)) 条脚本，新导入共 \(pending.batch.items.count) 条。请选择覆盖更新今日场次还是追加到末尾。")
+                }
             }
             .alert(importFeedbackTitle, isPresented: $showImportFeedbackAlert) {
                 if let firstID = lastImportedFirstID,
@@ -186,10 +262,13 @@ struct ScriptListView: View {
             }
             .onChange(of: store.allSessionDates) { _, dates in
                 if let current = selectedSessionDate, !dates.contains(current) {
-                    selectedSessionDate = nil
+                    selectedSessionDate = resolvePreferredDefaultSessionDate
+                } else if selectedSessionDate == nil && !dates.isEmpty && !didInitDefaultSession {
+                    didInitDefaultSession = true
+                    selectedSessionDate = resolvePreferredDefaultSessionDate
                 }
             }
-            .onChange(of: isFiltered) { _, filtered in
+            .onChange(of: hasSecondaryFilter) { _, filtered in
                 if filtered && editMode == .active {
                     editMode = .inactive
                 }
@@ -226,16 +305,16 @@ struct ScriptListView: View {
                 storageErrorBanner(storageError)
             }
 
-            // 3. Inline Search + Progress + Undone Filter + Reorder Toggle
-            searchAndFilterBar
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-
-            // 4. Optional Session Date Filter Strip
+            // 3. Daily Shoot Session Strip (Today first — keeps yesterday's scripts out of today's shoot queue!)
             if !store.allSessionDates.isEmpty {
                 sessionDateStrip
                     .padding(.bottom, 6)
             }
+
+            // 4. Inline Search + Progress + Undone Filter
+            searchAndFilterBar
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
 
             // 5. Dynamic Product Category Filter Strip
             categoryFilterStrip
@@ -283,11 +362,11 @@ struct ScriptListView: View {
                 scriptRow(item: entry.item, fullIndex: entry.fullIndex)
                     .listRowBackground(
                         activeSelectedID == entry.item.id
-                        ? Color.yellow.opacity(0.09)
+                        ? AppleNativeTheme.cameraYellow.opacity(0.11)
                         : Color.clear
                     )
                     .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                    .moveDisabled(isFiltered)
+                    .moveDisabled(hasSecondaryFilter)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             pendingDeleteScript = entry.item
@@ -308,8 +387,16 @@ struct ScriptListView: View {
                     }
             }
             .onMove { offsets, destination in
-                guard !isFiltered else { return }
-                store.moveScripts(fromOffsets: offsets, toOffset: destination)
+                guard !hasSecondaryFilter else { return }
+                if selectedSessionDate != nil {
+                    store.moveScriptsInSubset(
+                        subsetIDs: filteredScripts.map(\.item.id),
+                        fromOffsets: offsets,
+                        toOffset: destination
+                    )
+                } else {
+                    store.moveScripts(fromOffsets: offsets, toOffset: destination)
+                }
             }
         }
         .listStyle(.plain)
@@ -322,14 +409,14 @@ struct ScriptListView: View {
             Button("关闭") { dismiss() }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if !isFiltered && store.scripts.count >= 2 {
+            if !hasSecondaryFilter && totalCountInScope >= 2 {
                 Button(editMode == .active ? "完成" : "调序") {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         editMode = (editMode == .active) ? .inactive : .active
                     }
                 }
                 .fontWeight(editMode == .active ? .bold : .regular)
-                .foregroundColor(editMode == .active ? .yellow : .white)
+                .foregroundColor(editMode == .active ? AppleNativeTheme.cameraYellow : .white)
             }
             Button {
                 isCreatingNew = true
@@ -363,12 +450,14 @@ struct ScriptListView: View {
             availableCategories: store.allCategories,
             defaultCategory: selectedCategory == "全部" ? ScriptItem.defaultCategory : selectedCategory,
             onSave: { title, category, content in
+                let targetSession = selectedSessionDate ?? store.todaySessionDate
                 let created = store.addScript(
                     title: title,
                     category: category,
                     content: content,
-                    sessionDate: selectedSessionDate
+                    sessionDate: targetSession
                 )
+                selectedSessionDate = store.effectiveSessionDate(for: created)
                 setSelectedScriptID(created.id)
                 onSelect?(created)
                 dismiss()
@@ -383,7 +472,8 @@ struct ScriptListView: View {
             quickActionButton(
                 icon: "doc.badge.plus",
                 title: "文件导入",
-                accent: .yellow,
+                subtitle: "自动归入今日",
+                accent: AppleNativeTheme.cameraYellow,
                 isPrimary: true
             ) {
                 showFileImporter = true
@@ -392,6 +482,7 @@ struct ScriptListView: View {
             quickActionButton(
                 icon: "doc.on.clipboard",
                 title: "剪贴板拆条",
+                subtitle: "归入 \(store.todaySessionDate) 场",
                 accent: .white,
                 isPrimary: false
             ) {
@@ -400,7 +491,8 @@ struct ScriptListView: View {
 
             quickActionButton(
                 icon: "square.and.pencil",
-                title: "新建",
+                title: "新建文稿",
+                subtitle: "归入今日场次",
                 accent: .white,
                 isPrimary: false
             ) {
@@ -412,21 +504,28 @@ struct ScriptListView: View {
     private func quickActionButton(
         icon: String,
         title: String,
+        subtitle: String,
         accent: Color,
         isPrimary: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .bold))
-                Text(title)
-                    .font(.system(size: 11, weight: .bold))
+            VStack(spacing: 2.5) {
+                HStack(spacing: 4) {
+                    Image(systemName: icon)
+                        .font(.system(size: 13, weight: .bold))
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .lineLimit(1)
+                }
+                Text(subtitle)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .opacity(isPrimary ? 0.78 : 0.6)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 9)
-            .background(isPrimary ? Color.yellow : Color.white.opacity(0.11))
+            .background(isPrimary ? AppleNativeTheme.cameraYellow : Color.white.opacity(0.10))
             .foregroundColor(isPrimary ? .black : accent)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
@@ -470,7 +569,7 @@ struct ScriptListView: View {
                 HStack(spacing: 4) {
                     Image(systemName: onlyUndone ? "checkmark.circle.fill" : "circle.dashed")
                         .font(.system(size: 12, weight: .bold))
-                    Text(onlyUndone ? "未拍" : "\(doneCount)/\(store.scripts.count)")
+                    Text(onlyUndone ? "仅未拍" : "\(doneCountInScope)/\(totalCountInScope)")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 }
                 .padding(.horizontal, 10)
@@ -488,36 +587,27 @@ struct ScriptListView: View {
     }
 
     private var sessionDateStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let today = store.todaySessionDate
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Button {
-                    selectedSessionDate = nil
-                } label: {
-                    Text("全部场次")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(selectedSessionDate == nil ? Color.cyan : Color.white.opacity(0.09))
-                        .foregroundColor(selectedSessionDate == nil ? .black : .white.opacity(0.85))
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
                 ForEach(store.allSessionDates, id: \.self) { session in
                     let isSelected = (selectedSessionDate == session)
+                    let isToday = (session == today)
+                    let count = store.scriptCount(inSession: session)
                     Button {
-                        selectedSessionDate = isSelected ? nil : session
+                        selectedSessionDate = session
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "calendar")
                                 .font(.system(size: 10, weight: .bold))
-                            Text("\(session) 场")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            Text(isToday ? "\(session) 今日场 (\(count))" : "\(session) 历史场 (\(count))")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .monospacedDigit()
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(isSelected ? Color.cyan : Color.white.opacity(0.09))
-                        .foregroundColor(isSelected ? .black : .cyan)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(isSelected ? AppleNativeTheme.cameraYellow : Color.white.opacity(0.09))
+                        .foregroundColor(isSelected ? .black : (isToday ? AppleNativeTheme.cameraYellow : .white.opacity(0.78)))
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -528,6 +618,21 @@ struct ScriptListView: View {
                             Label("删除 \(session) 场次全部脚本", systemImage: "trash")
                         }
                     }
+                }
+
+                if store.allSessionDates.count >= 2 {
+                    Button {
+                        selectedSessionDate = nil
+                    } label: {
+                        Text("全部场次")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(selectedSessionDate == nil ? Color.white : Color.white.opacity(0.09))
+                            .foregroundColor(selectedSessionDate == nil ? .black : .white.opacity(0.7))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)
@@ -579,29 +684,29 @@ struct ScriptListView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
+                    if isSelected {
+                        Text("📌 当前拍摄")
+                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(AppleNativeTheme.cameraYellow)
+                            .foregroundColor(.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+
                     // Shoot-order badge (#01, #02...)
                     Text(item.displayOrderLabel(index: fullIndex))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(isSelected ? Color.yellow : Color.white.opacity(0.14))
-                        .foregroundColor(isSelected ? .black : .white)
+                        .background(isSelected ? AppleNativeTheme.cameraYellow.opacity(0.24) : Color.white.opacity(0.14))
+                        .foregroundColor(isSelected ? AppleNativeTheme.cameraYellow : .white)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                    if isSelected {
-                        Text("当前")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.yellow.opacity(0.25))
-                            .foregroundColor(.yellow)
-                            .clipShape(Capsule())
-                    }
 
                     Text(item.title)
                         .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(item.isDone ? .secondary : .white)
-                        .strikethrough(item.isDone, color: .secondary)
+                        .foregroundColor(item.isDone && !isSelected ? .secondary : .white)
+                        .strikethrough(item.isDone && !isSelected, color: .secondary)
                         .lineLimit(1)
                 }
 
@@ -619,19 +724,20 @@ struct ScriptListView: View {
                         .foregroundColor(.white.opacity(0.88))
                         .clipShape(Capsule())
 
-                    if let session = item.sessionDate, !session.isEmpty {
-                        Text(session)
+                    let session = store.effectiveSessionDate(for: item)
+                    if !session.isEmpty {
+                        Text("\(session) 场")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.cyan.opacity(0.18))
-                            .foregroundColor(.cyan)
+                            .background(Color.white.opacity(0.09))
+                            .foregroundColor(.white.opacity(0.72))
                             .clipShape(Capsule())
                     }
 
                     Text("\(parsed.spokenCharCount) 念字 · \(parsed.formattedDuration)")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundColor(.yellow.opacity(0.88))
+                        .foregroundColor(AppleNativeTheme.cameraYellow.opacity(0.92))
                 }
             }
 
@@ -665,20 +771,20 @@ struct ScriptListView: View {
             Text(isFiltered ? "当前筛选条件下没有脚本" : "暂无口播脚本")
                 .font(.headline)
                 .foregroundColor(.secondary)
-            Text(isFiltered ? "可清除搜索词或切换场次/产品线" : "支持文件导入 JSON/TXT、微信/文件「用原感提词打开」或剪贴板批量拆条")
+            Text(isFiltered ? "可清除搜索词或切换场次/产品线" : "支持文件导入 JSON/TXT、微信/文件「用原感相机打开」或剪贴板批量拆条")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
             if isFiltered {
-                Button("清除全部筛选") {
+                Button("清除筛选") {
                     searchText = ""
                     selectedCategory = "全部"
-                    selectedSessionDate = nil
                     onlyUndone = false
+                    selectedSessionDate = resolvePreferredDefaultSessionDate
                 }
                 .font(.subheadline.bold())
-                .foregroundColor(.yellow)
+                .foregroundColor(AppleNativeTheme.cameraYellow)
                 .padding(.top, 4)
             }
             Spacer()
@@ -686,7 +792,38 @@ struct ScriptListView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Import Handlers (Off-Main Async Decoding)
+    // MARK: - Import Handlers (Off-Main Async Decoding + Same-Day Duplicate Protection)
+
+    private func commitPendingDecodedBatch(
+        _ batch: DecodedScriptBatch,
+        targetSession: String,
+        replaceMode: ScriptImportReplaceMode,
+        feedbackTitle: String
+    ) {
+        let imported = store.commitDecodedBatch(batch, replaceMode: replaceMode)
+        selectedSessionDate = imported.sessionDate ?? targetSession
+        setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
+        lastImportedFirstID = imported.firstImportedID
+        importFeedbackTitle = feedbackTitle
+        importFeedbackMessage = imported.summary
+        showImportFeedbackAlert = true
+    }
+
+    private func handleDecodedImportBatch(_ batch: DecodedScriptBatch, sourceTitle: String) {
+        guard !batch.items.isEmpty else {
+            lastImportedFirstID = nil
+            importFeedbackTitle = "未能识别有效文案"
+            importFeedbackMessage = "没有找到可导入的口播脚本"
+            showImportFeedbackAlert = true
+            return
+        }
+        let targetSession = batch.primarySessionDate ?? store.todaySessionDate
+        if store.hasExistingScripts(inSession: targetSession) {
+            pendingDuplicateBatch = (batch: batch, targetSession: targetSession, sourceTitle: sourceTitle)
+        } else {
+            commitPendingDecodedBatch(batch, targetSession: targetSession, replaceMode: .append, feedbackTitle: sourceTitle)
+        }
+    }
 
     private func handleFileImportResult(_ result: Result<[URL], Error>) {
         switch result {
@@ -696,14 +833,10 @@ struct ScriptListView: View {
             Task { @MainActor in
                 defer { isImporting = false }
                 do {
-                    guard let imported = try await store.importFromFileURLAsync(url, replaceMode: .append) else {
-                        return
-                    }
-                    setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
-                    lastImportedFirstID = imported.firstImportedID
-                    importFeedbackTitle = "导入成功"
-                    importFeedbackMessage = imported.summary
-                    showImportFeedbackAlert = true
+                    let batch = try await Task.detached(priority: .userInitiated) {
+                        try ScriptImportCodec.readAndDecodeFileURL(url)
+                    }.value
+                    handleDecodedImportBatch(batch, sourceTitle: "导入成功")
                 } catch {
                     lastImportedFirstID = nil
                     importFeedbackTitle = "导入失败"
@@ -733,21 +866,10 @@ struct ScriptListView: View {
         Task { @MainActor in
             defer { isImporting = false }
             do {
-                guard let imported = try await store.importFromTextAsync(raw, filename: nil, replaceMode: .append) else {
-                    return
-                }
-                if imported.importedCount > 0 {
-                    setSelectedScriptID(imported.firstImportedID ?? store.selectedScriptID)
-                    lastImportedFirstID = imported.firstImportedID
-                    importFeedbackTitle = "剪贴板导入成功"
-                    importFeedbackMessage = imported.summary
-                    showImportFeedbackAlert = true
-                } else {
-                    lastImportedFirstID = nil
-                    importFeedbackTitle = "未能识别有效文案"
-                    importFeedbackMessage = imported.summary
-                    showImportFeedbackAlert = true
-                }
+                let batch = try await Task.detached(priority: .userInitiated) {
+                    try ScriptImportCodec.decodeClipboardText(raw, filename: nil)
+                }.value
+                handleDecodedImportBatch(batch, sourceTitle: "剪贴板导入成功")
             } catch {
                 lastImportedFirstID = nil
                 importFeedbackTitle = "剪贴板导入失败"

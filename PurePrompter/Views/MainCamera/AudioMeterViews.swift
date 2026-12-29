@@ -13,19 +13,19 @@ struct SegmentedAudioMeterView: View {
     }
 
     private var stereoSegmentCount: Int {
-        compact ? 10 : (isRecording ? 10 : 8)
+        compact ? 8 : (isRecording ? 10 : 6)
     }
 
     private var monoSegmentCount: Int {
-        compact ? 10 : (isRecording ? 12 : 10)
+        compact ? 8 : (isRecording ? 12 : 8)
     }
 
     private var segWidth: CGFloat {
-        compact ? 4.0 : (isRecording ? 4.4 : 3.2)
+        compact ? 3.8 : (isRecording ? 4.4 : 3.2)
     }
 
     private var segSpacing: CGFloat {
-        compact ? 2.0 : (isRecording ? 2.0 : 1.5)
+        compact ? 1.8 : (isRecording ? 2.0 : 1.5)
     }
 
     private var stereoSegHeight: CGFloat {
@@ -151,27 +151,50 @@ struct SegmentedAudioMeterView: View {
     private func segmentColor(index: Int, total: Int, active: Bool, clipping: Bool) -> Color {
         guard active else { return Color.white.opacity(0.18) }
         let ratio = Double(index + 1) / Double(max(1, total))
-        if ratio >= Constants.redThresholdRatio || clipping { return .red }
-        if ratio >= Constants.yellowThresholdRatio { return .yellow }
-        return .green
+        if ratio >= Constants.redThresholdRatio || clipping {
+            return Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0)
+        }
+        if ratio >= Constants.yellowThresholdRatio {
+            return AppleNativeTheme.cameraYellow
+        }
+        return Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0)
     }
 }
 
-// MARK: - Isolated Upgraded L/R Stereo Audio Meter Capsule (1-Meter Readable During Recording!)
+/// Isolated high-frequency leaf bridge (CODE-05): ONLY this Canvas wrapper subscribes to 8-12Hz `AudioLevelStreamModel`!
+struct LiveSegmentedAudioMeterView: View {
+    @ObservedObject var levelStream: AudioLevelStreamModel
+    let isRecording: Bool
+    var compact: Bool = false
+
+    var body: some View {
+        SegmentedAudioMeterView(
+            levels: levelStream.levels,
+            isRecording: isRecording,
+            compact: compact
+        )
+    }
+}
+
+// MARK: - Isolated Upgraded L/R Stereo Audio Meter Capsule (28pt Liquid Glass in Standby, 1-Meter Readable in Recording!)
 struct AudioMeterBadgeView: View {
     @ObservedObject var meter: AudioMeterModel
     let isRecording: Bool
     let onTapPicker: () -> Void
+
+    private static let opticalGreen = Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0)
+    private static let voiceIceCyan = Color(red: 100.0 / 255.0, green: 210.0 / 255.0, blue: 1.0)
+    private static let recAlertRed = Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0)
 
     private var isExternalWarning: Bool {
         meter.isExternalMic && meter.isExternalMicNoSignal
     }
 
     private var accentColor: Color {
-        if isExternalWarning { return .yellow }
+        if isExternalWarning { return AppleNativeTheme.cameraYellow }
         switch meter.micKind {
-        case .usbExternal: return .green
-        case .bluetooth: return .cyan
+        case .usbExternal: return Self.opticalGreen
+        case .bluetooth: return Self.voiceIceCyan
         case .builtIn: return .white
         }
     }
@@ -185,11 +208,6 @@ struct AudioMeterBadgeView: View {
         }
     }
 
-    private var anyClipping: Bool {
-        let levels = meter.meterState
-        return levels.isClipping || levels.leftClipping || levels.rightClipping
-    }
-
     var body: some View {
         Button {
             guard !isRecording else { return }
@@ -200,40 +218,37 @@ struct AudioMeterBadgeView: View {
             }
             onTapPicker()
         } label: {
-            HStack(spacing: isRecording ? 7 : 5) {
+            HStack(spacing: isRecording ? 6 : 4) {
                 Image(systemName: activeIconName)
-                    .font(.system(size: isRecording ? 14 : 12, weight: .bold))
+                    .font(.system(size: isRecording ? 13 : 10.5, weight: .bold))
                     .foregroundColor(accentColor)
 
                 Text(isExternalWarning ? "无波动" : meter.micName)
-                    .font(.system(size: isRecording ? 12 : 11, weight: isExternalWarning ? .heavy : .semibold))
+                    .font(.system(size: isRecording ? 11.5 : 10.5, weight: isExternalWarning ? .heavy : .semibold, design: .rounded))
                     .foregroundColor(isExternalWarning ? .white : (meter.isExternalMic ? accentColor : .white.opacity(0.92)))
                     .lineLimit(1)
-                    .frame(maxWidth: isRecording ? 84 : 64, alignment: .leading)
+                    .frame(maxWidth: isRecording ? 76 : 46, alignment: .leading)
 
-                SegmentedAudioMeterView(
-                    levels: meter.meterState,
+                LiveSegmentedAudioMeterView(
+                    levelStream: meter.levelStream,
                     isRecording: isRecording
                 )
 
                 // Hide misleading dropdown arrow during recording (pure non-interactive state)
                 if !isRecording {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(.white.opacity(0.65))
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(.white.opacity(0.6))
                 }
             }
-            .padding(.horizontal, isRecording ? 10 : 9)
-            .frame(height: 30)
-            .background(isExternalWarning ? Color.red.opacity(0.9) : Color.black.opacity(isRecording ? 0.72 : 0.58))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule().stroke(
-                    isExternalWarning
-                    ? Color.yellow.opacity(0.95)
-                    : (anyClipping ? Color.red : (meter.isExternalMic ? accentColor.opacity(0.7) : Color.white.opacity(0.18))),
-                    lineWidth: (isExternalWarning || anyClipping) ? 1.6 : 1.1
-                )
+            .padding(.horizontal, isRecording ? 10 : 8)
+            .frame(height: isRecording ? 30 : 28)
+            .liquidGlassCapsule(
+                tint: isExternalWarning
+                    ? Self.recAlertRed.opacity(0.84)
+                    : Color.black.opacity(isRecording ? 0.44 : 0.28),
+                isHighlighted: isExternalWarning || meter.isClippingActive,
+                highlightColor: isExternalWarning ? AppleNativeTheme.cameraYellow : Self.recAlertRed
             )
         }
         .buttonStyle(.plain)
@@ -272,8 +287,8 @@ struct AudioInputPickerSheet: View {
 
                         Spacer()
 
-                        SegmentedAudioMeterView(
-                            levels: meter.meterState,
+                        LiveSegmentedAudioMeterView(
+                            levelStream: meter.levelStream,
                             isRecording: false,
                             compact: true
                         )

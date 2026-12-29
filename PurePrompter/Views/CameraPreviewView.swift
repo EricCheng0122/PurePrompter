@@ -101,14 +101,17 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         static let evStepThreshold: Float = 0.05
         static let defaultMaxZoomFactor: CGFloat = 12.0
         static let panVerticalDominanceRatio: CGFloat = 1.15
-        static let reticleFadeDelaySeconds: TimeInterval = 1.8
-        static let lockedBoxSize: CGFloat = 78
-        static let unlockedBoxSize: CGFloat = 72
+        static let reticleFadeDelaySeconds: TimeInterval = 1.9
+        static let lockedBoxSize: CGFloat = 74
+        static let unlockedBoxSize: CGFloat = 68
+        static let tickLength: CGFloat = 5.5
+        static let tickThickness: CGFloat = 1.5
         static let evSliderWidth: CGFloat = 34
         static let evSliderGap: CGFloat = 12
-        static let evTrackHeight: CGFloat = 96
+        static let evTrackHeight: CGFloat = 92
         static let rightEdgeFlipMargin: CGFloat = 96
         static let edgeClampMargin: CGFloat = 6
+        static let cameraYellow = UIColor(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
     }
 
     var isRecording: Bool = false
@@ -198,18 +201,36 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         isAEAFLockedState = locked
     }
 
-    // MARK: - Focus Safe-Zone Guard (Iron Rule #11: >= 184pt standby / >= 136pt recording)
-    private var effectiveBottomExclusion: CGFloat {
+    // MARK: - Focus Safe-Zone Guard (Iron Rule #11: >= 184pt standby / >= 136pt recording in screen coordinates)
+    private var effectiveScreenBottomExclusion: CGFloat {
+        let winSafeBottom = window?.safeAreaInsets.bottom ?? safeAreaInsets.bottom
         let minFloor = isRecording
             ? CameraPreviewLayout.minRecordingBottomExclusion
             : CameraPreviewLayout.minStandbyBottomExclusion
-        return safeAreaInsets.bottom + max(bottomExclusionHeight, minFloor)
+        return winSafeBottom + max(bottomExclusionHeight, minFloor)
+    }
+
+    private var localMaxFocusY: CGFloat {
+        if let win = window {
+            let screenAllowedMaxY = win.bounds.height - effectiveScreenBottomExclusion
+            let converted = convert(CGPoint(x: 0, y: screenAllowedMaxY), from: win)
+            return min(bounds.height - 8, converted.y)
+        }
+        return bounds.height - effectiveScreenBottomExclusion
+    }
+
+    private var localMinFocusY: CGFloat {
+        if let win = window {
+            let screenAllowedMinY = win.safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset
+            let converted = convert(CGPoint(x: 0, y: screenAllowedMinY), from: win)
+            return max(6, converted.y)
+        }
+        return safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset
     }
 
     private func isPointInFocusAllowedZone(_ point: CGPoint) -> Bool {
         guard !isInteractionDisabled else { return false }
-        let topExclusion = safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset
-        guard point.y > topExclusion && point.y < (bounds.height - effectiveBottomExclusion) else {
+        guard point.y > localMinFocusY && point.y < localMaxFocusY else {
             return false
         }
         // Guard against tapping inside top/bottom letterbox bars when using .resizeAspect
@@ -361,8 +382,8 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         let halfH = containerHeight / 2.0
         let minX = halfW + Constants.edgeClampMargin
         let maxX = max(minX, bounds.width - halfW - Constants.edgeClampMargin)
-        let minY = safeAreaInsets.top + CameraPreviewLayout.topExclusionOffset + halfH * 0.5
-        let maxY = max(minY, bounds.height - effectiveBottomExclusion - halfH * 0.5)
+        let minY = max(halfH * 0.48, localMinFocusY + 18)
+        let maxY = max(minY, localMaxFocusY - halfH * 0.35)
 
         container.center = CGPoint(
             x: min(max(desiredCenterX, minX), maxX),
@@ -370,34 +391,49 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         )
         container.isUserInteractionEnabled = false
 
-        // Outer yellow focus square
+        // UI-06: Apple Native Optical Focus Reticle (#FFD60A crisp micro-corner frame + 4 inner crosshair ticks)
         let box = UIView(frame: CGRect(x: 0, y: 0, width: boxSize, height: boxSize))
         box.center = CGPoint(x: boxCenterX, y: boxCenterY)
-        box.layer.borderColor = UIColor.systemYellow.cgColor
-        box.layer.borderWidth = locked ? 2.0 : 1.7
-        box.layer.cornerRadius = 8
+        box.layer.borderColor = Constants.cameraYellow.cgColor
+        box.layer.borderWidth = locked ? 1.9 : 1.5
+        box.layer.cornerRadius = 2.5
         container.addSubview(box)
+
+        // 4 inward precision optical ticks at edge midpoints
+        let tLen = Constants.tickLength
+        let tThick = Constants.tickThickness
+        let tickFrames = [
+            CGRect(x: (boxSize - tThick) * 0.5, y: 0, width: tThick, height: tLen),
+            CGRect(x: (boxSize - tThick) * 0.5, y: boxSize - tLen, width: tThick, height: tLen),
+            CGRect(x: 0, y: (boxSize - tThick) * 0.5, width: tLen, height: tThick),
+            CGRect(x: boxSize - tLen, y: (boxSize - tThick) * 0.5, width: tLen, height: tThick)
+        ]
+        for tf in tickFrames {
+            let tick = UIView(frame: tf)
+            tick.backgroundColor = Constants.cameraYellow
+            box.addSubview(tick)
+        }
 
         if locked {
             // Crisp inner frame for AE/AF lock visual distinction
-            let innerBox = UIView(frame: box.bounds.insetBy(dx: 5, dy: 5))
-            innerBox.layer.borderColor = UIColor.systemYellow.withAlphaComponent(0.75).cgColor
-            innerBox.layer.borderWidth = 1.2
-            innerBox.layer.cornerRadius = 5
+            let innerBox = UIView(frame: box.bounds.insetBy(dx: 4.5, dy: 4.5))
+            innerBox.layer.borderColor = Constants.cameraYellow.withAlphaComponent(0.78).cgColor
+            innerBox.layer.borderWidth = 1.1
+            innerBox.layer.cornerRadius = 1.5
             box.addSubview(innerBox)
 
             let lockLabel = UILabel()
             lockLabel.text = " AE/AF 锁定 "
-            lockLabel.font = .systemFont(ofSize: 10, weight: .bold)
+            lockLabel.font = .systemFont(ofSize: 10, weight: .heavy)
             lockLabel.textColor = .black
-            lockLabel.backgroundColor = .systemYellow
-            lockLabel.layer.cornerRadius = 6
+            lockLabel.backgroundColor = Constants.cameraYellow
+            lockLabel.layer.cornerRadius = 4.5
             lockLabel.clipsToBounds = true
             lockLabel.sizeToFit()
             lockLabel.frame = CGRect(
-                x: boxCenterX - (lockLabel.bounds.width + 6) / 2.0,
+                x: boxCenterX - (lockLabel.bounds.width + 8) / 2.0,
                 y: box.frame.minY - 22,
-                width: lockLabel.bounds.width + 6,
+                width: lockLabel.bounds.width + 8,
                 height: 17
             )
             lockLabel.textAlignment = .center
@@ -408,27 +444,27 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         if !isEVAdjustDisabled {
             let sliderX = placeSliderOnLeft ? (sliderWidth / 2.0) : (box.frame.maxX + 16)
             let trackHeight = Constants.evTrackHeight
-            let track = UIView(frame: CGRect(x: sliderX - 1, y: boxCenterY - trackHeight / 2.0, width: 2, height: trackHeight))
-            track.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.42)
-            track.layer.cornerRadius = 1
+            let track = UIView(frame: CGRect(x: sliderX - 0.8, y: boxCenterY - trackHeight / 2.0, width: 1.6, height: trackHeight))
+            track.backgroundColor = Constants.cameraYellow.withAlphaComponent(0.42)
+            track.layer.cornerRadius = 0.8
             container.addSubview(track)
             self.evSliderTrackView = track
 
             let sunIcon = UIImageView(image: UIImage(systemName: "sun.max.fill"))
-            sunIcon.tintColor = .systemYellow
+            sunIcon.tintColor = Constants.cameraYellow
             sunIcon.contentMode = .scaleAspectFit
             sunIcon.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
             container.addSubview(sunIcon)
             self.evSunThumbView = sunIcon
 
             let evLabel = UILabel()
-            evLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
-            evLabel.textColor = .systemYellow
-            evLabel.backgroundColor = UIColor.black.withAlphaComponent(0.62)
-            evLabel.layer.cornerRadius = 5
+            evLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+            evLabel.textColor = Constants.cameraYellow
+            evLabel.backgroundColor = UIColor.black.withAlphaComponent(0.68)
+            evLabel.layer.cornerRadius = 4.5
             evLabel.clipsToBounds = true
             evLabel.textAlignment = .center
-            evLabel.frame = CGRect(x: sliderX - 24, y: track.frame.maxY + 4, width: 48, height: 16)
+            evLabel.frame = CGRect(x: sliderX - 22, y: track.frame.maxY + 4, width: 44, height: 15)
             evLabel.isHidden = (abs(currentEVBias) < Constants.evStepThreshold)
             container.addSubview(evLabel)
             self.evValueLabel = evLabel
@@ -438,10 +474,16 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
         self.activeFocusContainer = container
         updateEVSliderVisual(ev: currentEVBias)
 
-        // Snappy spring-in animation
-        container.transform = CGAffineTransform(scaleX: locked ? 1.32 : 1.22, y: locked ? 1.32 : 1.22)
+        // Snappy Apple optical spring-in + subtle confirmation pulse
+        container.transform = CGAffineTransform(scaleX: locked ? 1.28 : 1.22, y: locked ? 1.28 : 1.22)
         container.alpha = 0
-        UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
+        UIView.animate(
+            withDuration: 0.22,
+            delay: 0,
+            usingSpringWithDamping: 0.76,
+            initialSpringVelocity: 0.4,
+            options: [.curveEaseOut]
+        ) {
             container.alpha = 1
             container.transform = .identity
         }
@@ -451,11 +493,14 @@ final class PreviewContainerView: UIView, UIGestureRecognizerDelegate {
 
     private func updateEVSliderVisual(ev: Float) {
         guard let track = evSliderTrackView, let sun = evSunThumbView else { return }
-        let normalized = CGFloat((Constants.evMaxBias - min(max(ev, Constants.evMinBias), Constants.evMaxBias)) / (Constants.evMaxBias - Constants.evMinBias))
+        let clampedEV = min(max(ev, Constants.evMinBias), Constants.evMaxBias)
+        let normalized = CGFloat((Constants.evMaxBias - clampedEV) / (Constants.evMaxBias - Constants.evMinBias))
         let y = track.frame.minY + normalized * track.frame.height
         sun.center = CGPoint(x: track.center.x, y: y)
-        evValueLabel?.text = String(format: "%+.1f", ev)
-        if abs(ev) >= Constants.evStepThreshold {
+        let sunScale = CGFloat(1.0 + clampedEV * 0.08)
+        sun.transform = CGAffineTransform(scaleX: sunScale, y: sunScale)
+        evValueLabel?.text = String(format: "%+.1f", clampedEV)
+        if abs(clampedEV) >= Constants.evStepThreshold {
             evValueLabel?.isHidden = false
         }
     }

@@ -316,4 +316,62 @@ final class ScriptImportCodecTests: XCTestCase {
         XCTAssertEqual(store.scripts.map(\.content), ["最新剪贴板台词"])
         XCTAssertNil(bus.latestResult, "Superseded external URL import must not overwrite latestResult")
     }
+
+    func testDailySessionAutoStampingSameDayReplaceAndActiveScriptPinning() throws {
+        let storageURL = tempDir.appendingPathComponent("daily_session_scripts.json")
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let fixedToday = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 10, minute: 30))!
+
+        let yesterdayItems = [
+            ScriptItem(title: "昨日旧稿A", content: "昨天拍完的", sessionDate: "1228", orderIndex: 0)
+        ]
+        try ScriptImportCodec.encodeScriptsStorageJSON(yesterdayItems).write(to: storageURL, options: [.atomic])
+
+        let store = ScriptStore(
+            fileURL: storageURL,
+            userDefaults: testDefaults,
+            nowProvider: { fixedToday }
+        )
+        XCTAssertEqual(store.todaySessionDate, "1229")
+
+        // 1. Undated clipboard import automatically stamps today's session ("1229") and keeps yesterday ("1228") separate
+        let res1 = store.importFromText("#01 今日钩子一\n台词一\n#02 今日钩子二\n台词二")
+        XCTAssertEqual(res1.sessionDate, "1229")
+        XCTAssertEqual(store.scriptCount(inSession: "1229"), 2)
+        XCTAssertEqual(store.scriptCount(inSession: "1228"), 1)
+        XCTAssertEqual(store.allSessionDates.first, "1229", "Today's session must always appear first")
+
+        // 2. Manual addScript without explicit date also stamps today ("1229")
+        let added = store.addScript(title: "今日补拍三", category: "红参饮", content: "补拍第三条")
+        XCTAssertEqual(added.sessionDate, "1229")
+        XCTAssertEqual(store.scriptCount(inSession: "1229"), 3)
+
+        // 3. Active script top-pinning helper (`UI-08`): moves active script (#03) to index 0 while preserving #01, #02 order
+        let todayIndexed = store.scripts
+            .filter { store.effectiveSessionDate(for: $0) == "1229" }
+            .enumerated()
+            .map { (fullIndex: $0.offset, item: $0.element) }
+        let pinned = ScriptStore.orderedSessionQueue(
+            items: todayIndexed,
+            activeSelectedID: added.id,
+            pinActiveToTop: true
+        )
+        XCTAssertEqual(pinned.map(\.item.title), ["今日补拍三", "今日钩子一", "今日钩子二"])
+        XCTAssertEqual(pinned.first?.fullIndex, 2, "Original shoot order badge #03 is preserved even when pinned to top")
+
+        let unpinnedEditOrder = ScriptStore.orderedSessionQueue(
+            items: todayIndexed,
+            activeSelectedID: added.id,
+            pinActiveToTop: false
+        )
+        XCTAssertEqual(unpinnedEditOrder.map(\.item.title), ["今日钩子一", "今日钩子二", "今日补拍三"])
+
+        // 4. `.replaceSession("1229")` replaces ONLY today's scripts while leaving yesterday's "1228" untouched
+        let updatedBatch = ScriptImportCodec.decodeImportText("全新覆盖版今日单条")
+        let replaced = store.commitDecodedBatch(updatedBatch, replaceMode: .replaceSession("1229"))
+        XCTAssertEqual(replaced.importedCount, 1)
+        XCTAssertEqual(store.scriptCount(inSession: "1229"), 1)
+        XCTAssertEqual(store.scriptCount(inSession: "1228"), 1)
+    }
 }

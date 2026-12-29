@@ -50,6 +50,30 @@ enum CameraLensOption: String, CaseIterable, Codable, Identifiable {
         }
     }
 
+    /// Constituent device zoom -> user-facing optical equivalent multiplier (e.g. UltraWide 1.0 -> 0.5x, Tele 1.0 -> 4.0x).
+    func opticalDisplayMultiplier(telephotoBaseFactor: CGFloat = 4.0) -> CGFloat {
+        switch self {
+        case .front: return 1.0
+        case .rearUltraWide: return 0.5
+        case .rearWide, .rearWide2x: return 1.0
+        case .rearTelephoto: return max(2.0, telephotoBaseFactor)
+        }
+    }
+
+    /// Formats the live optical-equivalent zoom label for an active rear lens circle (UI-05).
+    func activeZoomBadgeLabel(
+        deviceZoomFactor: CGFloat,
+        telephotoZoomDisplay: String,
+        telephotoBaseFactor: CGFloat
+    ) -> String {
+        guard !isFront else { return "前置" }
+        if abs(deviceZoomFactor - targetZoomFactor) < 0.06 {
+            return shortLabel(telephotoZoomDisplay: telephotoZoomDisplay)
+        }
+        let displayZoom = max(0.5, deviceZoomFactor * opticalDisplayMultiplier(telephotoBaseFactor: telephotoBaseFactor))
+        return Self.formatZoomLabel(displayZoom)
+    }
+
     static func formatZoomLabel(_ factor: CGFloat) -> String {
         let rounded = (factor * 10).rounded() / 10
         if abs(rounded.rounded() - rounded) < 0.05 {

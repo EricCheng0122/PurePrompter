@@ -24,7 +24,7 @@ struct SettingsToggleRow: View {
     let title: String
     let subtitle: String
     @Binding var isOn: Bool
-    var tint: Color = .yellow
+    var tint: Color = AppleNativeTheme.cameraYellow
     var compact: Bool = true
 
     var body: some View {
@@ -193,9 +193,9 @@ struct CameraSettingsSheet: View {
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
-                        .background(settings.wbMode == mode ? Color.orange : Color.white.opacity(0.1))
+                        .background(settings.wbMode == mode ? AppleNativeTheme.cameraYellow : Color.white.opacity(0.1))
                         .foregroundColor(settings.wbMode == mode ? .black : .white)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -219,12 +219,12 @@ struct CameraSettingsSheet: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
-                        .background(isSelected ? Color.orange.opacity(0.35) : Color.white.opacity(0.08))
-                        .foregroundColor(isSelected ? .yellow : .white.opacity(0.9))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .background(isSelected ? AppleNativeTheme.cameraYellow.opacity(0.24) : Color.white.opacity(0.08))
+                        .foregroundColor(isSelected ? AppleNativeTheme.cameraYellow : .white.opacity(0.9))
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(isSelected ? Color.orange : Color.clear, lineWidth: 1.2)
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(isSelected ? AppleNativeTheme.cameraYellow : Color.clear, lineWidth: 1.15)
                         )
                     }
                     .buttonStyle(.plain)
@@ -239,13 +239,13 @@ struct CameraSettingsSheet: View {
                     Spacer()
                     Text(settings.wbMode == .auto ? "自动" : "\(Int(settings.wbKelvin))K")
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundColor(.orange)
+                        .foregroundColor(AppleNativeTheme.cameraYellow)
                 }
 
                 HStack(spacing: 8) {
                     Text("暖")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.orange)
+                        .foregroundColor(AppleNativeTheme.cameraYellow)
                     Slider(
                         value: Binding(
                             get: { settings.wbKelvin },
@@ -259,7 +259,7 @@ struct CameraSettingsSheet: View {
                         in: 3000...7500,
                         step: 50
                     )
-                    .tint(.orange)
+                    .tint(AppleNativeTheme.cameraYellow)
                     Text("冷")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.cyan)

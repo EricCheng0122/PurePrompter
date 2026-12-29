@@ -51,6 +51,7 @@ struct SmoothPrompterTextView: UIViewRepresentable {
     let voiceMatchTokenVersion: Int
     let scrollSpeed: Double // 1.0 ... 10.0 in 0.1 steps
     let resetToken: UUID
+    var isResizingHeight: Bool = false
     let onManualScrollToUTF16Offset: ((Int) -> Void)?
 
     func makeCoordinator() -> Coordinator {
@@ -81,8 +82,12 @@ struct SmoothPrompterTextView: UIViewRepresentable {
 
         let desiredTopInset: CGFloat = 18
         let desiredBottomInset = max(140, uiView.bounds.height * 0.72)
-        let insetsChanged = abs(uiView.textContainerInset.top - desiredTopInset) > 1.0
+        // CODE-05: Freeze bottomInset during active 120Hz height-drag gestures to avoid per-frame TextKit full-document relayout;
+        // update once cleanly when the drag finishes (`!isResizingHeight`).
+        let insetsChanged = !isResizingHeight && (
+            abs(uiView.textContainerInset.top - desiredTopInset) > 1.0
             || abs(uiView.textContainerInset.bottom - desiredBottomInset) > 10.0
+        )
         let widthChanged = abs(coordinator.lastWindowWidth - windowWidth) > 2.0
 
         let currentContent = script?.content ?? ""
@@ -516,6 +521,7 @@ private struct PrompterVoiceTextBridgeView: View {
     let isPausedByUser: Bool
     let scrollSpeed: Double
     let resetToken: UUID
+    let isResizingHeight: Bool
     @ObservedObject var voiceState: VoiceFollowState
     let onManualScrollToUTF16Offset: (Int) -> Void
 
@@ -537,6 +543,7 @@ private struct PrompterVoiceTextBridgeView: View {
             voiceMatchTokenVersion: voiceState.matchTokenVersion,
             scrollSpeed: scrollSpeed,
             resetToken: resetToken,
+            isResizingHeight: isResizingHeight,
             onManualScrollToUTF16Offset: onManualScrollToUTF16Offset
         )
     }
@@ -603,104 +610,127 @@ private struct PrompterStandbyModeRowView: View {
     let voiceFollowEngine: VoiceFollowEngine
     let onToggleVoiceFollow: () -> Void
 
+    private static let voiceIceCyan = Color(red: 100.0 / 255.0, green: 210.0 / 255.0, blue: 1.0)
+
+    private var isAutoRunning: Bool {
+        runtimeState.isAutoScrolling && !runtimeState.isPausedByUser && !voiceState.isEnabled && !settings.staticPrompterOnRecord
+    }
+
+    private var isAutoSelected: Bool {
+        !voiceState.isEnabled && !settings.staticPrompterOnRecord
+    }
+
     var body: some View {
         HStack(spacing: 7) {
-            Button {
-                if !voiceState.isEnabled {
-                    settings.staticPrompterOnRecord = false
-                }
-                onToggleVoiceFollow()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 12, weight: .bold))
-                    Text(voiceState.isEnabled ? voiceState.statusText : "语音跟读")
-                        .font(.system(size: 12, weight: .bold))
-                }
-                .foregroundColor(voiceState.isEnabled ? .black : .cyan)
-                .padding(.horizontal, 11)
-                .frame(height: 36)
-                .background(voiceState.isEnabled ? Color.cyan : Color.black.opacity(0.58))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.cyan.opacity(0.6), lineWidth: 1))
-            }
-
-            Button {
-                if voiceState.isEnabled {
+            // UI-03: Unified 3-Segment Apple Liquid Glass Mode Selector (`跟读 | 匀速 | 静止`)
+            HStack(spacing: 3) {
+                // Segment 1: Voice Follow
+                Button {
+                    if !voiceState.isEnabled {
+                        settings.staticPrompterOnRecord = false
+                    }
                     onToggleVoiceFollow()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text(voiceState.isEnabled ? "跟读中" : "跟读")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(voiceState.isEnabled ? .black : Self.voiceIceCyan)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(voiceState.isEnabled ? Self.voiceIceCyan : Color.clear)
+                    )
+                    .contentShape(Capsule())
                 }
-                if runtimeState.isAutoScrolling && !runtimeState.isPausedByUser {
-                    runtimeState.pauseAll()
-                } else {
-                    settings.staticPrompterOnRecord = false
-                    runtimeState.resumeAutoScroll()
-                }
-            } label: {
-                let isRunningAuto = runtimeState.isAutoScrolling && !runtimeState.isPausedByUser && !voiceState.isEnabled
-                HStack(spacing: 4) {
-                    Image(systemName: isRunningAuto ? "pause.fill" : "play.fill")
-                        .font(.system(size: 13, weight: .bold))
-                    Text(isRunningAuto ? "暂停" : "匀速")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundColor(isRunningAuto ? .black : .white)
-                .padding(.horizontal, 11)
-                .frame(height: 36)
-                .background(isRunningAuto ? Color.yellow : Color.black.opacity(0.55))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
-            }
+                .buttonStyle(.plain)
 
-            Button {
-                let nextStatic = !settings.staticPrompterOnRecord
-                settings.staticPrompterOnRecord = nextStatic
-                if nextStatic {
-                    runtimeState.pauseAll()
+                // Segment 2: Constant Auto-Scroll
+                Button {
                     if voiceState.isEnabled {
                         onToggleVoiceFollow()
                     }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: settings.staticPrompterOnRecord ? "pin.fill" : "pin")
-                        .font(.system(size: 12, weight: .bold))
-                    Text("不滚动")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundColor(settings.staticPrompterOnRecord ? .black : .white)
-                .padding(.horizontal, 11)
-                .frame(height: 36)
-                .background(settings.staticPrompterOnRecord ? Color.orange : Color.black.opacity(0.55))
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().stroke(
-                        settings.staticPrompterOnRecord ? Color.orange : Color.white.opacity(0.2),
-                        lineWidth: 1
+                    if settings.staticPrompterOnRecord {
+                        settings.staticPrompterOnRecord = false
+                        runtimeState.pauseAll()
+                    } else if runtimeState.isAutoScrolling && !runtimeState.isPausedByUser {
+                        runtimeState.pauseAll()
+                    } else {
+                        runtimeState.resumeAutoScroll()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isAutoRunning ? "pause.fill" : "play.fill")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text(isAutoRunning ? "暂停" : "匀速")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(isAutoSelected ? .black : .white.opacity(0.9))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(isAutoSelected ? AppleNativeTheme.cameraYellow : Color.clear)
                     )
-                )
-            }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
 
+                // Segment 3: Stationary / Static Mode
+                Button {
+                    let nextStatic = !settings.staticPrompterOnRecord
+                    settings.staticPrompterOnRecord = nextStatic
+                    if nextStatic {
+                        runtimeState.pauseAll()
+                        if voiceState.isEnabled {
+                            onToggleVoiceFollow()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: settings.staticPrompterOnRecord ? "pin.fill" : "pin")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("静止")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(settings.staticPrompterOnRecord ? .black : .white.opacity(0.86))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(settings.staticPrompterOnRecord ? Color.white : Color.clear)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(2.5)
+            .liquidGlassCapsule(tint: Color.black.opacity(0.32))
+
+            // Right Companion Glass Pill: Reset to Top
             Button {
                 runtimeState.triggerResetToTop()
                 voiceFollowEngine.resetToTop()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.up.to.line")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 11.5, weight: .bold))
                     Text("回顶")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                 }
                 .foregroundColor(.white)
-                .padding(.horizontal, 11)
-                .frame(height: 36)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial)
-                        .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.32)))
-                )
-                .clipShape(Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(AppleNativeTheme.glassSpecularRim, lineWidth: 0.75))
+                .padding(.horizontal, 12)
+                .frame(height: 37)
+                .liquidGlassCapsule(tint: Color.black.opacity(0.32))
+                .contentShape(Capsule())
             }
+            .buttonStyle(.plain)
         }
     }
 }
@@ -807,9 +837,9 @@ struct TeleprompterOverlayView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "arrowtriangle.right.fill")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.yellow)
+                        .foregroundColor(AppleNativeTheme.cameraYellow)
                     Rectangle()
-                        .fill(Color.yellow.opacity(0.14))
+                        .fill(AppleNativeTheme.cameraYellow.opacity(0.14))
                         .frame(height: guideHeight)
                         .cornerRadius(6)
                 }
@@ -830,6 +860,7 @@ struct TeleprompterOverlayView: View {
                     isPausedByUser: runtimeState.isPausedByUser,
                     scrollSpeed: settings.scrollSpeed,
                     resetToken: runtimeState.resetToken,
+                    isResizingHeight: liveDragHeight != nil,
                     voiceState: voiceFollowEngine.state,
                     onManualScrollToUTF16Offset: { offset in
                         voiceFollowEngine.syncCursorToUTF16Offset(offset)
@@ -867,88 +898,19 @@ struct TeleprompterOverlayView: View {
         .animation(.easeInOut(duration: 0.18), value: isRecording)
     }
 
-    // MARK: - Standby Compact Shoot-Queue Bar
-
-    private var standbyShootQueueBar: some View {
-        HStack(spacing: 6) {
-            Button(action: onPreviousScript) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white.opacity(0.9))
-                    .frame(width: 30, height: 28)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onOpenScriptList) {
-                HStack(spacing: 6) {
-                    if isCurrentScriptDone {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 7, height: 7)
-                    }
-
-                    if let badge = scriptOrderBadge, !badge.isEmpty {
-                        Text(badge)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.yellow)
-                    }
-
-                    Text(script?.title ?? "未选择口播脚本")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-
-                    if let script {
-                        Text("· \(script.estimatedDurationText)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.68))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
-                .background(Color.black.opacity(0.58))
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().stroke(
-                        isCurrentScriptDone ? Color.green.opacity(0.55) : Color.white.opacity(0.18),
-                        lineWidth: 1
-                    )
-                )
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onNextScript) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white.opacity(0.9))
-                    .frame(width: 30, height: 28)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    // MARK: - Standby Controls (Hidden During Recording)
+    // MARK: - Standby Controls (Hidden During Recording; Redundant Script-Switcher Row Removed per UI-04!)
 
     private var standbyControlsSection: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: 6) {
             // Move / Resize Handle Strip (left: drag to move entire prompter+controls; center: drag to resize height)
             ZStack {
                 // Center resize strip (drag vertically to adjust prompter box height)
                 VStack(spacing: 0) {
                     Capsule()
-                        .fill(Color.white.opacity(liveDragHeight != nil ? 0.95 : 0.6))
-                        .frame(width: 52, height: 5)
+                        .fill(liveDragHeight != nil ? AppleNativeTheme.cameraYellow : Color.white.opacity(0.58))
+                        .frame(width: 48, height: 5)
                 }
-                .frame(width: 84, height: 28)
+                .frame(width: 84, height: 26)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .global)
@@ -970,24 +932,21 @@ struct TeleprompterOverlayView: View {
                 )
 
                 HStack(spacing: 6) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         // Drag handle to move the entire prompter & prompt controls vertically
                         HStack(spacing: 3.5) {
                             Image(systemName: "arrow.up.and.down")
-                                .font(.system(size: 10.5, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                             Text(liveDragOffsetY != nil ? "拖动中" : "移动")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
                         }
-                        .foregroundColor(liveDragOffsetY != nil ? .black : .white.opacity(0.92))
+                        .foregroundColor(liveDragOffsetY != nil ? AppleNativeTheme.cameraYellow : .white.opacity(0.92))
                         .padding(.horizontal, 9)
-                        .frame(height: 26)
-                        .background(liveDragOffsetY != nil ? Color.yellow : Color.black.opacity(0.58))
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule().stroke(
-                                liveDragOffsetY != nil ? Color.yellow : Color.white.opacity(0.2),
-                                lineWidth: 1
-                            )
+                        .frame(height: 25)
+                        .liquidGlassCapsule(
+                            tint: Color.black.opacity(0.30),
+                            isHighlighted: liveDragOffsetY != nil,
+                            highlightColor: AppleNativeTheme.cameraYellow
                         )
                         .contentShape(Rectangle())
                         .gesture(
@@ -1021,14 +980,16 @@ struct TeleprompterOverlayView: View {
                                     Image(systemName: "arrow.uturn.up")
                                         .font(.system(size: 10, weight: .bold))
                                     Text("归位")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(.system(size: 11, weight: .bold, design: .rounded))
                                 }
-                                .foregroundColor(.yellow)
-                                .padding(.horizontal, 8)
-                                .frame(height: 26)
-                                .background(Color.black.opacity(0.58))
-                                .clipShape(Capsule())
-                                .overlay(Capsule().stroke(Color.yellow.opacity(0.5), lineWidth: 1))
+                                .foregroundColor(AppleNativeTheme.cameraYellow)
+                                .padding(.horizontal, 8.5)
+                                .frame(height: 25)
+                                .liquidGlassCapsule(
+                                    tint: Color.black.opacity(0.30),
+                                    isHighlighted: true,
+                                    highlightColor: AppleNativeTheme.cameraYellow
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -1037,16 +998,12 @@ struct TeleprompterOverlayView: View {
                     Spacer(minLength: 4)
                 }
             }
-            .padding(.top, 5)
-
-            // Compact Shoot-Queue Switcher moved BELOW prompt window (standby only, never pushes text away from front camera!)
-            standbyShootQueueBar
-                .frame(maxWidth: max(activeWindowWidth, 300))
+            .padding(.top, 4)
 
             // Live voice recognition feedback / honest error pill (isolated leaf subscription)
             VoiceStandbyFeedbackPillView(voiceState: voiceFollowEngine.state)
 
-            // Row 1: Voice Follow + Auto Scroll Toggle + Static + Reset to Top (isolated leaf subscription)
+            // Row 1: Unified 3-Segment Liquid Glass Mode Pill + Reset to Top
             PrompterStandbyModeRowView(
                 settings: settings,
                 runtimeState: runtimeState,
@@ -1055,7 +1012,7 @@ struct TeleprompterOverlayView: View {
                 onToggleVoiceFollow: onToggleVoiceFollow
             )
 
-            // Row 2: Symmetrical Twin Adjusters (Precision 0.1x Speed + 2pt Font Size)
+            // Row 2: Symmetrical Twin Adjusters (Hold-to-repeat 0.1x Speed + 2pt Font Size, UI-04)
             HStack(spacing: 10) {
                 // Speed Pill
                 HStack(spacing: 0) {
@@ -1067,6 +1024,7 @@ struct TeleprompterOverlayView: View {
 
                     Button {
                         settings.adjustSpeed(by: -0.1)
+                        triggerStandbyTickHaptic()
                     } label: {
                         Image(systemName: "minus")
                             .font(.system(size: 13, weight: .bold))
@@ -1074,14 +1032,16 @@ struct TeleprompterOverlayView: View {
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
+                    .buttonRepeatBehavior(.enabled)
 
                     Text(String(format: "%.1fx", settings.scrollSpeed))
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
-                        .foregroundColor(.yellow)
+                        .foregroundColor(AppleNativeTheme.cameraYellow)
                         .frame(minWidth: 42)
 
                     Button {
                         settings.adjustSpeed(by: 0.1)
+                        triggerStandbyTickHaptic()
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 13, weight: .bold))
@@ -1089,14 +1049,9 @@ struct TeleprompterOverlayView: View {
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
+                    .buttonRepeatBehavior(.enabled)
                 }
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial)
-                        .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.32)))
-                )
-                .clipShape(Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(AppleNativeTheme.glassSpecularRim, lineWidth: 0.75))
+                .liquidGlassCapsule(tint: Color.black.opacity(0.32))
 
                 // Font Size Pill
                 HStack(spacing: 0) {
@@ -1108,6 +1063,7 @@ struct TeleprompterOverlayView: View {
 
                     Button {
                         settings.adjustFontSize(by: -2)
+                        triggerStandbyTickHaptic()
                     } label: {
                         Image(systemName: "minus")
                             .font(.system(size: 13, weight: .bold))
@@ -1115,6 +1071,7 @@ struct TeleprompterOverlayView: View {
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
+                    .buttonRepeatBehavior(.enabled)
 
                     Text("\(Int(settings.fontSize))")
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -1123,6 +1080,7 @@ struct TeleprompterOverlayView: View {
 
                     Button {
                         settings.adjustFontSize(by: 2)
+                        triggerStandbyTickHaptic()
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 13, weight: .bold))
@@ -1130,17 +1088,22 @@ struct TeleprompterOverlayView: View {
                             .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
+                    .buttonRepeatBehavior(.enabled)
                 }
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial)
-                        .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.32)))
-                )
-                .clipShape(Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(AppleNativeTheme.glassSpecularRim, lineWidth: 0.75))
+                .liquidGlassCapsule(tint: Color.black.opacity(0.32))
             }
         }
         .padding(.horizontal, 10)
+        // UI-04: Prevent taps in tiny gaps between controls from piercing through to camera tap-to-focus
+        .contentShape(Rectangle())
+        .onTapGesture {}
+    }
+
+    private func triggerStandbyTickHaptic() {
+        // Iron Rule #8: strictly zero haptics during recording!
+        guard !isRecording else { return }
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred(intensity: 0.55)
     }
 
     private func updateContainerMetrics(size: CGSize) {

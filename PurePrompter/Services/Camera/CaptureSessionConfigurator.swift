@@ -63,7 +63,7 @@ final class CaptureSessionConfigurator {
         return list.isEmpty ? [.front] : list
     }
 
-    func detectPhysicalTelephotoZoomLabel(completion: @escaping (String) -> Void) {
+    func detectPhysicalTelephotoZoom(completion: @escaping (_ label: String, _ baseFactor: CGFloat) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             var detectedFactor: CGFloat?
 
@@ -92,16 +92,25 @@ final class CaptureSessionConfigurator {
                 }
             }
 
+            let resolvedFactor: CGFloat
             let label: String
             if let f = detectedFactor, f >= 1.5 && f <= 12.0 {
-                label = CameraLensOption.formatZoomLabel(f)
+                resolvedFactor = (f * 10).rounded() / 10
+                label = CameraLensOption.formatZoomLabel(resolvedFactor)
             } else {
+                resolvedFactor = 4.0
                 label = "4x"
             }
 
             DispatchQueue.main.async {
-                completion(label)
+                completion(label, resolvedFactor)
             }
+        }
+    }
+
+    func detectPhysicalTelephotoZoomLabel(completion: @escaping (String) -> Void) {
+        detectPhysicalTelephotoZoom { label, _ in
+            completion(label)
         }
     }
 
@@ -262,6 +271,16 @@ final class CaptureSessionConfigurator {
                 pts += 4_000
             } else if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
                 pts += 2_000
+            }
+            // CODE-07: Prioritize hardware Phase Detection Auto-Focus (PDAF) & binned high-sensitivity formats
+            // so close-up product pouch / bottle shots snap focus immediately without hunting.
+            if format.autoFocusSystem == .phaseDetection {
+                pts += 2_500
+            } else if format.autoFocusSystem == .contrastDetection {
+                pts += 600
+            }
+            if format.isVideoBinned {
+                pts += 300
             }
             if !format.isVideoHDRSupported {
                 pts += 500

@@ -46,6 +46,8 @@ final class MainCameraViewModel: ObservableObject {
     @Published var isRetryingSave: Bool = false
     @Published var isRecoveringClipID: UUID? = nil
     @Published var presentingClip: RecordedClipInfo? = nil
+    @Published var mediaHubLaunch: MediaHubLaunchMode? = nil
+    @Published var isFreshClipHighlighted: Bool = false
 
     @Published var showPhotosDeniedAlert: Bool = false
     @Published var showLimitedPhotosDeleteAlert: Bool = false
@@ -56,6 +58,7 @@ final class MainCameraViewModel: ObservableObject {
     private let clock: Clock
     private var toastGeneration: Int = 0
     private var toastTask: Task<Void, Never>?
+    private var freshClipHighlightTask: Task<Void, Never>?
     private var startupCameraTask: Task<Void, Never>?
     private var sequentialPhotosAuthTask: Task<Void, Never>?
     private var lastRecordTapTime: Date = .distantPast
@@ -81,6 +84,7 @@ final class MainCameraViewModel: ObservableObject {
 
     deinit {
         toastTask?.cancel()
+        freshClipHighlightTask?.cancel()
         startupCameraTask?.cancel()
         sequentialPhotosAuthTask?.cancel()
     }
@@ -102,12 +106,16 @@ final class MainCameraViewModel: ObservableObject {
         sequentialPhotosAuthTask = nil
         toastTask?.cancel()
         toastTask = nil
+        freshClipHighlightTask?.cancel()
+        freshClipHighlightTask = nil
     }
 
     func bindCallbacks(
         cameraManager: CameraManager,
         photoManager: PhotoLibraryManager,
         scriptStore: ScriptStore,
+        clipLibraryStore: ClipLibraryStore? = nil,
+        settings: CameraSettings? = nil,
         prompterRuntime: PrompterRuntimeState,
         voiceFollowEngine: VoiceFollowEngine
     ) {
@@ -152,19 +160,25 @@ final class MainCameraViewModel: ObservableObject {
             }
         }
 
-        cameraManager.onRecordingFinished = { [weak self, weak cameraManager, weak photoManager] recordingID, fileURL, duration, wasInterrupted in
-            Task { @MainActor [weak self, weak cameraManager, weak photoManager] in
+        cameraManager.onRecordingFinished = { [weak self, weak cameraManager, weak photoManager, weak scriptStore, weak clipLibraryStore, weak settings] recordingID, fileURL, duration, wasInterrupted in
+            Task { @MainActor [weak self, weak cameraManager, weak photoManager, weak scriptStore, weak clipLibraryStore, weak settings] in
                 guard let photoManager else {
                     cameraManager?.notifyBackgroundSaveCompleted()
                     return
                 }
+                let activeLens = settings?.selectedLens ?? .front
+                let scriptTitle = activeLens.isFront ? scriptStore?.activeScript?.title : nil
+                let lensTag = activeLens.statusTag(telephotoZoomDisplay: cameraManager?.telemetryModel.telephotoZoomDisplay ?? "4x")
                 self?.saveRecordedClipToPhotos(
                     cameraManager: cameraManager,
                     photoManager: photoManager,
+                    clipLibraryStore: clipLibraryStore,
                     recordingID: recordingID,
                     fileURL: fileURL,
                     duration: duration,
-                    wasInterrupted: wasInterrupted
+                    wasInterrupted: wasInterrupted,
+                    scriptTitle: scriptTitle,
+                    lensLabel: lensTag
                 )
             }
         }
@@ -214,7 +228,7 @@ final class MainCameraViewModel: ObservableObject {
         photoManager?.onSaveMetricsRecorded = nil
     }
 
-    // MARK: - Lens Switching (Generation-Guarded Against Rapid Tap Rollback Races)
+    // MARK: - Lens Switching & Active-Lens Native Zoom Reset (UI-05, Generation-Guarded Against Rapid Tap Rollback Races)
     func switchToLens(
         _ lens: CameraLensOption,
         settings: CameraSettings,
@@ -226,7 +240,15 @@ final class MainCameraViewModel: ObservableObject {
             lens,
             settings: settings,
             prompterRuntime: prompterRuntime,
-            isRecordEngaged: isRecordEngaged
+            isRecordEngaged: isRecordEngaged,
+            onResetActiveLensZoom: { [weak cameraManager] in
+                guard let cameraManager, !lens.isFront else { return false }
+                let curZoom = cameraManager.currentZoomFactor()
+                guard abs(curZoom - lens.targetZoomFactor) >= 0.06 else { return false }
+                cameraManager.resetZoomToActiveLensDefault(for: lens, smooth: true)
+                return true
+            },
+            telephotoDisplayLabel: cameraManager.telemetryModel.telephotoZoomDisplay
         ) { toLens, fromLens, onFailure in
             cameraManager.switchLens(to: toLens, from: fromLens, settings: settings, onFailure: onFailure)
         }
@@ -237,9 +259,19 @@ final class MainCameraViewModel: ObservableObject {
         settings: CameraSettings,
         prompterRuntime: PrompterRuntimeState,
         isRecordEngaged: Bool,
+        onResetActiveLensZoom: (() -> Bool)? = nil,
+        telephotoDisplayLabel: String = "4x",
         performSwitch: (_ to: CameraLensOption, _ from: CameraLensOption, _ onFailure: @escaping @Sendable (CameraLensOption) -> Void) -> Void
     ) {
-        guard settings.selectedLens != lens else { return }
+        if settings.selectedLens == lens {
+            if !lens.isFront, onResetActiveLensZoom?() == true {
+                if !isRecordEngaged {
+                    triggerStandbyHaptic(.light, isRecordEngaged: false)
+                }
+                showToast("✓ 已归位原生 \(lens.shortLabel(telephotoZoomDisplay: telephotoDisplayLabel)) 焦段", isError: false)
+            }
+            return
+        }
         let previousLens = settings.selectedLens
         lensSwitchGeneration += 1
         let activeGeneration = lensSwitchGeneration
@@ -451,25 +483,34 @@ final class MainCameraViewModel: ObservableObject {
         )
     }
 
-    // MARK: - Photos Save / Retry / Delete (FIFO Serial + RecordingID Guard)
+    // MARK: - Photos Save / Retry / Delete (FIFO Serial + RecordingID Guard + Per-Save Background Task Token)
     @discardableResult
     func saveRecordedClipToPhotos(
         cameraManager: CameraManager?,
         photoManager: any PhotoSaving,
+        clipLibraryStore: ClipLibraryStore? = nil,
         recordingID: UInt64? = nil,
         fileURL: URL,
         duration: TimeInterval,
-        wasInterrupted: Bool
+        wasInterrupted: Bool,
+        scriptTitle: String? = nil,
+        lensLabel: String? = nil
     ) -> Task<Void, Never> {
         let resolutionLabel = cameraManager?.activeResolutionLabel ?? "4K SDR"
+        // CODE-02: Acquire an independent background execution token per queued save so Take 1 finishing never kills Take 2!
+        let bgSaveToken = cameraManager?.beginBackgroundSaveTask(named: "PurePrompterQueuedPhotosSave")
         return saveRecordedClipToPhotos(
             photoSaver: photoManager,
+            clipLibraryStore: clipLibraryStore,
             recordingID: recordingID,
             fileURL: fileURL,
             duration: duration,
             wasInterrupted: wasInterrupted,
             resolutionLabel: resolutionLabel,
+            scriptTitle: scriptTitle,
+            lensLabel: lensLabel,
             onBackgroundSaveCompleted: { [weak cameraManager] in
+                cameraManager?.endBackgroundSaveTask(bgSaveToken)
                 cameraManager?.notifyBackgroundSaveCompleted()
             }
         )
@@ -478,11 +519,14 @@ final class MainCameraViewModel: ObservableObject {
     @discardableResult
     func saveRecordedClipToPhotos(
         photoSaver: any PhotoSaving,
+        clipLibraryStore: ClipLibraryStore? = nil,
         recordingID: UInt64? = nil,
         fileURL: URL,
         duration: TimeInterval,
         wasInterrupted: Bool,
         resolutionLabel: String = "4K SDR",
+        scriptTitle: String? = nil,
+        lensLabel: String? = nil,
         onBackgroundSaveCompleted: (@Sendable () -> Void)? = nil
     ) -> Task<Void, Never> {
         let resolvedRecordingID: UInt64
@@ -497,7 +541,7 @@ final class MainCameraViewModel: ObservableObject {
         }
 
         let previousTask = activeSaveTailTask
-        let jobTask = Task { [weak self, weak photoSaver] in
+        let jobTask = Task { [weak self, weak photoSaver, weak clipLibraryStore] in
             // FIFO serialization: wait for earlier stop-order save to finish before committing this take.
             if let previousTask {
                 await previousTask.value
@@ -512,7 +556,7 @@ final class MainCameraViewModel: ObservableObject {
                     duration: duration,
                     recordingID: resolvedRecordingID
                 )
-                await MainActor.run { [weak self] in
+                await MainActor.run { [weak self, weak clipLibraryStore] in
                     guard let self else { return }
                     self.isRetryingSave = false
                     if self.pendingFailedSave?.url == fileURL {
@@ -522,6 +566,15 @@ final class MainCameraViewModel: ObservableObject {
                         self.latestConfirmedRecordingID = resolvedRecordingID
                         self.latestConfirmedClip = savedClip
                     }
+                    clipLibraryStore?.registerSavedClip(
+                        localIdentifier: savedClip.id,
+                        recordedAt: savedClip.recordedAt,
+                        duration: savedClip.duration,
+                        scriptTitle: scriptTitle,
+                        resolutionLabel: resolutionLabel,
+                        lensLabel: lensLabel
+                    )
+                    self.triggerFreshClipWingHighlight()
                     let prefix = wasInterrupted ? "✓ 因中断已自动保存至相册" : "✓ 已自动存进系统相册"
                     self.showToast("\(prefix)（\(resolutionLabel)）", isError: false)
                 }
@@ -543,12 +596,33 @@ final class MainCameraViewModel: ObservableObject {
         return jobTask
     }
 
+    private func triggerFreshClipWingHighlight() {
+        freshClipHighlightTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isFreshClipHighlighted = true
+        }
+        freshClipHighlightTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                self.isFreshClipHighlighted = false
+            }
+        }
+    }
+
     @discardableResult
-    func retryFailedSave(cameraManager: CameraManager, photoManager: any PhotoSaving) -> Task<Void, Never>? {
-        retryFailedSave(
+    func retryFailedSave(
+        cameraManager: CameraManager,
+        photoManager: any PhotoSaving,
+        clipLibraryStore: ClipLibraryStore? = nil
+    ) -> Task<Void, Never>? {
+        let bgSaveToken = cameraManager.beginBackgroundSaveTask(named: "PurePrompterRetryPhotosSave")
+        return retryFailedSave(
             photoSaver: photoManager,
+            clipLibraryStore: clipLibraryStore,
             resolutionLabel: cameraManager.activeResolutionLabel,
             onBackgroundSaveCompleted: { [weak cameraManager] in
+                cameraManager?.endBackgroundSaveTask(bgSaveToken)
                 cameraManager?.notifyBackgroundSaveCompleted()
             }
         )
@@ -557,6 +631,7 @@ final class MainCameraViewModel: ObservableObject {
     @discardableResult
     func retryFailedSave(
         photoSaver: any PhotoSaving,
+        clipLibraryStore: ClipLibraryStore? = nil,
         resolutionLabel: String = "4K SDR",
         onBackgroundSaveCompleted: (@Sendable () -> Void)? = nil
     ) -> Task<Void, Never>? {
@@ -564,6 +639,7 @@ final class MainCameraViewModel: ObservableObject {
         isRetryingSave = true
         return saveRecordedClipToPhotos(
             photoSaver: photoSaver,
+            clipLibraryStore: clipLibraryStore,
             recordingID: failed.recordingID,
             fileURL: failed.url,
             duration: failed.duration,
@@ -576,15 +652,27 @@ final class MainCameraViewModel: ObservableObject {
     func recoverPendingClip(
         _ clip: PendingRecoveryClip,
         cameraManager: CameraManager,
-        photoManager: PhotoLibraryManager
+        photoManager: PhotoLibraryManager,
+        clipLibraryStore: ClipLibraryStore? = nil
     ) {
         guard isRecoveringClipID != clip.id else { return }
         isRecoveringClipID = clip.id
-        cameraManager.recoverPendingClip(clip, photoLibrary: photoManager) { [weak self] success in
-            Task { @MainActor [weak self] in
+        cameraManager.recoverPendingClip(clip, photoLibrary: photoManager) { [weak self, weak photoManager, weak clipLibraryStore] success in
+            Task { @MainActor [weak self, weak photoManager, weak clipLibraryStore] in
                 guard let self else { return }
                 self.isRecoveringClipID = nil
                 if success {
+                    if let latest = photoManager?.lastClip {
+                        clipLibraryStore?.registerSavedClip(
+                            localIdentifier: latest.id,
+                            recordedAt: latest.recordedAt,
+                            duration: latest.duration,
+                            scriptTitle: "断片抢救素材",
+                            resolutionLabel: nil,
+                            lensLabel: nil
+                        )
+                        self.triggerFreshClipWingHighlight()
+                    }
                     self.showToast("✓ 断片已抢救导入系统相册", isError: false)
                 } else {
                     self.showToast("导入失败，请检查相册完全访问权限后重试", isError: true)
@@ -595,22 +683,30 @@ final class MainCameraViewModel: ObservableObject {
 
     /// Returns `true` ONLY when the video was genuinely deleted from Photos.
     /// Respects user habit: deleting a bad take NEVER auto-resets teleprompter to top.
-    func performDeleteLastClip(photoManager: PhotoLibraryManager) async -> Bool {
+    func performDeleteLastClip(photoManager: PhotoLibraryManager, clipLibraryStore: ClipLibraryStore? = nil) async -> Bool {
+        let deletedID = latestConfirmedClip?.id ?? photoManager.lastClip?.id
         let result = await photoManager.deleteLastClip()
-        return handleDeleteClipResult(result, deletedClipID: latestConfirmedClip?.id)
+        return handleDeleteClipResult(result, deletedClipID: deletedID, clipLibraryStore: clipLibraryStore)
     }
 
     /// Deletes a specific confirmed clip (e.g. the exact clip currently open in `LastClipPlayerView`).
-    func performDeleteClip(_ clip: RecordedClipInfo, photoManager: PhotoLibraryManager) async -> Bool {
+    func performDeleteClip(_ clip: RecordedClipInfo, photoManager: PhotoLibraryManager, clipLibraryStore: ClipLibraryStore? = nil) async -> Bool {
         let result = await photoManager.deleteClip(clip)
-        return handleDeleteClipResult(result, deletedClipID: clip.id)
+        return handleDeleteClipResult(result, deletedClipID: clip.id, clipLibraryStore: clipLibraryStore)
     }
 
-    private func handleDeleteClipResult(_ result: DeleteClipResult, deletedClipID: String?) -> Bool {
+    private func handleDeleteClipResult(
+        _ result: DeleteClipResult,
+        deletedClipID: String?,
+        clipLibraryStore: ClipLibraryStore? = nil
+    ) -> Bool {
         switch result {
         case .deleted:
-            if let deletedClipID, latestConfirmedClip?.id == deletedClipID {
-                latestConfirmedClip = nil
+            if let deletedClipID {
+                if latestConfirmedClip?.id == deletedClipID {
+                    latestConfirmedClip = nil
+                }
+                clipLibraryStore?.removeClips(localIdentifiers: [deletedClipID])
             }
             showToast("🗑 已从相册删除废片，随时重拍", isError: false)
             return true

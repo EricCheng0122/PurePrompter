@@ -50,15 +50,15 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>原感提词需要访问前后置摄像头，以原生 4K 60fps SDR 画质录制口播与产品实拍视频。</string>
+	<string>原感相机需要访问前后置摄像头，以原生 4K 60fps SDR 画质录制口播与产品实拍视频。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>原感提词需要访问麦克风（含大疆等 Type-C 外接麦与蓝牙耳机）进行录制与实时音量电平监测。</string>
+	<string>原感相机需要访问麦克风（含大疆等 Type-C 外接麦与蓝牙耳机）进行录制与实时音量电平监测。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>原感提词需要将录制的 4K 原画视频直接保存到系统相册。</string>
+	<string>原感相机需要将录制的 4K 原画视频直接保存到系统相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>原感提词需要访问系统相册，以支持录完即存、快捷回看及一键删除刚拍废片。</string>
+	<string>原感相机需要访问系统相册，以支持录完即存、片场成片图库浏览、胶片带快捷回看及一键删除废片。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>原感提词需要离线语音识别权限，用于在口播时自动跟随演员说的台词滚动提词器。</string>
+	<string>原感相机需要离线语音识别权限，用于在口播时自动跟随演员说的台词滚动提词器。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

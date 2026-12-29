@@ -14,6 +14,9 @@ struct IndexedSpeechToken: Equatable {
 /// and bounded per-instance pinyin caches (zero lock when used on `speechQueue`).
 final class MandarinSpeechTokenizer {
     private static let compiledPolyphoneOverrides: [(chars: [Character], pinyins: [String])] = [
+        ("朴雪", ["pu", "xue"]),
+        ("黄芪", ["huang", "qi"]),
+        ("枸杞", ["gou", "qi"]),
         ("红参", ["hong", "shen"]),
         ("人参", ["ren", "shen"]),
         ("西洋参", ["xi", "yang", "shen"]),
@@ -21,10 +24,17 @@ final class MandarinSpeechTokenizer {
         ("海参", ["hai", "shen"]),
         ("丹参", ["dan", "shen"]),
         ("阿胶", ["e", "jiao"]),
+        ("血红蛋白", ["xue", "hong", "dan", "bai"]),
+        ("气血", ["qi", "xue"]),
+        ("补气血", ["bu", "qi", "xue"]),
+        ("补血", ["bu", "xue"]),
+        ("贫血", ["pin", "xue"]),
+        ("血脂", ["xue", "zhi"]),
+        ("囤货", ["tun", "huo"]),
+        ("囤够", ["tun", "gou"]),
         ("薄荷", ["bo", "he"]),
         ("便秘", ["bian", "mi"]),
         ("咀嚼", ["ju", "jue"]),
-        ("血脂", ["xue", "zhi"]),
         ("调理", ["tiao", "li"]),
         ("重磅", ["zhong", "bang"]),
         ("重要", ["zhong", "yao"]),
@@ -40,6 +50,11 @@ final class MandarinSpeechTokenizer {
     private static let unitAliasTable: [String: [(Character, String)]] = [
         "ml": [("毫", "hao"), ("升", "sheng")],
         "mg": [("毫", "hao"), ("克", "ke")],
+        "ug": [("微", "wei"), ("克", "ke")],
+        "mcg": [("微", "wei"), ("克", "ke")],
+        "μg": [("微", "wei"), ("克", "ke")],
+        "µg": [("微", "wei"), ("克", "ke")],
+        "iu": [("国", "guo"), ("际", "ji"), ("单", "dan"), ("位", "wei")],
         "g": [("克", "ke")],
         "kg": [("千", "qian"), ("克", "ke")],
         "l": [("升", "sheng")],
@@ -158,11 +173,15 @@ final class MandarinSpeechTokenizer {
                     }
                 }
 
-                // Detect year context (e.g. `2026年`, `1998年`) so 4-digit years are always read digit-by-digit
+                // Detect year context (e.g. `2026年`, `1998年`, `2000年`) vs quantity context (`2000mg`, `2000元`, `2500ml`)
                 var isYearContext = false
+                var allowImplicitYear = true
                 if !hasDecimal && !isPercent && numberStr.count == 4 && endUTF16 < displayLen {
-                    if nsDisplay.character(at: endUTF16) == 0x5E74 { // '年'
+                    let followingUnit = nsDisplay.character(at: endUTF16)
+                    if followingUnit == 0x5E74 { // '年'
                         isYearContext = true
+                    } else if Self.isQuantityContextFollowUnit(followingUnit) {
+                        allowImplicitYear = false
                     }
                 }
 
@@ -170,6 +189,7 @@ final class MandarinSpeechTokenizer {
                     numberString: numberStr,
                     isPercent: isPercent,
                     isYearOrSerial: isYearContext,
+                    allowImplicitYearHeuristic: allowImplicitYear,
                     utf16Start: pt.utf16Offset,
                     utf16End: endUTF16,
                     into: &tokens
@@ -179,8 +199,8 @@ final class MandarinSpeechTokenizer {
                 continue
             }
 
-            // 3. Contiguous Latin letters (half-width or full-width, e.g. ml, ML, mg, G, mAh, kcal, kJ, L, VC, DHA)
-            if Self.isASCIILetter(normChar) {
+            // 3. Contiguous Latin letters / micro unit prefix (half-width or full-width, e.g. ml, ML, mg, μg, mcg, IU, G, mAh)
+            if Self.isUnitOrLatinLetter(normChar) {
                 var j = i + 1
                 var rawWord = String(normChar)
                 var endUTF16 = pt.utf16Offset + pt.utf16Length
@@ -350,6 +370,12 @@ final class MandarinSpeechTokenizer {
         return ch
     }
 
+    private struct SpokenSyllableSpec {
+        let char: Character
+        let py: String
+        let altPy: String?
+    }
+
     static func appendWordAlias(
         _ pairs: [(Character, String)],
         utf16Start: Int,
@@ -368,11 +394,31 @@ final class MandarinSpeechTokenizer {
         }
     }
 
-    /// Expands Arabic numerals (`99`, `100`, `3.5`, `100%`, `10000`) into Chinese spoken syllables so script & speech match bidirectionally.
+    private static func appendSyllableSpecs(
+        _ specs: [SpokenSyllableSpec],
+        utf16Start: Int,
+        utf16End: Int,
+        into tokens: inout [IndexedSpeechToken]
+    ) {
+        for spec in specs {
+            tokens.append(IndexedSpeechToken(
+                char: spec.char,
+                pinyin: spec.py,
+                fuzzyPinyin: normalizeFuzzyPinyin(spec.py),
+                altPinyin: spec.altPy,
+                utf16Offset: utf16Start,
+                utf16EndOffset: utf16End
+            ))
+        }
+    }
+
+    /// Expands Arabic numerals (`2`, `99`, `2000mg`, `3.5`, `100%`, `10000`) into Chinese spoken syllables
+    /// with `er` / `liang` bidirectional altPinyin support for `2` (`2支` <-> `两支`, `2000mg` <-> `两千毫克`).
     static func appendExpandedNumberTokens(
         numberString: String,
         isPercent: Bool,
         isYearOrSerial: Bool = false,
+        allowImplicitYearHeuristic: Bool = true,
         utf16Start: Int,
         utf16End: Int,
         into tokens: inout [IndexedSpeechToken]
@@ -385,8 +431,12 @@ final class MandarinSpeechTokenizer {
         let intPart = String(parts[0])
         let fracPart = parts.count > 1 ? String(parts[1]) : nil
 
-        let spokenInt = expandIntegerToChinese(intPart, isYearOrSerial: isYearOrSerial)
-        appendWordAlias(spokenInt, utf16Start: utf16Start, utf16End: utf16End, into: &tokens)
+        let spokenIntSpecs = expandIntegerToSyllableSpecs(
+            intPart,
+            isYearOrSerial: isYearOrSerial,
+            allowImplicitYearHeuristic: allowImplicitYearHeuristic && (fracPart == nil || fracPart!.isEmpty) && !isPercent
+        )
+        appendSyllableSpecs(spokenIntSpecs, utf16Start: utf16Start, utf16End: utf16End, into: &tokens)
 
         if let fracPart, !fracPart.isEmpty {
             appendWordAlias([("点", "dian")], utf16Start: utf16Start, utf16End: utf16End, into: &tokens)
@@ -399,55 +449,91 @@ final class MandarinSpeechTokenizer {
     }
 
     /// Expands an integer digit string into spoken Chinese characters & pinyin.
-    /// - Years (`2026`, or `isYearOrSerial == true`), leading-zero codes (`05`, `008`), and 10+ digit serial/phone numbers read digit-by-digit.
-    /// - 1–9 digit quantities read using standard Chinese 十/百/千/万/亿 grouping (e.g. `10000` -> `一万`, `12500` -> `一万二千五百`).
+    /// - Years (`2026`, or explicit `2000年` where `isYearOrSerial == true`), leading-zero codes (`05`, `008`),
+    ///   and 10+ digit serial/phone numbers read digit-by-digit.
+    /// - Round thousands like `2000` (when `isYearOrSerial == false`) and 1–9 digit quantities read using standard
+    ///   Chinese 十/百/千/万/亿 grouping (`2000` -> `二千` with `altPinyin = "liang"` for `两千`).
     static func expandIntegerToChinese(_ digits: String, isYearOrSerial: Bool = false) -> [(Character, String)] {
+        expandIntegerToSyllableSpecs(
+            digits,
+            isYearOrSerial: isYearOrSerial,
+            allowImplicitYearHeuristic: true
+        ).map { ($0.char, $0.py) }
+    }
+
+    private static func expandIntegerToSyllableSpecs(
+        _ digits: String,
+        isYearOrSerial: Bool,
+        allowImplicitYearHeuristic: Bool
+    ) -> [SpokenSyllableSpec] {
         guard !digits.isEmpty else { return [] }
-        // Years, leading-zero serials, or 10+ digit numbers (e.g. phone/order IDs): read digit-by-digit
+        let isImplicit20xxYear = allowImplicitYearHeuristic
+            && digits.count == 4
+            && digits.hasPrefix("20")
+            && !digits.hasSuffix("00")
+
         if isYearOrSerial
             || digits.count >= 10
-            || (digits.count == 4 && digits.hasPrefix("20"))
+            || isImplicit20xxYear
             || (digits.count > 1 && digits.hasPrefix("0")) {
             return digits.compactMap { ch in
                 guard let d = ch.wholeNumberValue, d >= 0 && d <= 9 else { return nil }
-                return chineseDigitMap[d]
+                let pair = chineseDigitMap[d]
+                return SpokenSyllableSpec(char: pair.char, py: pair.py, altPy: nil)
             }
         }
         guard let value = Int(digits) else { return [] }
-        if value == 0 { return [chineseDigitMap[0]] }
+        if value == 0 {
+            let zero = chineseDigitMap[0]
+            return [SpokenSyllableSpec(char: zero.char, py: zero.py, altPy: nil)]
+        }
+        // Standalone quantity `2` (e.g. `2支`, `2盒`, `2袋`, `2倍`) is almost universally spoken as `两` (`liang`)
+        if value == 2 {
+            return [SpokenSyllableSpec(char: "二", py: "er", altPy: "liang")]
+        }
 
         if value < 10_000 {
-            return expandUnderTenThousand(value, forceLeadingOneForTens: false)
+            return expandUnderTenThousandSpecs(value, forceLeadingOneForTens: false)
         }
 
         let yi = value / 100_000_000
         let wan = (value % 100_000_000) / 10_000
         let rem = value % 10_000
 
-        var out: [(Character, String)] = []
+        var out: [SpokenSyllableSpec] = []
         if yi > 0 {
-            out.append(contentsOf: expandUnderTenThousand(yi, forceLeadingOneForTens: false))
-            out.append(("亿", "yi"))
+            if yi == 2 {
+                out.append(SpokenSyllableSpec(char: "二", py: "er", altPy: "liang"))
+            } else {
+                out.append(contentsOf: expandUnderTenThousandSpecs(yi, forceLeadingOneForTens: false))
+            }
+            out.append(SpokenSyllableSpec(char: "亿", py: "yi", altPy: nil))
         }
         if wan > 0 {
             if yi > 0 && wan < 1000 {
-                out.append(chineseDigitMap[0])
+                let z = chineseDigitMap[0]
+                out.append(SpokenSyllableSpec(char: z.char, py: z.py, altPy: nil))
             }
-            out.append(contentsOf: expandUnderTenThousand(wan, forceLeadingOneForTens: yi > 0))
-            out.append(("万", "wan"))
+            if wan == 2 && yi == 0 {
+                out.append(SpokenSyllableSpec(char: "二", py: "er", altPy: "liang"))
+            } else {
+                out.append(contentsOf: expandUnderTenThousandSpecs(wan, forceLeadingOneForTens: yi > 0))
+            }
+            out.append(SpokenSyllableSpec(char: "万", py: "wan", altPy: nil))
         }
         if rem > 0 {
             if (yi > 0 || wan > 0) && rem < 1000 {
-                out.append(chineseDigitMap[0])
+                let z = chineseDigitMap[0]
+                out.append(SpokenSyllableSpec(char: z.char, py: z.py, altPy: nil))
             }
-            out.append(contentsOf: expandUnderTenThousand(rem, forceLeadingOneForTens: yi > 0 || wan > 0))
+            out.append(contentsOf: expandUnderTenThousandSpecs(rem, forceLeadingOneForTens: yi > 0 || wan > 0))
         }
         return out
     }
 
-    private static func expandUnderTenThousand(_ value: Int, forceLeadingOneForTens: Bool) -> [(Character, String)] {
+    private static func expandUnderTenThousandSpecs(_ value: Int, forceLeadingOneForTens: Bool) -> [SpokenSyllableSpec] {
         guard value > 0 && value < 10_000 else { return [] }
-        var out: [(Character, String)] = []
+        var out: [SpokenSyllableSpec] = []
         let thousands = value / 1000
         let hundreds = (value % 1000) / 100
         let tens = (value % 100) / 10
@@ -455,33 +541,41 @@ final class MandarinSpeechTokenizer {
 
         var needZero = false
         if thousands > 0 {
-            out.append(chineseDigitMap[thousands])
-            out.append(("千", "qian"))
+            let p = chineseDigitMap[thousands]
+            // `2000` -> `两千` / `二千`
+            out.append(SpokenSyllableSpec(char: p.char, py: p.py, altPy: thousands == 2 ? "liang" : nil))
+            out.append(SpokenSyllableSpec(char: "千", py: "qian", altPy: nil))
         }
         if hundreds > 0 {
-            out.append(chineseDigitMap[hundreds])
-            out.append(("百", "bai"))
+            let p = chineseDigitMap[hundreds]
+            // `200` -> `两百` / `二百`
+            out.append(SpokenSyllableSpec(char: p.char, py: p.py, altPy: hundreds == 2 ? "liang" : nil))
+            out.append(SpokenSyllableSpec(char: "百", py: "bai", altPy: nil))
         } else if thousands > 0 && (tens > 0 || ones > 0) {
             needZero = true
         }
         if tens > 0 {
             if needZero {
-                out.append(chineseDigitMap[0])
+                let z = chineseDigitMap[0]
+                out.append(SpokenSyllableSpec(char: z.char, py: z.py, altPy: nil))
                 needZero = false
             }
             let omitOne = !forceLeadingOneForTens && thousands == 0 && hundreds == 0 && tens == 1
             if !omitOne {
-                out.append(chineseDigitMap[tens])
+                let p = chineseDigitMap[tens]
+                out.append(SpokenSyllableSpec(char: p.char, py: p.py, altPy: nil))
             }
-            out.append(("十", "shi"))
+            out.append(SpokenSyllableSpec(char: "十", py: "shi", altPy: nil))
         } else if hundreds > 0 && ones > 0 {
             needZero = true
         }
         if ones > 0 {
             if needZero {
-                out.append(chineseDigitMap[0])
+                let z = chineseDigitMap[0]
+                out.append(SpokenSyllableSpec(char: z.char, py: z.py, altPy: nil))
             }
-            out.append(chineseDigitMap[ones])
+            let p = chineseDigitMap[ones]
+            out.append(SpokenSyllableSpec(char: p.char, py: p.py, altPy: nil))
         }
         return out
     }
@@ -582,5 +676,39 @@ final class MandarinSpeechTokenizer {
     static func isASCIILetter(_ ch: Character) -> Bool {
         guard let ascii = ch.asciiValue else { return false }
         return (ascii >= 65 && ascii <= 90) || (ascii >= 97 && ascii <= 122)
+    }
+
+    static func isUnitOrLatinLetter(_ ch: Character) -> Bool {
+        if isASCIILetter(ch) { return true }
+        return ch == "μ" || ch == "µ"
+    }
+
+    private static func isQuantityContextFollowUnit(_ utf16Unit: unichar) -> Bool {
+        // ASCII letters (e.g. mg, ml, g, ug, kcal), micro sign (μ/µ), or common Chinese measure/currency characters
+        if (utf16Unit >= 65 && utf16Unit <= 90) || (utf16Unit >= 97 && utf16Unit <= 122) {
+            return true
+        }
+        if utf16Unit == 0x03BC || utf16Unit == 0x00B5 || utf16Unit == 0x20 { // μ, µ, space before unit
+            return true
+        }
+        switch utf16Unit {
+        case 0x5143, // 元
+             0x5757, // 块
+             0x6BEB, // 毫
+             0x5FAE, // 微
+             0x514B, // 克
+             0x5347, // 升
+             0x652F, // 支
+             0x76D2, // 盒
+             0x888B, // 袋
+             0x74F6, // 瓶
+             0x500D, // 倍
+             0x7C92, // 粒
+             0x7247, // 片
+             0x6761: // 条
+            return true
+        default:
+            return false
+        }
     }
 }
