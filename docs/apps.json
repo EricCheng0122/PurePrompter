@@ -18,6 +18,15 @@
       "category": "photo-video",
       "versions": [
         {
+          "version": "2.1.3",
+          "buildVersion": "50",
+          "date": "2026-12-29T09:37:15+08:00",
+          "localizedDescription": "原感相机 v2.1.3 更新：详见 GitHub Release 说明。",
+          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v2.1.3/PurePrompter.ipa",
+          "size": 4213823,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.1.2",
           "buildVersion": "46",
           "date": "2026-12-28T16:41:21+08:00",
@@ -96,15 +105,6 @@
           "localizedDescription": "1. 修复电子水平仪在录音会话下无震动问题（解锁 iOS 待机触觉反馈，录影仍 100% 禁震）；\n2. 水平仪震动强度与 ±0.8° 磁吸手感优化；\n3. 包含 v1.5.0 双轴电子水平仪、顶部直达胶囊与独立偏好设置页。",
           "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v1.5.1/PurePrompter.ipa",
           "size": 714836,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.4.2",
-          "buildVersion": "24",
-          "date": "2026-12-14T17:47:00+08:00",
-          "localizedDescription": "4K 60fps 88Mbps / 1080P 60fps 35Mbps 纯 IPPP 高码率 HEVC、最宽前置视角、严格音画同步与秒开录。",
-          "downloadURL": "https://github.com/EricCheng0122/PurePrompter/releases/download/v1.4.2/PurePrompter.ipa",
-          "size": 672116,
           "minOSVersion": "17.0"
         }
       ],
