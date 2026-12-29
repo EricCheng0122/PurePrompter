@@ -111,6 +111,50 @@ enum TimecodeFormatter {
     }
 }
 
+/// True 9:16 viewfinder frame calculator (UI-01).
+/// Positions the 9:16 recorded frame cleanly below the 28pt Liquid Glass top bar on 19.55:9 screens (e.g. iPhone 17 Pro Max)
+/// so top status pills never sit across the actor's forehead and the 12pt-rounded Tally border wraps the exact recorded frame,
+/// while degrading gracefully to centered/full height on shorter 16:9 screens.
+struct CameraViewfinderGeometry: Equatable {
+    let width: CGFloat
+    let height: CGFloat
+    let topOffset: CGFloat
+    let cornerRadius: CGFloat
+
+    static func compute(
+        screenSize: CGSize,
+        safeTop: CGFloat,
+        safeBottom: CGFloat
+    ) -> CameraViewfinderGeometry {
+        let screenW = max(1, screenSize.width)
+        let screenH = max(1, screenSize.height)
+
+        let rawHeight = screenW * (16.0 / 9.0)
+        let frameW: CGFloat
+        let frameH: CGFloat
+        if rawHeight <= screenH {
+            frameW = screenW
+            frameH = rawHeight
+        } else {
+            frameH = screenH
+            frameW = screenH * (9.0 / 16.0)
+        }
+
+        // Sit cleanly 4pt below the top status bar (`safeTop + 4 + 30 + 4 = safeTop + 38`) when vertical letterbox space permits
+        let desiredTop = safeTop + 38.0
+        let maxTopWithoutClipping = max(0, screenH - frameH)
+        let topY = min(desiredTop, maxTopWithoutClipping)
+        let hasLetterboxMargins = (screenH - frameH) >= 24.0
+
+        return CameraViewfinderGeometry(
+            width: frameW,
+            height: frameH,
+            topOffset: topY,
+            cornerRadius: hasLetterboxMargins ? 12.0 : 0.0
+        )
+    }
+}
+
 /// Focus exclusion zone policy for `CameraPreviewView`.
 /// Strictly honors Iron Rule #11 guardrails: standby >= 184pt, recording >= 136pt.
 enum CameraPreviewLayout {

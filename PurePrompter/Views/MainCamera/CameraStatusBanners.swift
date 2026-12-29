@@ -21,7 +21,7 @@ struct BottomCornerTelemetryView: View {
     }
 
     var body: some View {
-        if hasLeftBadges || telemetry.hasStorageEstimate {
+        if hasLeftBadges {
             HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     if telemetry.isAEAFLocked {
@@ -39,12 +39,13 @@ struct BottomCornerTelemetryView: View {
                         Button(action: onTapEV) {
                             Text(String(format: "EV%+.1f", telemetry.currentEVOffset))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.yellow)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3.5)
-                                .background(Color.black.opacity(0.54))
-                                .clipShape(Capsule())
-                                .overlay(Capsule().stroke(Color.yellow.opacity(0.6), lineWidth: 0.9))
+                                .foregroundColor(AppleNativeTheme.cameraYellow)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .liquidGlassCapsule(
+                                    isHighlighted: true,
+                                    highlightColor: AppleNativeTheme.cameraYellow
+                                )
                         }
                         .buttonStyle(.plain)
                     }
@@ -57,12 +58,10 @@ struct BottomCornerTelemetryView: View {
                                 Text(safetyGuideMode != .none ? safetyGuideMode.label : "网格")
                                     .font(.system(size: 10, weight: .semibold))
                             }
-                            .foregroundColor(.white.opacity(0.9))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Color.black.opacity(0.5))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .liquidGlassCapsule()
                         }
                         .buttonStyle(.plain)
                     }
@@ -75,8 +74,8 @@ struct BottomCornerTelemetryView: View {
                                 .font(.system(size: 10, weight: .bold))
                         }
                         .foregroundColor(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(telemetry.thermalState == .critical ? Color.red.opacity(0.9) : Color.orange.opacity(0.85))
                         .clipShape(Capsule())
                         .allowsHitTesting(false)
@@ -84,28 +83,6 @@ struct BottomCornerTelemetryView: View {
                 }
 
                 Spacer(minLength: 4)
-
-                // Bottom-Right: Always-Visible Remaining Recording Time (both standby and recording; zero battery icon)
-                if telemetry.hasStorageEstimate {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "internaldrive")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(TimecodeFormatter.formatRemainingMinutes(telemetry.remainingMinutes))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    }
-                    .foregroundColor(telemetry.isLowStorage ? .orange : .white.opacity(0.9))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(telemetry.isLowStorage ? Color.orange.opacity(0.24) : Color.black.opacity(0.54))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(
-                            telemetry.isLowStorage ? Color.orange.opacity(0.75) : Color.white.opacity(0.16),
-                            lineWidth: 0.9
-                        )
-                    )
-                    .allowsHitTesting(false)
-                }
             }
         }
     }
@@ -114,14 +91,41 @@ struct BottomCornerTelemetryView: View {
         HStack(spacing: 3) {
             Image(systemName: "lock.fill")
                 .font(.system(size: 9, weight: .bold))
-            Text("AE/AF锁")
+            Text(isRecording ? "AE/AF锁" : "AE/AF锁 ×")
                 .font(.system(size: 10, weight: .heavy))
         }
         .foregroundColor(.black)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3.5)
-        .background(Color.yellow)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(AppleNativeTheme.cameraYellow)
         .clipShape(Capsule())
+    }
+}
+
+// MARK: - Isolated Compact Remaining Storage Pill (Swapped down next to Lens Switcher Bar per UI-02!)
+struct RemainingStoragePillView: View {
+    @ObservedObject var telemetry: CameraTelemetryModel
+
+    var body: some View {
+        if telemetry.hasStorageEstimate {
+            HStack(spacing: 4) {
+                Image(systemName: "internaldrive")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .opacity(0.82)
+                Text(TimecodeFormatter.formatRemainingMinutes(telemetry.remainingMinutes))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .foregroundColor(telemetry.isLowStorage ? .orange : .white.opacity(0.88))
+            .padding(.horizontal, 9)
+            .frame(height: 36)
+            .liquidGlassCapsule(
+                tint: telemetry.isLowStorage ? Color.orange.opacity(0.24) : Color.black.opacity(0.26),
+                isHighlighted: telemetry.isLowStorage,
+                highlightColor: .orange
+            )
+            .allowsHitTesting(false)
+        }
     }
 }
 
@@ -158,19 +162,28 @@ struct LensSwitcherBarView: View {
                         )
                         .foregroundColor(isSelected ? AppleNativeTheme.cameraYellow : .white.opacity(0.9))
                     } else {
-                        Text(lens.shortLabel(telephotoZoomDisplay: telemetry.telephotoZoomDisplay))
-                            .font(.system(size: isSelected ? 12.5 : 11, weight: isSelected ? .bold : .semibold, design: .rounded))
+                        let badgeText = isSelected
+                            ? lens.activeZoomBadgeLabel(
+                                deviceZoomFactor: telemetry.currentDeviceZoomFactor,
+                                telephotoZoomDisplay: telemetry.telephotoZoomDisplay,
+                                telephotoBaseFactor: telemetry.telephotoBaseFactor
+                            )
+                            : lens.shortLabel(telephotoZoomDisplay: telemetry.telephotoZoomDisplay)
+                        Text(badgeText)
+                            .font(.system(size: isSelected ? 12 : 10.5, weight: isSelected ? .heavy : .semibold, design: .rounded))
                             .monospacedDigit()
-                            .frame(width: isSelected ? 36 : 30, height: isSelected ? 36 : 30)
+                            .lineLimit(1)
+                            .padding(.horizontal, isSelected ? 5 : 0)
+                            .frame(minWidth: isSelected ? 34 : 28, minHeight: isSelected ? 34 : 28)
                             .background(
-                                Circle()
-                                    .fill(isSelected ? Color.black.opacity(0.58) : Color.black.opacity(0.24))
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? Color.black.opacity(0.65) : Color.black.opacity(0.24))
                             )
                             .overlay(
-                                Circle()
+                                Capsule(style: .continuous)
                                     .strokeBorder(
-                                        isSelected ? AppleNativeTheme.cameraYellow.opacity(0.8) : Color.white.opacity(0.12),
-                                        lineWidth: isSelected ? 1.1 : 0.6
+                                        isSelected ? AppleNativeTheme.cameraYellow.opacity(0.85) : Color.white.opacity(0.12),
+                                        lineWidth: isSelected ? 1.15 : 0.6
                                     )
                             )
                             .foregroundColor(isSelected ? AppleNativeTheme.cameraYellow : .white.opacity(0.92))
@@ -381,52 +394,96 @@ struct PermissionErrorOverlayView: View {
     }
 }
 
-// MARK: - Safe Quick Review Last Clip Pill
-struct LastClipReviewPillView: View {
-    let clip: RecordedClipInfo
+// MARK: - Symmetrical Left Wing: Media Library / Latest Clip Capsule (126x42pt — Pairs 1:1 with Right Hide-Prompter Wing!)
+struct MediaLibraryWingButton: View {
+    let latestClip: RecordedClipInfo?
+    let isFreshHighlight: Bool
     let onTap: () -> Void
+
+    private static let opticalGreen = Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0)
+    static let wingWidth: CGFloat = 126
+    static let wingHeight: CGFloat = 42
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 10) {
-                if let thumb = clip.thumbnail {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 36, height: 36)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.white)
-                                .shadow(radius: 2)
-                        )
-                } else {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title2)
-                        .foregroundColor(.yellow)
+            HStack(spacing: 8) {
+                ZStack {
+                    if let thumb = latestClip?.thumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.white.opacity(0.14)
+                        Image(systemName: "film.stack")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(AppleNativeTheme.cameraYellow)
+                    }
                 }
+                .frame(width: 34, height: 34)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("已存相册 · 点击精准复盘 / 删废片")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
+                    Text(isFreshHighlight ? "刚存相册" : "成片库")
+                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                        .foregroundColor(isFreshHighlight ? AppleNativeTheme.cameraYellow : .white)
                         .lineLimit(1)
-                    Text("刚拍时长 \(TimecodeFormatter.formatClipDuration(clip.duration))")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.75))
+
+                    if let clip = latestClip {
+                        Text("\(GalleryDurationFormatter.formatCompact(clip.duration)) ›")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Self.opticalGreen)
+                            .lineLimit(1)
+                    } else {
+                        Text("浏览 ›")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.7))
+                            .lineLimit(1)
+                    }
                 }
 
-                Spacer(minLength: 4)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white.opacity(0.7))
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 50)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .liquidGlassCard(cornerRadius: 16, tint: Color.black.opacity(0.32))
+            .padding(.leading, 4)
+            .padding(.trailing, 10)
+            .frame(width: Self.wingWidth, height: Self.wingHeight)
+            .liquidGlassCapsule(
+                tint: Color.black.opacity(0.30),
+                isHighlighted: isFreshHighlight,
+                highlightColor: AppleNativeTheme.cameraYellow
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Symmetrical Right Wing: Large Easy-to-Tap Hide/Show Teleprompter Capsule (126x42pt — Pairs 1:1 with Left Wing!)
+struct PrompterVisibilityWingButton: View {
+    let isPrompterHidden: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 6) {
+                Image(systemName: isPrompterHidden ? "eye.fill" : "eye.slash.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(AppleNativeTheme.cameraYellow)
+                Text(isPrompterHidden ? "显示提词" : "隐藏提词")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundColor(isPrompterHidden ? AppleNativeTheme.cameraYellow : .white)
+                    .lineLimit(1)
+            }
+            .frame(
+                width: MediaLibraryWingButton.wingWidth,
+                height: MediaLibraryWingButton.wingHeight
+            )
+            .liquidGlassCapsule(
+                tint: Color.black.opacity(0.30),
+                isHighlighted: isPrompterHidden,
+                highlightColor: AppleNativeTheme.cameraYellow
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }

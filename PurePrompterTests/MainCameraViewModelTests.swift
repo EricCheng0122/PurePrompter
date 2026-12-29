@@ -1,4 +1,6 @@
 import XCTest
+import Combine
+import UIKit
 import os
 @testable import PurePrompter
 
@@ -317,5 +319,133 @@ final class MainCameraViewModelTests: XCTestCase {
         photoManager.commitSavedClipIfLatest(clipA)
         XCTAssertEqual(photoManager.lastClip?.id, "asset-B")
         XCTAssertEqual(photoManager.lastClip?.recordingID, 2)
+    }
+
+    // 9. CODE-02: Token-keyed background task pool keeps background execution alive until ALL concurrent queued saves finish
+    func testRefCountedBackgroundOperationPoolKeepsAliveUntilAllConcurrentSavesFinish() {
+        var nextRawID = 100
+        var activeRawIDs: Set<Int> = []
+        var expirations: [Int: () -> Void] = [:]
+
+        let coordinator = RecordingLifecycleCoordinator(
+            beginHandler: { _, expiration in
+                nextRawID += 1
+                let assigned = nextRawID
+                activeRawIDs.insert(assigned)
+                expirations[assigned] = expiration
+                return UIBackgroundTaskIdentifier(rawValue: assigned)
+            },
+            endHandler: { taskID in
+                activeRawIDs.remove(taskID.rawValue)
+            }
+        )
+
+        let tokenA = coordinator.beginBackgroundOperation(named: "SaveTakeA")
+        let tokenB = coordinator.beginBackgroundOperation(named: "SaveTakeB")
+        XCTAssertEqual(coordinator.activeBackgroundOperationCount, 2)
+        XCTAssertEqual(activeRawIDs.count, 2)
+
+        // Take A finishes first while Take B is still saving in background -> Take B's background task MUST remain alive!
+        coordinator.endBackgroundOperation(tokenA)
+        XCTAssertEqual(coordinator.activeBackgroundOperationCount, 1)
+        XCTAssertEqual(activeRawIDs.count, 1)
+
+        // Take B finishes -> all background tasks cleanly released
+        coordinator.endBackgroundOperation(tokenB)
+        XCTAssertEqual(coordinator.activeBackgroundOperationCount, 0)
+        XCTAssertTrue(activeRawIDs.isEmpty)
+
+        // System expiration callback also cleans up its token deterministically
+        let tokenC = coordinator.beginBackgroundOperation(named: "ExpiringSave")
+        XCTAssertEqual(coordinator.activeBackgroundOperationCount, 1)
+        if let expID = activeRawIDs.first {
+            expirations[expID]?()
+        }
+        XCTAssertEqual(coordinator.activeBackgroundOperationCount, 0)
+        coordinator.endBackgroundOperation(tokenC) // idempotent double-end safety
+        XCTAssertTrue(activeRawIDs.isEmpty)
+    }
+
+    // 10. UI-05: Re-tapping active rear lens resets pinch zoom to native optical baseline without triggering lens switch
+    func testReTappingActiveRearLensResetsPinchZoomWithoutSwitchingLens() {
+        let vm = MainCameraViewModel(clock: MockClock())
+        let settings = CameraSettings(defaults: testDefaults)
+        settings.selectedLens = .rearWide
+        let prompterRuntime = PrompterRuntimeState()
+
+        var resetCallCount = 0
+        var switchCallCount = 0
+
+        vm.switchToLens(
+            .rearWide,
+            settings: settings,
+            prompterRuntime: prompterRuntime,
+            isRecordEngaged: false,
+            onResetActiveLensZoom: {
+                resetCallCount += 1
+                return true
+            },
+            telephotoDisplayLabel: "4x",
+            performSwitch: { _, _, _ in
+                switchCallCount += 1
+            }
+        )
+
+        XCTAssertEqual(resetCallCount, 1)
+        XCTAssertEqual(switchCallCount, 0)
+        XCTAssertEqual(settings.selectedLens, .rearWide)
+
+        // Verify live zoom badge formatting across constituent rear lenses
+        XCTAssertEqual(
+            CameraLensOption.rearWide.activeZoomBadgeLabel(deviceZoomFactor: 1.0, telephotoZoomDisplay: "4x", telephotoBaseFactor: 4.0),
+            "1x"
+        )
+        XCTAssertEqual(
+            CameraLensOption.rearWide.activeZoomBadgeLabel(deviceZoomFactor: 1.6, telephotoZoomDisplay: "4x", telephotoBaseFactor: 4.0),
+            "1.6x"
+        )
+        XCTAssertEqual(
+            CameraLensOption.rearUltraWide.activeZoomBadgeLabel(deviceZoomFactor: 1.0, telephotoZoomDisplay: "4x", telephotoBaseFactor: 4.0),
+            "0.5x"
+        )
+        XCTAssertEqual(
+            CameraLensOption.rearTelephoto.activeZoomBadgeLabel(deviceZoomFactor: 1.5, telephotoZoomDisplay: "4x", telephotoBaseFactor: 4.0),
+            "6x"
+        )
+    }
+
+    // 11. CODE-05: Normal 12Hz level updates publish ONLY on child `levelStream`, causing 0 redraws on `AudioMeterModel` route/banner observers
+    func testAudioMeterLevelStreamIsolationDoesNotTriggerRouteModelWillChange() {
+        let meter = AudioMeterModel()
+        var routeChangeCount = 0
+        var levelStreamChangeCount = 0
+        var cancellables = Set<AnyCancellable>()
+
+        meter.objectWillChange.sink { _ in
+            routeChangeCount += 1
+        }.store(in: &cancellables)
+
+        meter.levelStream.objectWillChange.sink { _ in
+            levelStreamChangeCount += 1
+        }.store(in: &cancellables)
+
+        // Simulate 10 frames of normal speech audio levels (no clipping transition)
+        for step in 1...10 {
+            let v = Float(step) * 0.06
+            meter.meterState = AudioMeterLevels(
+                leftLevel: v,
+                rightLevel: v * 0.9,
+                leftPeak: v,
+                rightPeak: v,
+                isStereo: true,
+                leftClipping: false,
+                rightClipping: false,
+                activeSegments: min(8, step),
+                isClipping: false
+            )
+        }
+
+        XCTAssertEqual(levelStreamChangeCount, 10, "Leaf Canvas levelStream should receive all 10 level updates")
+        XCTAssertEqual(routeChangeCount, 0, "Outer AudioMeterModel route/banner observers must incur ZERO redraws")
     }
 }

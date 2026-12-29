@@ -18,6 +18,52 @@ final class VoiceFollowTests: XCTestCase {
         XCTAssertEqual(tokens.map(\.pinyin), ["hong", "shen", "xi", "yang", "shen", "e", "jiao"])
     }
 
+    func testHealthSupplementPolyphonesAndMicrogramIUUnits() {
+        let parsed = ScriptTextParser.parse("朴雪红参阿胶黄芪饮配枸杞提升血红蛋白趁划算囤货")
+        let tokens = tokenizer.buildTokens(from: parsed)
+        let pinyins = tokens.map(\.pinyin)
+
+        // "朴雪" must be "pu xue" (never "piao"), "黄芪" -> "huang qi", "枸杞" -> "gou qi", "囤货" -> "tun huo"
+        XCTAssertEqual(Array(pinyins.prefix(2)), ["pu", "xue"])
+        XCTAssertTrue(pinyins.contains("qi"))
+        XCTAssertTrue(pinyins.contains("tun"))
+
+        let unitTokens = tokenizer.buildTokens(from: ScriptTextParser.parse("含50μg生物素100mcg叶酸400IU维D"))
+        let chars = String(unitTokens.map(\.char))
+        XCTAssertTrue(chars.contains("五十微克"))
+        XCTAssertTrue(chars.contains("一百微克"))
+        XCTAssertTrue(chars.contains("四百国际单位"))
+    }
+
+    func testBidirectionalTwoAndLiangAndRoundThousand2000Matching() {
+        // 1. Round thousands with units (`2000mg`, `2000元`) must expand as quantity "二千" (with altPinyin "liang"), NOT year "二零零零"
+        let mg2000 = tokenizer.buildTokens(from: ScriptTextParser.parse("四袋足足2000mg红参粉只要200元每天2支"))
+        let mgChars = String(mg2000.map(\.char))
+        XCTAssertTrue(mgChars.contains("二千毫克"))
+        XCTAssertTrue(mgChars.contains("二百元"))
+        XCTAssertTrue(mgChars.contains("二支"))
+        XCTAssertFalse(mgChars.contains("二零零零"))
+
+        // Explicit year `2000年` must still read digit-by-digit
+        let year2000 = tokenizer.buildTokens(from: ScriptTextParser.parse("2000年老品牌"))
+        XCTAssertTrue(String(year2000.map(\.char)).hasPrefix("二零零零年"))
+
+        // 2. End-to-end VoiceScriptMatcher: actor speaks "两支" and "两千毫克" against script "2支" and "2000mg"
+        let scriptParsed = ScriptTextParser.parse("每袋实打实添加红参粉2000mg每天只要喝2支满满都是浓浆")
+        let scriptTokens = tokenizer.buildTokens(from: scriptParsed)
+        let matcher = VoiceScriptMatcher()
+        matcher.loadTokens(scriptTokens, resetCursor: true, now: 10.0)
+
+        let heard2000 = tokenizer.tokenizeRawTail("添加红参粉两千毫克")
+        let decision1 = matcher.match(heardTokens: heard2000, rawHeardLength: heard2000.count, now: 11.0)
+        XCTAssertNotNil(decision1, "Spoken 两千毫克 must match script 2000mg")
+
+        let heardLiangZhi = tokenizer.tokenizeRawTail("每天只要喝两支")
+        let decision2 = matcher.match(heardTokens: heardLiangZhi, rawHeardLength: heardLiangZhi.count, now: 12.0)
+        XCTAssertNotNil(decision2, "Spoken 两支 must match script 2支 via altPinyin=liang")
+        XCTAssertGreaterThan(decision2?.matchedTokenIndex ?? 0, decision1?.matchedTokenIndex ?? 0)
+    }
+
     func testNumberAndUnitExpansionsIncludingLowercaseG() {
         let parsed = ScriptTextParser.parse("99元3.5倍100%含量500ml20mg50g")
         let tokens = tokenizer.buildTokens(from: parsed)

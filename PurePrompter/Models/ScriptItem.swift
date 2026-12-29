@@ -86,9 +86,11 @@ struct ScriptItem: Identifiable, Codable, Equatable {
 enum ScriptImportReplaceMode: Equatable {
     /// Append imported scripts to the end of the library (never deletes existing scripts).
     case append
-    /// Replace only scripts whose `sessionDate` matches one of the imported scripts' session dates.
-    /// If imported scripts have no session date, safely appends instead of wiping the whole library.
+    /// Replace only scripts whose `sessionDate` matches one of the imported scripts' explicit session dates.
+    /// If imported scripts have no explicit session date, safely appends instead of wiping the whole library.
     case replaceMatchingSessions
+    /// Replace all scripts belonging to a specific target shoot day session (e.g. `"1229"`).
+    case replaceSession(String)
     /// Explicitly replace the entire script library.
     case replaceAll
 }
@@ -112,7 +114,7 @@ enum ScriptImportError: LocalizedError, Equatable {
         case .emptyInput:
             return "导入内容为空，没有找到可解析的口播脚本"
         case .unrecognizedFormat:
-            return "无法识别文件格式，请导入 shoot-prep 提词 JSON、原感提词备份 JSON 或 TXT 文本"
+            return "无法识别文件格式，请导入 shoot-prep 提词 JSON、原感相机脚本 JSON 或 TXT 文本"
         case .encodingFailed:
             return "文本编码无法解码，请确认文件为 UTF-8 格式"
         case .fileTooLarge(let maxMB):

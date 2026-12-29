@@ -94,10 +94,11 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var permissionError: String?
     /// Lightweight user-visible error shown ONLY on genuine startup failure or runtime/interruption error (never shown during normal startup).
     @Published var cameraErrorMessage: String?
-    @Published var startupStatusText: String? = "等待激活相机..."
-    @Published var videoAuthSummary: String = "未检测"
-    @Published var audioAuthSummary: String = "未检测"
-    @Published var detectedCameraSummary: String = "未检测"
+    // Diagnostic summary fields (CODE-05: plain properties instead of @Published — zero UI consumers, zero MainCameraView diff)
+    var startupStatusText: String? = "等待激活相机..."
+    var videoAuthSummary: String = "未检测"
+    var audioAuthSummary: String = "未检测"
+    var detectedCameraSummary: String = "未检测"
     @Published var availableLenses: [CameraLensOption] = CameraLensOption.allCases
     @Published var activeResolutionLabel: String = "4K 60P SDR"
     @Published var activeShutterLabel: String = "1/100s"
@@ -159,10 +160,13 @@ final class CameraManager: NSObject, ObservableObject {
             self?.refreshThermalAndBatteryOnMain()
         }
 
-        sessionConfigurator.detectPhysicalTelephotoZoomLabel { [weak self] label in
+        sessionConfigurator.detectPhysicalTelephotoZoom { [weak self] label, baseFactor in
             guard let self else { return }
             if self.telemetryModel.telephotoZoomDisplay != label {
                 self.telemetryModel.telephotoZoomDisplay = label
+            }
+            if abs(self.telemetryModel.telephotoBaseFactor - baseFactor) >= 0.05 {
+                self.telemetryModel.telephotoBaseFactor = baseFactor
             }
         }
         scanPendingRecoveryClips()
@@ -216,7 +220,7 @@ final class CameraManager: NSObject, ObservableObject {
                 case .denied:
                     self.startupStatusText = nil
                     self.cameraErrorMessage = nil
-                    self.permissionError = "相机权限已被拒绝，请在「设置 → 原感提词」中开启相机"
+                    self.permissionError = "相机权限已被拒绝，请在「设置 → 原感相机」中开启相机"
                 case .failed(let message):
                     self.startupStatusText = message
                     self.cameraErrorMessage = message
@@ -292,6 +296,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.stateLock.lock()
             self.cachedCurrentZoom = zoom
             self.stateLock.unlock()
+            self.publishDeviceZoomIfSignificant(zoom)
         }
 
         audioRouteCoordinator.onRouteDiagnosticEvent = { [weak self] event in
@@ -347,6 +352,24 @@ final class CameraManager: NSObject, ObservableObject {
         return reason.isEmpty ? defaultReason : reason
     }
 
+    private func publishDeviceZoomIfSignificant(_ zoom: CGFloat) {
+        let rounded = (zoom * 10).rounded() / 10
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if abs(self.telemetryModel.currentDeviceZoomFactor - rounded) >= 0.05 {
+                self.telemetryModel.currentDeviceZoomFactor = rounded
+            }
+        }
+    }
+
+    func allocateNextRecordingID() -> UInt64 {
+        stateLock.lock()
+        recordingSequenceIDOnLock += 1
+        let id = recordingSequenceIDOnLock
+        stateLock.unlock()
+        return id
+    }
+
     private func updateCachedCapabilitiesOnSessionQueue(for device: AVCaptureDevice) {
         let focusPOI = device.isFocusPointOfInterestSupported
         let exposurePOI = device.isExposurePointOfInterestSupported
@@ -369,6 +392,7 @@ final class CameraManager: NSObject, ObservableObject {
         cachedIsFrontCamera = isFront
         cachedSystemPressureLevel = pressure
         stateLock.unlock()
+        publishDeviceZoomIfSignificant(curZ)
 
         systemPressureObservation?.invalidate()
         systemPressureObservation = device.observe(\.systemPressureState, options: [.initial, .new]) { [weak self] dev, _ in
@@ -407,18 +431,27 @@ final class CameraManager: NSObject, ObservableObject {
         photoLibrary: PhotoLibraryManager,
         completion: @escaping (Bool) -> Void
     ) {
-        photoLibrary.saveVideoToPhotos(fileURL: clip.url, duration: 0) { [weak self] result in
-            guard let self else {
-                completion(false)
-                return
+        let recoveryRecordingID = allocateNextRecordingID()
+        let bgToken = beginBackgroundSaveTask(named: "PurePrompterRecoverPendingClip")
+        Task {
+            defer {
+                self.endBackgroundSaveTask(bgToken)
             }
-            switch result {
-            case .success:
-                self.pendingRecoveryClips.removeAll { $0.id == clip.id || $0.url == clip.url }
-                completion(true)
-            case .failure(let error):
+            do {
+                _ = try await photoLibrary.saveVideoToPhotos(
+                    fileURL: clip.url,
+                    duration: 0,
+                    recordingID: recoveryRecordingID
+                )
+                await MainActor.run {
+                    self.pendingRecoveryClips.removeAll { $0.id == clip.id || $0.url == clip.url }
+                    completion(true)
+                }
+            } catch {
                 self.logger.error("Failed recovering pending clip \(clip.url.lastPathComponent): \(error.localizedDescription)")
-                completion(false)
+                await MainActor.run {
+                    completion(false)
+                }
             }
         }
     }
@@ -709,7 +742,8 @@ final class CameraManager: NSObject, ObservableObject {
         stopTelemetryTimer()
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard !self.lifecycleCoordinator.isRecordingOnSessionQueue else { return }
+            guard !self.lifecycleCoordinator.isRecordingOnSessionQueue,
+                  !self.lifecycleCoordinator.isInPlaybackModeOnSessionQueue else { return }
             self.lifecycleCoordinator.isInPlaybackModeOnSessionQueue = true
             self.hardwareControl.stopAutoISOLoop()
             self.resetExternalMicSilenceWindowOnSessionQueue(clearHistory: true)
@@ -814,6 +848,7 @@ final class CameraManager: NSObject, ObservableObject {
             stateLock.lock()
             cachedCurrentZoom = appliedZoom
             stateLock.unlock()
+            publishDeviceZoomIfSignificant(appliedZoom)
         }
 
         hardwareControl.applyWhiteBalance(on: device, snapshot: snapshot)
@@ -947,6 +982,16 @@ final class CameraManager: NSObject, ObservableObject {
         if audioMeter.meterState != .zero {
             audioMeter.meterState = .zero
         }
+    }
+
+    /// Acquires an independent token for a queued Photos library save operation (CODE-02).
+    func beginBackgroundSaveTask(named name: String = "PurePrompterPhotosSave") -> UUID {
+        lifecycleCoordinator.beginBackgroundOperation(named: name)
+    }
+
+    /// Releases a specific queued Photos save background task token (CODE-02).
+    func endBackgroundSaveTask(_ token: UUID?) {
+        lifecycleCoordinator.endBackgroundOperation(token)
     }
 
     /// Call from UI layer strictly AFTER PhotoLibraryManager.saveVideoToPhotos finishes committing (Iron Rule #11).
@@ -1631,6 +1676,15 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// Smoothly ramps (or snaps) the active rear camera back to its native baseline optical zoom factor (UI-05).
+    func resetZoomToActiveLensDefault(for lens: CameraLensOption, smooth: Bool = true) {
+        guard !lens.isFront else { return }
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            self.hardwareControl.rampOrApplyZoomFactor(lens.targetZoomFactor, to: device, smooth: smooth)
+        }
+    }
+
     func setEVBias(_ ev: Float) {
         let clamped = min(max(ev, -2.0), 2.0)
 
@@ -1884,9 +1938,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.sessionConfigurator.configureVideoDataConnection(videoDataOutput: self.videoDataOutput, device: device, snapshot: snap)
 
             let outputURL = self.pendingRecordingStore.makeNewOutputURL()
+            let recordingID = self.allocateNextRecordingID()
             self.stateLock.lock()
-            self.recordingSequenceIDOnLock += 1
-            let recordingID = self.recordingSequenceIDOnLock
             self.activeRecordingIDOnLock = recordingID
             self.activeRecordingURLOnLock = outputURL
             self.lastStopReasonOnLock = "normal"

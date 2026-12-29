@@ -66,12 +66,33 @@ struct AudioMeterLevels: Equatable {
     }
 }
 
-/// Isolated observable audio meter state (Iron Rule #7).
-/// High-frequency levels are consolidated into a single `@Published var meterState: AudioMeterLevels`
-/// so each 8-12Hz meter tick emits at most ONE `objectWillChange` event.
+/// Dedicated high-frequency audio level stream (CODE-05, Iron Rule #7).
+/// Subscribed strictly by the leaf `Canvas` meter view (`LiveSegmentedAudioMeterView`) so 8-12Hz audio level
+/// ticks NEVER wake `ExternalMicNoSignalBannerView` or outer top-bar pill shells.
+final class AudioLevelStreamModel: ObservableObject {
+    @Published var levels: AudioMeterLevels = .zero
+}
+
+/// Isolated observable audio route & alert state (CODE-05, Iron Rule #7).
+/// High-frequency levels live in child `levelStream: AudioLevelStreamModel` so route/banner observers do ZERO 12Hz redraws,
+/// while `meterState` remains a transparent forwarding accessor for existing callers and unit tests.
 final class AudioMeterModel: ObservableObject {
-    // MARK: - High-Frequency Consolidated Levels (0.0 ... 1.0)
-    @Published var meterState: AudioMeterLevels = .zero
+    // MARK: - High-Frequency Child Stream (0.0 ... 1.0)
+    let levelStream = AudioLevelStreamModel()
+
+    /// Low-frequency clipping flag (only publishes when clipping state flips between false <-> true).
+    @Published var isClippingActive: Bool = false
+
+    var meterState: AudioMeterLevels {
+        get { levelStream.levels }
+        set {
+            levelStream.levels = newValue
+            let nextClipping = newValue.isClipping || newValue.leftClipping || newValue.rightClipping
+            if isClippingActive != nextClipping {
+                isClippingActive = nextClipping
+            }
+        }
+    }
 
     // MARK: - Low-Frequency Route State
     @Published var micName: String = "iPhone 麦克风"
@@ -139,8 +160,11 @@ final class CameraTelemetryModel: ObservableObject {
     @Published var isCharging: Bool = false
     @Published var isAEAFLocked: Bool = false
     @Published var currentEVOffset: Float = 0.0
-    /// Detected physical telephoto lens zoom display (e.g. "3x", "4x", "5x").
+    /// Detected physical telephoto lens zoom display (e.g. "3x", "4x", "5x") and numeric base factor.
     @Published var telephotoZoomDisplay: String = "4x"
+    @Published var telephotoBaseFactor: CGFloat = 4.0
+    /// Low-frequency active constituent device zoom factor (0.1x deadband deduplicated for live lens badge readout, UI-05).
+    @Published var currentDeviceZoomFactor: CGFloat = 1.0
     /// Live ISO readout (moved off CameraManager so 8Hz Auto-ISO ticks never redraw MainCameraView).
     @Published var activeISOLabel: String = "AUTO"
     /// True when 50Hz anti-flicker shutter hits minISO in bright light and highlights are clipping.

@@ -23,6 +23,7 @@ final class ScriptStore: ObservableObject {
     private let fileURL: URL
     private let userDefaults: UserDefaults
     private let fileManager: FileManager
+    private let nowProvider: () -> Date
     private let selectedKey = "pp_selected_script_id"
     private let initializedKey = "pp_scripts_initialized_v1"
 
@@ -35,7 +36,8 @@ final class ScriptStore: ObservableObject {
     init(
         fileURL: URL? = nil,
         userDefaults: UserDefaults = .standard,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        nowProvider: @escaping () -> Date = { Date() }
     ) {
         if let fileURL {
             self.fileURL = fileURL
@@ -45,7 +47,62 @@ final class ScriptStore: ObservableObject {
         }
         self.userDefaults = userDefaults
         self.fileManager = fileManager
+        self.nowProvider = nowProvider
         load()
+    }
+
+    /// Formats a `Date` as a 4-digit `MMdd` shoot-day session identifier (e.g. `"1229"`).
+    static func sessionDateString(for date: Date, timeZone: TimeZone = .current) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let comps = calendar.dateComponents([.month, .day], from: date)
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%02d%02d", month, day)
+    }
+
+    /// Today's `MMdd` shoot session identifier.
+    var todaySessionDate: String {
+        Self.sessionDateString(for: nowProvider())
+    }
+
+    /// Resolves a script's effective shoot-day session (`item.sessionDate` if present, otherwise `MMdd` of `item.updatedAt`).
+    func effectiveSessionDate(for item: ScriptItem) -> String {
+        if let raw = item.sessionDate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return Self.sessionDateString(for: item.updatedAt)
+    }
+
+    func hasExistingScripts(inSession sessionDate: String) -> Bool {
+        let target = sessionDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return false }
+        return scripts.contains { effectiveSessionDate(for: $0) == target }
+    }
+
+    func scriptCount(inSession sessionDate: String) -> Int {
+        let target = sessionDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return 0 }
+        return scripts.filter { effectiveSessionDate(for: $0) == target }.count
+    }
+
+    /// Pure queue ordering helper (UI-08): pins the currently active shooting script to index 0 when `pinActiveToTop` is true,
+    /// while preserving canonical shoot order (`fullIndex`) for all other scripts in the session.
+    static func orderedSessionQueue(
+        items: [(fullIndex: Int, item: ScriptItem)],
+        activeSelectedID: UUID?,
+        pinActiveToTop: Bool
+    ) -> [(fullIndex: Int, item: ScriptItem)] {
+        guard pinActiveToTop,
+              let activeID = activeSelectedID,
+              let activePos = items.firstIndex(where: { $0.item.id == activeID }),
+              activePos > 0 else {
+            return items
+        }
+        var result = items
+        let pinned = result.remove(at: activePos)
+        result.insert(pinned, at: 0)
+        return result
     }
 
     var activeScript: ScriptItem? {
@@ -77,15 +134,15 @@ final class ScriptStore: ObservableObject {
         ["全部"] + allCategories
     }
 
-    /// Unique non-empty session dates sorted descending (newest shoot day first).
+    /// Unique shoot-day session dates sorted descending (today first if present, then newest shoot day first).
     var allSessionDates: [String] {
-        let dates = Set(scripts.compactMap { item -> String? in
-            guard let d = item.sessionDate?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty else {
-                return nil
-            }
-            return d
-        })
-        return dates.sorted(by: >)
+        let dates = Set(scripts.map { effectiveSessionDate(for: $0) })
+        let today = todaySessionDate
+        return dates.sorted { lhs, rhs in
+            if lhs == today && rhs != today { return true }
+            if rhs == today && lhs != today { return false }
+            return lhs > rhs
+        }
     }
 
     func currentIndex(of id: UUID?) -> Int? {
@@ -231,6 +288,26 @@ final class ScriptStore: ObservableObject {
         save()
     }
 
+    /// Reorders a visible subset (such as today's shoot session) while keeping scripts from other dates intact in their relative slots.
+    func moveScriptsInSubset(subsetIDs: [UUID], fromOffsets: IndexSet, toOffset: Int) {
+        guard subsetIDs.count >= 2 else { return }
+        var reorderedIDs = subsetIDs
+        moveArrayElements(&reorderedIDs, fromOffsets: fromOffsets, toOffset: toOffset)
+
+        let idSet = Set(subsetIDs)
+        let lookup = Dictionary(uniqueKeysWithValues: scripts.filter { idSet.contains($0.id) }.map { ($0.id, $0) })
+        var replacementIterator = reorderedIDs.compactMap { lookup[$0] }.makeIterator()
+
+        let merged = scripts.map { item -> ScriptItem in
+            if idSet.contains(item.id), let next = replacementIterator.next() {
+                return next
+            }
+            return item
+        }
+        scripts = reindex(merged)
+        save()
+    }
+
     func toggleDone(id: UUID) {
         guard let idx = scripts.firstIndex(where: { $0.id == id }) else { return }
         scripts[idx].isDone.toggle()
@@ -254,12 +331,15 @@ final class ScriptStore: ObservableObject {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? autoTitle(from: content)
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSession = sessionDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSession = (trimmedSession?.isEmpty == false) ? trimmedSession! : todaySessionDate
         let nextOrder = (scripts.map(\.orderIndex).max() ?? -1) + 1
         let item = ScriptItem(
             title: cleanTitle,
             category: category,
             content: content,
-            sessionDate: sessionDate,
+            updatedAt: nowProvider(),
+            sessionDate: resolvedSession,
             actor: actor,
             orderIndex: nextOrder,
             isDone: false,
@@ -292,7 +372,8 @@ final class ScriptStore: ObservableObject {
     }
 
     func deleteSession(sessionDate: String) {
-        scripts.removeAll { $0.sessionDate == sessionDate }
+        let target = sessionDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        scripts.removeAll { effectiveSessionDate(for: $0) == target }
         scripts = reindex(scripts)
         if let selected = selectedScriptID, !scripts.contains(where: { $0.id == selected }) {
             selectedScriptID = scripts.first?.id
@@ -464,6 +545,18 @@ final class ScriptStore: ObservableObject {
         try ScriptImportCodec.encodeBackupJSON(scripts: scripts)
     }
 
+    /// Commits an already-decoded script batch onto `@MainActor` (used by `ScriptListView` after same-day duplicate confirmation).
+    @discardableResult
+    func commitDecodedBatch(
+        _ batch: DecodedScriptBatch,
+        replaceMode: ScriptImportReplaceMode = .append
+    ) -> BatchImportResult {
+        _ = nextImportGeneration()
+        let result = commitImportedBatch(batch, replaceMode: replaceMode)
+        pendingImportNotice = result.summary
+        return result
+    }
+
     // MARK: - Internal Import Commit & Helpers
 
     private func commitImportedBatch(
@@ -474,23 +567,36 @@ final class ScriptStore: ObservableObject {
             return BatchImportResult(importedCount: 0, sessionDate: batch.primarySessionDate, firstImportedID: nil, summary: "没有可导入的脚本")
         }
 
+        let fallbackToday = todaySessionDate
+
         switch replaceMode {
         case .append:
             break
         case .replaceMatchingSessions:
             if !batch.sessionDates.isEmpty {
                 scripts.removeAll { item in
-                    guard let d = item.sessionDate?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty else {
-                        return false
-                    }
-                    return batch.sessionDates.contains(d)
+                    batch.sessionDates.contains(effectiveSessionDate(for: item))
                 }
+            }
+        case .replaceSession(let targetSession):
+            let cleanTarget = targetSession.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTarget.isEmpty {
+                scripts.removeAll { effectiveSessionDate(for: $0) == cleanTarget }
             }
         case .replaceAll:
             scripts.removeAll()
         }
 
-        // Always guarantee unique UUIDs across remaining scripts AND within incoming batch
+        let forcedTargetSession: String? = {
+            if case .replaceSession(let target) = replaceMode {
+                let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty ? nil : clean
+            }
+            return nil
+        }()
+
+        // Always guarantee unique UUIDs across remaining scripts AND within incoming batch,
+        // and automatically stamp today's MMdd shoot session when an imported script lacks an explicit date (UI-08).
         var usedIDs = Set(scripts.map(\.id))
         let deduplicatedIncoming: [ScriptItem] = batch.items.map { item in
             var copy = item
@@ -498,6 +604,12 @@ final class ScriptStore: ObservableObject {
                 copy.id = UUID()
             }
             usedIDs.insert(copy.id)
+            let existingSession = copy.sessionDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let forcedTargetSession, existingSession == nil || existingSession!.isEmpty {
+                copy.sessionDate = forcedTargetSession
+            } else if existingSession == nil || existingSession!.isEmpty {
+                copy.sessionDate = fallbackToday
+            }
             return copy
         }
 
@@ -510,13 +622,16 @@ final class ScriptStore: ObservableObject {
         }
         save()
 
-        let datePart = batch.primarySessionDate.map { "\($0) 场次 · " } ?? ""
-        let summary = "已导入 \(datePart)\(deduplicatedIncoming.count) 条口播脚本"
+        let resolvedPrimarySession = forcedTargetSession
+            ?? batch.primarySessionDate
+            ?? deduplicatedIncoming.first?.sessionDate
+            ?? fallbackToday
+        let summary = "已归入 \(resolvedPrimarySession) 场次 · 共导入 \(deduplicatedIncoming.count) 条口播脚本"
         pendingImportNotice = summary
 
         return BatchImportResult(
             importedCount: deduplicatedIncoming.count,
-            sessionDate: batch.primarySessionDate,
+            sessionDate: resolvedPrimarySession,
             firstImportedID: firstID,
             summary: summary
         )
@@ -557,7 +672,7 @@ final class ScriptStore: ObservableObject {
 
                 （举起产品展示瓶身）首段会自动高亮成暖黄色，括号里的动作提示和行首角色名会自动弱化显示，并且不会干扰语音跟读和字数统计。
 
-                支持直接从微信、企微「用原感提词打开」或文件导入当天拍摄筹备 JSON / TXT，一键按拍摄顺序批量导入。
+                支持直接从微信、企微「用原感相机打开」或文件导入当天拍摄筹备 JSON / TXT，自动归入今日场次并置顶当前拍摄条。
 
                 手指可以直接在提词文字区上下拖动定位，录制中也能随时按需微调。
                 """,

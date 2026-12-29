@@ -11,6 +11,7 @@ final class CameraHardwareControlService {
     private var autoISOController = AutoISOController()
     private var autoISOTimer: DispatchSourceTimer?
     private var pendingFocusRestoreWorkItem: DispatchWorkItem?
+    private var pendingAEAFLockMeterWorkItem: DispatchWorkItem?
     private var hardwareLockedWBSnapshot: (kelvin: Float, tint: Float)?
 
     private(set) var isUserAEAFLockedOnSessionQueue: Bool = false
@@ -32,6 +33,7 @@ final class CameraHardwareControlService {
     deinit {
         autoISOTimer?.cancel()
         pendingFocusRestoreWorkItem?.cancel()
+        pendingAEAFLockMeterWorkItem?.cancel()
     }
 
     // MARK: - Device Configuration Lock Helper (H-07)
@@ -72,6 +74,8 @@ final class CameraHardwareControlService {
     func cancelPendingFocusRestore() {
         pendingFocusRestoreWorkItem?.cancel()
         pendingFocusRestoreWorkItem = nil
+        pendingAEAFLockMeterWorkItem?.cancel()
+        pendingAEAFLockMeterWorkItem = nil
     }
 
     func resetForLensSwitch() {
@@ -91,7 +95,26 @@ final class CameraHardwareControlService {
     func applyZoomFactor(_ zoom: CGFloat, to device: AVCaptureDevice) {
         let clamped = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
         if withLockedDevice(device, context: "applyZoomFactor") { dev in
+            if dev.isRampingVideoZoom {
+                dev.cancelVideoZoomRamp()
+            }
             dev.videoZoomFactor = clamped
+        } {
+            onZoomCached?(clamped)
+        }
+    }
+
+    func rampOrApplyZoomFactor(_ zoom: CGFloat, to device: AVCaptureDevice, smooth: Bool) {
+        let clamped = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        if withLockedDevice(device, context: "rampOrApplyZoomFactor") { dev in
+            if dev.isRampingVideoZoom {
+                dev.cancelVideoZoomRamp()
+            }
+            if smooth && abs(dev.videoZoomFactor - clamped) >= 0.05 {
+                dev.ramp(toVideoZoomFactor: clamped, withRate: 10.0)
+            } else {
+                dev.videoZoomFactor = clamped
+            }
         } {
             onZoomCached?(clamped)
         }
@@ -203,10 +226,10 @@ final class CameraHardwareControlService {
                 dev.focusMode = .locked
             }
 
+            if dev.isExposurePointOfInterestSupported {
+                dev.exposurePointOfInterest = devicePoint
+            }
             if !snapshot.antiFlicker50Hz {
-                if dev.isExposurePointOfInterestSupported {
-                    dev.exposurePointOfInterest = devicePoint
-                }
                 if dev.isExposureModeSupported(.autoExpose) {
                     dev.exposureMode = .autoExpose
                 } else if dev.isExposureModeSupported(.locked) {
@@ -220,8 +243,37 @@ final class CameraHardwareControlService {
         isUserAEAFLockedOnSessionQueue = true
         stopAutoISOLoop()
         onAEAFLockChanged?(true)
+
         if snapshot.antiFlicker50Hz {
             onISOLabelChanged?("ISO \(Int(device.iso)) 锁")
+            // CODE-04: Sample exposureTargetOffset at the new exposurePointOfInterest after brief metering settle
+            // so 50Hz anti-flicker mode genuinely spot-meters the long-pressed point before locking custom ISO.
+            if !snapshot.lockISO && device.isExposureModeSupported(.custom) {
+                let denom = snapshot.frameRate.antiFlickerShutterDenominator
+                let bias = snapshot.exposureBias
+                let settleWork = DispatchWorkItem { [weak self, weak device] in
+                    guard let self,
+                          self.isUserAEAFLockedOnSessionQueue,
+                          let dev = device else { return }
+                    let errorEV = dev.exposureTargetOffset - bias
+                    let clampedEV = min(max(errorEV, -2.5), 2.5)
+                    let targetISO: Float
+                    if abs(clampedEV) >= 0.12 {
+                        let rawTarget = dev.iso * powf(2.0, -clampedEV * 0.72)
+                        targetISO = min(max(rawTarget, dev.activeFormat.minISO), dev.activeFormat.maxISO)
+                    } else {
+                        targetISO = min(max(dev.iso, dev.activeFormat.minISO), dev.activeFormat.maxISO)
+                    }
+                    let targetDuration = self.clampedDuration(CMTime(value: 1, timescale: denom), device: dev)
+                    if self.withLockedDevice(dev, context: "lockFocusAndExposure.50HzSpotLock") { d in
+                        d.setExposureModeCustom(duration: targetDuration, iso: targetISO, completionHandler: nil)
+                    } {
+                        self.onISOLabelChanged?("ISO \(Int(targetISO)) 锁")
+                    }
+                }
+                pendingAEAFLockMeterWorkItem = settleWork
+                sessionQueue.asyncAfter(deadline: .now() + 0.16, execute: settleWork)
+            }
         }
     }
 
@@ -234,6 +286,7 @@ final class CameraHardwareControlService {
         snapshotProvider: @escaping () -> CameraSettingsSnapshot,
         isSessionRunningProvider: @escaping () -> Bool
     ) {
+        cancelPendingFocusRestore()
         let unlocked = withLockedDevice(device, context: "unlockFocusAndExposure") { dev in
             if dev.isFocusModeSupported(.continuousAutoFocus) {
                 dev.focusMode = .continuousAutoFocus

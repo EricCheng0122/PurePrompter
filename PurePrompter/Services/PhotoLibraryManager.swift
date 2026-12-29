@@ -38,6 +38,47 @@ struct RecordedClipInfo: Identifiable, Equatable {
     }
 }
 
+/// Unified lightweight video descriptor for the Hurricane-style 5-column media library & filmstrip player (FEAT-11).
+struct MediaLibraryClipItem: Identifiable, Equatable {
+    let id: String // PHAsset.localIdentifier
+    let creationDate: Date
+    let duration: TimeInterval
+    let pixelWidth: Int
+    let pixelHeight: Int
+    var isFavorite: Bool
+    var scriptTitle: String?
+    var resolutionBadge: String
+    var lensLabel: String?
+    var tempFileURL: URL?
+    var fallbackThumbnail: UIImage?
+
+    var formattedDateHeader: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日"
+        return formatter.string(from: creationDate)
+    }
+
+    var formattedTimeAndSpecSubtitle: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "HH:mm"
+        let timeStr = formatter.string(from: creationDate)
+        return "\(timeStr) · \(resolutionBadge) 视频"
+    }
+
+    var dimensionsText: String {
+        guard pixelWidth > 0 && pixelHeight > 0 else { return resolutionBadge }
+        return "\(pixelWidth)×\(pixelHeight)"
+    }
+}
+
+struct MediaLibrarySnapshot {
+    let items: [MediaLibraryClipItem]
+    let totalAssetCount: Int
+    let hasMoreSystemAssets: Bool
+}
+
 /// Thread-safe state box for bridging PHImageManager async callbacks + Swift Task cancellation + timeout
 /// without capturing mutable locals in `@Sendable` closures.
 private final class PhotoAssetRequestState: @unchecked Sendable {
@@ -87,6 +128,8 @@ final class PhotoLibraryManager: ObservableObject {
     private var lastLimitedBlockedClipID: String?
     /// Highest `recordingID` already committed to `lastClip` on MainActor; prevents slower older saves from clobbering newer takes.
     private var latestAppliedRecordingID: UInt64 = 0
+    /// Shared Apple `PHCachingImageManager` for smooth 120Hz 5-column video thumbnail scrolling without memory spikes.
+    lazy var cachingImageManager = PHCachingImageManager()
 
     /// Optional telemetry hook (PP-009): reports `(recordingID, durationSeconds, errorCategoryOrNil)` after each Photos save.
     var onSaveMetricsRecorded: ((UInt64?, TimeInterval, String?) -> Void)?
@@ -333,14 +376,17 @@ final class PhotoLibraryManager: ObservableObject {
         }
     }
 
-    /// Fetches AVAsset for the last recorded clip from Photos library safely (returns nil on failure, never hangs,
-    /// and immediately cancels underlying PHImageManager request when the enclosing Swift Task is cancelled).
-    func fetchLastClipAVAsset() async -> AVAsset? {
-        guard let clip = await MainActor.run(body: { self.lastClip }) else { return nil }
-        if let url = clip.tempFileURL, fileManager.fileExists(atPath: url.path) {
+    /// CODE-01: Fetches AVAsset for a specific `RecordedClipInfo` (strictly locked to `clip.id`, eliminating play/delete mismatch races).
+    func fetchAVAsset(for clip: RecordedClipInfo) async -> AVAsset? {
+        await fetchAVAsset(localIdentifier: clip.id, tempFileURL: clip.tempFileURL)
+    }
+
+    /// Fetches AVAsset for any `PHAsset.localIdentifier` (or fallback staging URL) with cancellation propagation and 12s watchdog timeout.
+    func fetchAVAsset(localIdentifier: String, tempFileURL: URL? = nil) async -> AVAsset? {
+        if let url = tempFileURL, fileManager.fileExists(atPath: url.path) {
             return AVURLAsset(url: url)
         }
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [clip.id], options: nil)
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let phAsset = fetchResult.firstObject else { return nil }
 
         let requestState = PhotoAssetRequestState()
@@ -392,9 +438,346 @@ final class PhotoLibraryManager: ObservableObject {
         }
     }
 
+    /// Fetches AVAsset for the last recorded clip from Photos library safely.
+    func fetchLastClipAVAsset() async -> AVAsset? {
+        guard let clip = await MainActor.run(body: { self.lastClip }) else { return nil }
+        return await fetchAVAsset(for: clip)
+    }
+
     /// Legacy v1.x alias forwarding to `fetchLastClipAVAsset()`.
     func fetchAVAssetForLastClip() async -> AVAsset? {
         await fetchLastClipAVAsset()
+    }
+
+    // MARK: - Hurricane Media Library Queries, Thumbnail Caching, Batch Delete & Favorites (FEAT-11)
+
+    /// Silently hydrates `lastClip` on app launch ONLY when Photos access is already authorized/limited (Iron Rule #2: zero launch TCC prompt).
+    func hydrateLatestClipIfAuthorized(from clipStore: ClipLibraryStore) async {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        let alreadyHasClip = await MainActor.run { self.lastClip != nil }
+        guard !alreadyHasClip else { return }
+
+        let candidateIDs = clipStore.allAppLocalIdentifiers()
+        var resolvedAsset: PHAsset?
+        if !candidateIDs.isEmpty {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(candidateIDs.prefix(12)), options: nil)
+            var byID: [String: PHAsset] = [:]
+            fetched.enumerateObjects { asset, _, _ in
+                byID[asset.localIdentifier] = asset
+            }
+            for id in candidateIDs.prefix(12) {
+                if let found = byID[id] {
+                    resolvedAsset = found
+                    break
+                }
+            }
+        }
+
+        guard let asset = resolvedAsset else { return }
+        let thumb = await requestThumbnailImage(forLocalIdentifier: asset.localIdentifier, targetSize: CGSize(width: 160, height: 160))
+        let hydrated = RecordedClipInfo(
+            id: asset.localIdentifier,
+            tempFileURL: nil,
+            thumbnail: thumb,
+            duration: asset.duration,
+            recordedAt: asset.creationDate ?? Date(),
+            recordingID: 0
+        )
+        await MainActor.run {
+            if self.lastClip == nil {
+                self.lastClip = hydrated
+            }
+        }
+    }
+
+    /// Queries video items for `.currentSession`, `.appLibrary`, or `.systemVideos` off the main thread.
+    /// Paginates `.systemVideos` (`limit`) so libraries with 11,000+ videos render instantaneously without blocking MainActor.
+    func queryMediaLibrary(
+        scope: MediaLibraryScope,
+        clipStore: ClipLibraryStore,
+        systemFetchLimit: Int = 250
+    ) async -> MediaLibrarySnapshot {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            if let inMemory = await MainActor.run(body: { self.lastClip }) {
+                let item = Self.makeItemFromRecordedClip(inMemory, meta: clipStore.meta(for: inMemory.id))
+                return MediaLibrarySnapshot(items: [item], totalAssetCount: 1, hasMoreSystemAssets: false)
+            }
+            return MediaLibrarySnapshot(items: [], totalAssetCount: 0, hasMoreSystemAssets: false)
+        }
+
+        let currentLastClip = await MainActor.run { self.lastClip }
+        let entriesSnapshot = await MainActor.run { clipStore.entries }
+        let todaySession = await MainActor.run { clipStore.todaySessionDate }
+        let metaMap = Dictionary(uniqueKeysWithValues: entriesSnapshot.map { ($0.localIdentifier, $0) })
+
+        switch scope {
+        case .currentSession, .appLibrary:
+            var orderedIDs: [String] = (scope == .currentSession)
+                ? entriesSnapshot.filter { $0.sessionDate == todaySession }.map(\.localIdentifier)
+                : entriesSnapshot.map(\.localIdentifier)
+
+            if let currentLastClip, !orderedIDs.contains(currentLastClip.id) {
+                orderedIDs.insert(currentLastClip.id, at: 0)
+            }
+            guard !orderedIDs.isEmpty else {
+                return MediaLibrarySnapshot(items: [], totalAssetCount: 0, hasMoreSystemAssets: false)
+            }
+
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: orderedIDs, options: nil)
+            var assetByID: [String: PHAsset] = [:]
+            assetByID.reserveCapacity(fetched.count)
+            fetched.enumerateObjects { asset, _, _ in
+                if asset.mediaType == .video {
+                    assetByID[asset.localIdentifier] = asset
+                }
+            }
+
+            var missingIDs = Set<String>()
+            var items: [MediaLibraryClipItem] = []
+            items.reserveCapacity(assetByID.count)
+
+            for id in orderedIDs {
+                if let asset = assetByID[id] {
+                    let fallbackThumb = (currentLastClip?.id == id) ? currentLastClip?.thumbnail : nil
+                    items.append(Self.makeItem(from: asset, meta: metaMap[id], fallbackThumbnail: fallbackThumb))
+                } else if status == .authorized {
+                    // Only prune under full authorization; under `.limited`, missing assets may simply not be exposed
+                    missingIDs.insert(id)
+                }
+            }
+
+            if !missingIDs.isEmpty {
+                await MainActor.run {
+                    clipStore.removeClips(localIdentifiers: missingIDs)
+                }
+            }
+
+            return MediaLibrarySnapshot(items: items, totalAssetCount: items.count, hasMoreSystemAssets: false)
+
+        case .systemVideos:
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let fetchResult = PHAsset.fetchAssets(with: .video, options: options)
+            let totalCount = fetchResult.count
+            let cap = min(max(50, systemFetchLimit), totalCount)
+            var items: [MediaLibraryClipItem] = []
+            items.reserveCapacity(cap)
+
+            if cap > 0 {
+                for idx in 0..<cap {
+                    let asset = fetchResult.object(at: idx)
+                    let fallbackThumb = (currentLastClip?.id == asset.localIdentifier) ? currentLastClip?.thumbnail : nil
+                    items.append(Self.makeItem(from: asset, meta: metaMap[asset.localIdentifier], fallbackThumbnail: fallbackThumb))
+                }
+            }
+
+            return MediaLibrarySnapshot(
+                items: items,
+                totalAssetCount: totalCount,
+                hasMoreSystemAssets: cap < totalCount
+            )
+        }
+    }
+
+    private static func makeItem(
+        from asset: PHAsset,
+        meta: IndexedClipMeta?,
+        fallbackThumbnail: UIImage?
+    ) -> MediaLibraryClipItem {
+        let maxSide = max(asset.pixelWidth, asset.pixelHeight)
+        let resBadge: String
+        if let label = meta?.resolutionLabel, !label.isEmpty {
+            resBadge = label.replacingOccurrences(of: " SDR", with: "")
+        } else if maxSide >= 3800 {
+            resBadge = "4K"
+        } else if maxSide >= 1900 {
+            resBadge = "1080P"
+        } else {
+            resBadge = "HD"
+        }
+
+        return MediaLibraryClipItem(
+            id: asset.localIdentifier,
+            creationDate: asset.creationDate ?? meta?.recordedAt ?? Date(),
+            duration: asset.duration > 0 ? asset.duration : (meta?.duration ?? 0),
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight,
+            isFavorite: asset.isFavorite,
+            scriptTitle: meta?.scriptTitle,
+            resolutionBadge: resBadge,
+            lensLabel: meta?.lensLabel,
+            tempFileURL: nil,
+            fallbackThumbnail: fallbackThumbnail
+        )
+    }
+
+    private static func makeItemFromRecordedClip(
+        _ clip: RecordedClipInfo,
+        meta: IndexedClipMeta?
+    ) -> MediaLibraryClipItem {
+        MediaLibraryClipItem(
+            id: clip.id,
+            creationDate: clip.recordedAt,
+            duration: clip.duration,
+            pixelWidth: 2160,
+            pixelHeight: 3840,
+            isFavorite: false,
+            scriptTitle: meta?.scriptTitle,
+            resolutionBadge: meta?.resolutionLabel?.replacingOccurrences(of: " SDR", with: "") ?? "4K",
+            lensLabel: meta?.lensLabel,
+            tempFileURL: clip.tempFileURL,
+            fallbackThumbnail: clip.thumbnail
+        )
+    }
+
+    /// Requests a crisp square thumbnail using `PHCachingImageManager` with automatic cancellation support.
+    func requestThumbnailImage(
+        forLocalIdentifier localIdentifier: String,
+        targetSize: CGSize = CGSize(width: 220, height: 220)
+    ) async -> UIImage? {
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let asset = fetchResult.firstObject else { return nil }
+        let manager = cachingImageManager
+
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var didResume = false
+
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .opportunistic
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = true
+
+            manager.requestImage(
+                for: asset,
+                targetSize: targetSize,
+                contentMode: .aspectFill,
+                options: options
+            ) { image, info in
+                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                let hasError = (info?[PHImageErrorKey] != nil)
+
+                if isCancelled || hasError {
+                    lock.lock()
+                    let shouldResume = !didResume
+                    didResume = true
+                    lock.unlock()
+                    if shouldResume {
+                        continuation.resume(returning: image)
+                    }
+                    return
+                }
+
+                // Wait for the sharp non-degraded thumbnail when available; only fall back if nil at final callback
+                if !isDegraded, let image {
+                    lock.lock()
+                    let shouldResume = !didResume
+                    didResume = true
+                    lock.unlock()
+                    if shouldResume {
+                        continuation.resume(returning: image)
+                    }
+                } else if !isDegraded {
+                    lock.lock()
+                    let shouldResume = !didResume
+                    didResume = true
+                    lock.unlock()
+                    if shouldResume {
+                        continuation.resume(returning: image)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Toggles `PHAsset.isFavorite` directly in iOS Photos ("标为佳片 ★"). Returns new favorite state on success.
+    func toggleFavorite(localIdentifier: String) async -> Bool? {
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let asset = fetchResult.firstObject else { return nil }
+        let nextFavorite = !asset.isFavorite
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetChangeRequest(for: asset)
+                req.isFavorite = nextFavorite
+            }
+            return nextFavorite
+        } catch {
+            return nil
+        }
+    }
+
+    /// Batch deletes one or more video clips from iOS Photos in a single system prompt,
+    /// updating `ClipLibraryStore` and promoting/clearing `lastClip` cleanly.
+    func deleteClips(
+        localIdentifiers: [String],
+        clipStore: ClipLibraryStore? = nil
+    ) async -> DeleteClipResult {
+        let uniqueIDs = Array(Set(localIdentifiers))
+        guard !uniqueIDs.isEmpty else { return .cancelledOrFailed }
+
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: uniqueIDs, options: nil)
+        var assets: [PHAsset] = []
+        fetchResult.enumerateObjects { asset, _, _ in
+            assets.append(asset)
+        }
+
+        guard !assets.isEmpty else {
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if status == .denied || status == .restricted || status == .limited {
+                return .limitedAccessBlocked
+            }
+            let deletedSet = Set(uniqueIDs)
+            await MainActor.run {
+                clipStore?.removeClips(localIdentifiers: deletedSet)
+                if let current = self.lastClip, deletedSet.contains(current.id) {
+                    self.lastClip = nil
+                }
+            }
+            return .deleted
+        }
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(assets as NSFastEnumeration)
+            }
+            let deletedSet = Set(uniqueIDs)
+            await MainActor.run {
+                clipStore?.removeClips(localIdentifiers: deletedSet)
+                if let current = self.lastClip, deletedSet.contains(current.id) {
+                    self.lastClip = nil
+                }
+            }
+            if let clipStore {
+                await hydrateLatestClipIfAuthorized(from: clipStore)
+            }
+            return .deleted
+        } catch {
+            return .cancelledOrFailed
+        }
+    }
+
+    /// Exports shareable local file URLs for one or more `PHAsset.localIdentifier` clips for AirDrop / WeCom sharing.
+    func prepareShareFileURLs(localIdentifiers: [String]) async -> [URL] {
+        var urls: [URL] = []
+        for (idx, id) in localIdentifiers.prefix(12).enumerated() {
+            if let asset = await fetchAVAsset(localIdentifier: id) as? AVURLAsset {
+                let srcURL = asset.url
+                let shareDir = fileManager.temporaryDirectory.appendingPathComponent("PurePrompterShare", isDirectory: true)
+                try? fileManager.createDirectory(at: shareDir, withIntermediateDirectories: true)
+                let ext = srcURL.pathExtension.isEmpty ? "mov" : srcURL.pathExtension
+                let dstURL = shareDir.appendingPathComponent("原感相机_\(idx + 1)_\(Int(Date().timeIntervalSince1970)).\(ext)")
+                try? fileManager.removeItem(at: dstURL)
+                if (try? fileManager.linkItem(at: srcURL, to: dstURL)) != nil || (try? fileManager.copyItem(at: srcURL, to: dstURL)) != nil {
+                    urls.append(dstURL)
+                } else {
+                    urls.append(srcURL)
+                }
+            }
+        }
+        return urls
     }
 
     /// Decodes the first frame off the MainActor so stopping a 4K recording never stutters the UI.
