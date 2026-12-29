@@ -52,28 +52,19 @@ struct CameraTopBarView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "thermometer.sun.fill")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(wbMode == .auto ? .white.opacity(0.75) : .orange)
+                            .foregroundColor(wbMode == .auto ? .white.opacity(0.82) : AppleNativeTheme.cameraYellow)
                         Text(activeKelvinLabel)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundColor(wbMode == .auto ? .white.opacity(0.9) : .orange)
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(wbMode == .auto ? .white.opacity(0.94) : AppleNativeTheme.cameraYellow)
                     }
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(
-                        (showSettingsPanel && settingsPanelTab == .whiteBalance)
-                        ? Color.orange.opacity(0.28)
-                        : Color.black.opacity(0.58)
-                    )
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(
-                            (showSettingsPanel && settingsPanelTab == .whiteBalance)
-                            ? Color.orange.opacity(0.85)
-                            : Color.white.opacity(0.16),
-                            lineWidth: 1
-                        )
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .liquidGlassCapsule(
+                        isHighlighted: showSettingsPanel && settingsPanelTab == .whiteBalance,
+                        highlightColor: AppleNativeTheme.cameraYellow
                     )
                 }
                 .buttonStyle(.plain)
@@ -103,32 +94,30 @@ private struct StandbyQualityPillContent: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 4.5) {
             Text(frameRateLabel)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .monospacedDigit()
                 .foregroundColor(.white)
             Text("·")
-                .foregroundColor(.white.opacity(0.4))
+                .foregroundColor(.white.opacity(0.38))
             Text(bitrateLabel)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(.white.opacity(0.85))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.86))
             Text("·")
-                .foregroundColor(.white.opacity(0.4))
+                .foregroundColor(.white.opacity(0.38))
             Text(compactShutterText)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundColor(antiFlicker50Hz ? .yellow : .white.opacity(0.85))
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(antiFlicker50Hz ? AppleNativeTheme.cameraYellow : .white.opacity(0.88))
         }
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4.5)
-        .background(isHighlighted ? Color.yellow.opacity(0.28) : Color.black.opacity(0.58))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule().stroke(
-                isHighlighted ? Color.yellow.opacity(0.85) : Color.white.opacity(0.16),
-                lineWidth: 1
-            )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .liquidGlassCapsule(
+            isHighlighted: isHighlighted,
+            highlightColor: AppleNativeTheme.cameraYellow
         )
     }
 }
@@ -160,11 +149,15 @@ struct RecordingTimerPillView: View {
                     .foregroundColor(.orange)
             }
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 12)
         .frame(height: 30)
-        .background(Color.black.opacity(0.72))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(Color.red.opacity(0.75), lineWidth: 1.4))
+        .background(
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule(style: .continuous).fill(Color.red.opacity(0.32)))
+        )
+        .clipShape(Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color.red.opacity(0.82), lineWidth: 1.1))
     }
 }
 

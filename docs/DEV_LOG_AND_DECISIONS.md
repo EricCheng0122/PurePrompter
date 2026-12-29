@@ -1,4 +1,4 @@
-# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.1.2）
+# 开发迭代日志与真机排坑全记录（v1.0.0 → v2.1.3）
 
 > 记录本项目从需求调研、环境搭建、真机 USB 排错到各版本迭代的完整技术决策，避免后续迭代重复踩坑。
 
@@ -49,6 +49,7 @@
 | **v2.1.0** | 38 | **全量 27 项深度代码审查重构 + 50 项单测 + 隐私合规 + 双 Job CI 正式版**：① 相机与主界面高频状态彻底拆分隔离（`RecordingTimerModel` / `CameraTelemetryModel` / `AudioMeterLevels` / `MainCameraViewModel` + 独立子视图），消除录制期 1Hz 重绘与调参整页 diff，音频电平改单 `Canvas`、Tally 红框改 1Hz 低频步进；② 相机/音频/水平仪/剧本/语音引擎全面模块化拆解（`AudioMeterDSP` / `AutoISOController` / `ExternalMicSilenceDetector` / `LevelMotionProcessor` / `PendingRecordingStore` / `CaptureAssetWriterPipeline` / `ScriptImportCodec` / `ScriptStore` / `MandarinSpeechTokenizer` / `VoiceScriptMatcher`），根治 `LastClipPlayerView` 幽灵播放、EV 双触发、多场次 UUID 冲突等全部高/中危问题；③ 移除底部「前置/后置相机待启动」诊断弹窗（保留权限被拒遮罩），正式版显示名称保持 `原感相机`（`com.pureprompter.camera`）；④ `project.yml` 对齐 `xcodeVersion: "16.4"`、开启 `SWIFT_STRICT_CONCURRENCY: targeted`、Release 输出 `dwarf-with-dsym`、新增 50 项 iOS Simulator 单元测试；补齐 `PrivacyInfo.xcprivacy` 与 `ITSAppUsesNonExemptEncryption=false`；CI 拆分为只读 `build` 与 `release` 双 Job（支持预发布 `--prerelease` 隔离与正式版 SideStore 自动更新）。 |
 | **v2.1.1** | 44 | **PP-001 ~ PP-009 深度体验与工程加固正式版（`com.pureprompter.camera` / `原感相机`）**：① 修复首次安装零点击串行权限自动启动死锁（`CameraPermissionAndStartupCoordinator`，严格 `相机 → 麦克风` 串行且绝不触碰语音识别权限）；② 媒体 PTS 真实成片时长计算（不受 `finishWriting` 延迟影响，零值由 `AVAsset` 兜底）；③ 移除未使用窄列配置 `prompterWidthRatio` 并统一全宽贴顶提词布局与文档；④ 语音跟随支持大小写不敏感单位、全角等长归一化与万/亿大数展开；⑤ 收紧角色前缀为高置信白名单防误删口播标签；⑥ 脚本导入迁至后台异步 Task + 世代去重、修复无 BOM GB18030 误判 UTF-16 乱码并增加 2MB 剪贴板上限；⑦ `CameraManager` 进一步按单一职责拆分为 13 个协作者并新增本地技术诊断摘要导出（`OSSignposter` + `MetricKit` 零上传）；⑧ 自动化单元测试扩充至 73 项全绿通过。 |
 | **v2.1.2** | 46 | **实拍手感与所见即所得预览优化**：① 修复拍摄预览画幅与成片不一致（预览更紧、成片更松）：将 `CameraPreviewView` 的 `videoGravity` 由 `.resizeAspectFill` 改为 `.resizeAspect` 完整呈现真实 9:16 成片画幅（消除全面屏 19.5:9 下约 22% 放大与左右裁切），对焦区补齐 `videoRect` 边界校验，并将 `CompositionOverlayView` 九宫格与抖音/小红书安全区约束至真实 9:16 容器；② 将「隐藏提词 / 显示提词」按钮统一放大至 40pt 高对比度大胶囊并移至预览区右下角拇指热区，拍摄中（`isRecordEngaged`）自动彻底隐藏；③ 将 `CameraLevelHUDView` 水平仪回正指示条由黄色 `#FFD60A` 改为高对比度绿色 `#30D158`。 |
+| **v2.1.3** | CI自增 | **苹果原生液态玻璃 UI & 图标 + 6 项稳定性加固正式版（`com.pureprompter.camera` / `原感相机`）**：① 全新拉丝钛金属苹果原生相机风格 App 图标 + `AppleNativeDesign` 液态玻璃视觉系统（圆形焦段镜头切换器、原相机双环快门与正圆玻璃侧键、通透玻璃顶栏/提词框/调参抽屉/回看条）；② 连续录制相册保存升级为 FIFO 串行队列 + 递增 `recordingID` 双保险，回看删除绑定精确 `RecordedClipInfo` 防乱序与误删；③ `CaptureSessionConfigurator` 统一 `resolvedStabilizationMode` 并同步至 `previewLayer.connection`（覆盖冷启/切镜头/回看返回/中断恢复）；④ `ScriptImportBus` 改为后台异步 FIFO 队列 + `importGeneration` 防覆盖；⑤ 新增独立 `cameraErrorMessage` 与轻量 `CameraRuntimeErrorBannerView`（仅真实失败/中断展示，恢复自动清除）；⑥ `RecordingDiagnosticsService` 按 `recordingID` 归属并保留低存储状态，规范 CI Release Notes 过滤，自动化单测扩充至 81 项全绿通过。 |
 
 ---
 

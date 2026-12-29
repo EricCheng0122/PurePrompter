@@ -693,9 +693,13 @@ private struct PrompterStandbyModeRowView: View {
                 .foregroundColor(.white)
                 .padding(.horizontal, 11)
                 .frame(height: 36)
-                .background(Color.black.opacity(0.55))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(.ultraThinMaterial)
+                        .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.32)))
+                )
+                .clipShape(Capsule(style: .continuous))
+                .overlay(Capsule(style: .continuous).strokeBorder(AppleNativeTheme.glassSpecularRim, lineWidth: 0.75))
             }
         }
     }
@@ -781,15 +785,21 @@ struct TeleprompterOverlayView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 1. Full-Width Prompt Window (positioned directly below top status bar)
+            // 1. Full-Width Prompt Window (positioned directly below top status bar with subtle Apple glass rim)
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .fill(Color.black.opacity(settings.overlayOpacity))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(
-                                isRecording ? Color.white.opacity(0.12) : Color.white.opacity(0.16),
-                                lineWidth: 1
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(
+                                isRecording
+                                    ? LinearGradient(
+                                        colors: [Color.white.opacity(0.14), Color.white.opacity(0.05)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                    : AppleNativeTheme.glassSpecularRim,
+                                lineWidth: 0.85
                             )
                     )
 
@@ -825,7 +835,7 @@ struct TeleprompterOverlayView: View {
                         voiceFollowEngine.syncCursorToUTF16Offset(offset)
                     }
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             }
             .frame(height: activePrompterHeight)
             .padding(.horizontal, 10)
@@ -1080,9 +1090,13 @@ struct TeleprompterOverlayView: View {
                             .contentShape(Rectangle())
                     }
                 }
-                .background(Color.black.opacity(0.55))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(.ultraThinMaterial)
+                        .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.32)))
+                )
+                .clipShape(Capsule(style: .continuous))
+                .overlay(Capsule(style: .continuous).strokeBorder(AppleNativeTheme.glassSpecularRim, lineWidth: 0.75))
 
                 // Font Size Pill
                 HStack(spacing: 0) {
@@ -1117,9 +1131,13 @@ struct TeleprompterOverlayView: View {
                             .contentShape(Rectangle())
                     }
                 }
-                .background(Color.black.opacity(0.55))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(.ultraThinMaterial)
+                        .overlay(Capsule(style: .continuous).fill(Color.black.opacity(0.32)))
+                )
+                .clipShape(Capsule(style: .continuous))
+                .overlay(Capsule(style: .continuous).strokeBorder(AppleNativeTheme.glassSpecularRim, lineWidth: 0.75))
             }
         }
         .padding(.horizontal, 10)

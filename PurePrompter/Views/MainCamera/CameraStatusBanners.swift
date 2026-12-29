@@ -125,7 +125,7 @@ struct BottomCornerTelemetryView: View {
     }
 }
 
-// MARK: - Isolated Dynamic Physical Lens Switcher Bar
+// MARK: - Isolated Dynamic Physical Lens Switcher Bar (Apple Camera Circular Focal Dots on Liquid Glass Track)
 struct LensSwitcherBarView: View {
     let availableLenses: [CameraLensOption]
     let selectedLens: CameraLensOption
@@ -133,41 +133,63 @@ struct LensSwitcherBarView: View {
     let onSelectLens: (CameraLensOption) -> Void
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             ForEach(availableLenses) { lens in
                 let isSelected = (selectedLens == lens)
                 Button {
                     onSelectLens(lens)
                 } label: {
-                    HStack(spacing: 3) {
-                        if lens.isFront {
-                            Image(systemName: "person.crop.rectangle")
-                                .font(.system(size: 11, weight: .bold))
+                    if lens.isFront {
+                        HStack(spacing: 3) {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("前置")
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         }
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? Color.black.opacity(0.55) : Color.clear)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(isSelected ? AppleNativeTheme.cameraYellow.opacity(0.75) : Color.clear, lineWidth: 1)
+                        )
+                        .foregroundColor(isSelected ? AppleNativeTheme.cameraYellow : .white.opacity(0.9))
+                    } else {
                         Text(lens.shortLabel(telephotoZoomDisplay: telemetry.telephotoZoomDisplay))
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .font(.system(size: isSelected ? 12.5 : 11, weight: isSelected ? .bold : .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .frame(width: isSelected ? 36 : 30, height: isSelected ? 36 : 30)
+                            .background(
+                                Circle()
+                                    .fill(isSelected ? Color.black.opacity(0.58) : Color.black.opacity(0.24))
+                            )
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        isSelected ? AppleNativeTheme.cameraYellow.opacity(0.8) : Color.white.opacity(0.12),
+                                        lineWidth: isSelected ? 1.1 : 0.6
+                                    )
+                            )
+                            .foregroundColor(isSelected ? AppleNativeTheme.cameraYellow : .white.opacity(0.92))
                     }
-                    .padding(.horizontal, lens.isFront ? 11 : 10)
-                    .frame(height: 34)
-                    .background(isSelected ? Color.yellow : Color.clear)
-                    .foregroundColor(isSelected ? .black : .white.opacity(0.92))
-                    .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isSelected)
 
                 if lens.isFront && availableLenses.count > 1 {
                     Rectangle()
-                        .fill(Color.white.opacity(0.25))
-                        .frame(width: 1, height: 16)
+                        .fill(Color.white.opacity(0.22))
+                        .frame(width: 0.8, height: 16)
                         .padding(.horizontal, 2)
                 }
             }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
-        .background(Color.black.opacity(0.58))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+        .liquidGlassCapsule(tint: Color.black.opacity(0.26))
     }
 }
 
@@ -404,12 +426,7 @@ struct LastClipReviewPillView: View {
             .padding(.horizontal, 12)
             .frame(height: 50)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.black.opacity(0.68))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
-            )
+            .liquidGlassCard(cornerRadius: 16, tint: Color.black.opacity(0.32))
         }
         .buttonStyle(.plain)
     }
