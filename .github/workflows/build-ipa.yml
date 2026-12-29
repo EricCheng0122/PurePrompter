@@ -25,9 +25,9 @@ on:
         default: ''
         type: string
       runner_label:
-        description: '可选：编译机标签（默认 macos-15 Apple Silicon；偶发排队时可填 macos-15-intel）'
+        description: '可选：编译机标签（默认 macos-15-intel 免排队取消；arm64 空闲时可填 macos-15）'
         required: false
-        default: 'macos-15'
+        default: 'macos-15-intel'
         type: string
 
 permissions:
@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    runs-on: ${{ inputs.runner_label || 'macos-15-intel' }}
     permissions:
       contents: read
     outputs:
