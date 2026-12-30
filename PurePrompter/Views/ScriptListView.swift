@@ -19,6 +19,8 @@ struct ScriptListView: View {
     @State private var editingScript: ScriptItem?
     @State private var isCreatingNew: Bool = false
     @State private var showFileImporter: Bool = false
+    @State private var showCloudSyncSheet: Bool = false
+    @AppStorage(ShootHubSyncService.baseURLDefaultsKey) private var cloudSyncBaseURL: String = ""
 
     @State private var pendingDeleteScript: ScriptItem? = nil
     @State private var pendingDeleteSession: String? = nil
@@ -170,6 +172,11 @@ struct ScriptListView: View {
             }
             .sheet(isPresented: $isCreatingNew) {
                 createScriptSheet
+            }
+            .sheet(isPresented: $showCloudSyncSheet) {
+                ShootHubSyncSheet { batch, title in
+                    handleDecodedImportBatch(batch, sourceTitle: title)
+                }
             }
     }
 
@@ -419,6 +426,12 @@ struct ScriptListView: View {
                 .foregroundColor(editMode == .active ? AppleNativeTheme.cameraYellow : .white)
             }
             Button {
+                showCloudSyncSheet = true
+            } label: {
+                Image(systemName: "icloud.and.arrow.down")
+                    .fontWeight(.semibold)
+            }
+            Button {
                 isCreatingNew = true
             } label: {
                 Image(systemName: "plus")
@@ -468,13 +481,28 @@ struct ScriptListView: View {
     // MARK: - Top 3 Action Buttons
 
     private var quickActionStrip: some View {
-        HStack(spacing: 8) {
+        let hasCloudConfig = !cloudSyncBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 8) {
+            quickActionButton(
+                icon: "icloud.and.arrow.down.fill",
+                title: "云端同步",
+                subtitle: hasCloudConfig ? "一键拉取最新" : "配置 ShootHub",
+                accent: AppleNativeTheme.cameraYellow,
+                isPrimary: true
+            ) {
+                if hasCloudConfig {
+                    syncLatestFromCloud()
+                } else {
+                    showCloudSyncSheet = true
+                }
+            }
+
             quickActionButton(
                 icon: "doc.badge.plus",
                 title: "文件导入",
-                subtitle: "自动归入今日",
-                accent: AppleNativeTheme.cameraYellow,
-                isPrimary: true
+                subtitle: "JSON / TXT",
+                accent: .white,
+                isPrimary: false
             ) {
                 showFileImporter = true
             }
@@ -487,16 +515,6 @@ struct ScriptListView: View {
                 isPrimary: false
             ) {
                 importFromClipboardSmart()
-            }
-
-            quickActionButton(
-                icon: "square.and.pencil",
-                title: "新建文稿",
-                subtitle: "归入今日场次",
-                accent: .white,
-                isPrimary: false
-            ) {
-                isCreatingNew = true
             }
         }
     }
@@ -822,6 +840,27 @@ struct ScriptListView: View {
             pendingDuplicateBatch = (batch: batch, targetSession: targetSession, sourceTitle: sourceTitle)
         } else {
             commitPendingDecodedBatch(batch, targetSession: targetSession, replaceMode: .append, feedbackTitle: sourceTitle)
+        }
+    }
+
+    private func syncLatestFromCloud() {
+        let baseURL = ShootHubSyncService.savedBaseURL()
+        guard !baseURL.isEmpty else {
+            showCloudSyncSheet = true
+            return
+        }
+        isImporting = true
+        Task { @MainActor in
+            defer { isImporting = false }
+            do {
+                let batch = try await ShootHubSyncService.fetchPrompterBatch(baseURL: baseURL, date: "latest")
+                handleDecodedImportBatch(batch, sourceTitle: "云端同步成功")
+            } catch {
+                lastImportedFirstID = nil
+                importFeedbackTitle = "云端同步失败"
+                importFeedbackMessage = error.localizedDescription
+                showImportFeedbackAlert = true
+            }
         }
     }
 
